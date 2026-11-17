@@ -1,0 +1,670 @@
+//! Interface egui : légère (aucun thread en attente, rafraîchissement seulement pendant une opération).
+
+use crate::config::{default_backup_root, Settings};
+use crate::copy::Shared;
+use crate::ops::{self, BackupRequest, Level, Options, Outcome, RestoreRequest, SourceStat};
+use crate::paths::{self, SystemFolder};
+use crate::profiles::{self, Profile};
+use crate::style;
+use crate::util::{format_duration, format_size};
+use eframe::egui::{self, Color32, RichText};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_LOG_LINES: usize = 3000;
+
+enum Msg {
+    Log(Level, String),
+    Stats(Vec<SourceStat>),
+    Done(Box<Outcome>),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Backup,
+    Restore,
+    Settings,
+}
+
+struct App {
+    settings: Settings,
+    tab: Tab,
+    folders: Vec<SystemFolder>,
+    profiles: Vec<Profile>,
+    custom: Vec<PathBuf>,
+    options: Options,
+    dest: String,
+    source: String,
+    source_info: String,
+    source_checked: String,
+    restore_profiles: bool,
+    log: Vec<(Level, String)>,
+    stats: Vec<SourceStat>,
+    shared: Arc<Shared>,
+    rx: Receiver<Msg>,
+    tx: Sender<Msg>,
+    running: Option<&'static str>,
+    started: Instant,
+    speed_ref: (Instant, u64),
+    speed: f64,
+    last_outcome: Option<Outcome>,
+    dark: bool,
+    logo: Option<egui::TextureHandle>,
+}
+
+pub fn run() {
+    let settings = Settings::load();
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1020.0, 780.0]).with_min_inner_size([860.0, 600.0]).with_title("WinBackup");
+    if let Some(icon) = load_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let res = eframe::run_native("WinBackup", options, Box::new(move |cc| Ok(Box::new(App::new(cc, settings)))));
+    if let Err(e) = res {
+        // Pas d'OpenGL (très vieux poste, pilote absent) : on propose le mode console
+        rfd::MessageDialog::new()
+            .set_title("WinBackup")
+            .set_description(format!(
+                "Impossible d'ouvrir l'interface graphique ({e}).\n\nUtilisez le mode console : winbackup help"
+            ))
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+}
+
+fn load_icon() -> Option<egui::IconData> {
+    // logo.ico contient une image PNG 256×256 : on la décode pour l'icône de fenêtre
+    let ico = include_bytes!("../assets/logo.ico");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut best: Option<(usize, usize)> = None;
+    for i in 0..count {
+        let e = &ico[6 + i * 16..6 + (i + 1) * 16];
+        let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+        let off = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
+        if ico.get(off..off + 4) == Some(&[0x89, b'P', b'N', b'G']) && best.map_or(true, |(_, s)| size > s) {
+            best = Some((off, size));
+        }
+    }
+    let (off, size) = best?;
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&ico[off..off + size])).read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Some(egui::IconData { rgba: buf, width: info.width, height: info.height })
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+        let dark = settings.dark();
+        crate::style::install(&cc.egui_ctx, dark);
+        let logo = load_icon().map(|i| cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba), egui::TextureOptions::LINEAR));
+        let (tx, rx) = channel();
+        let options = Options { verify: settings.verify_after_copy, ..Options::default() };
+        let mut app = App {
+            dest: default_backup_root(&settings).display().to_string(),
+            settings,
+            tab: Tab::Backup,
+            folders: paths::default_system_folders(),
+            profiles: profiles::all_profiles(),
+            custom: Vec::new(),
+            options,
+            source: String::new(),
+            source_info: String::new(),
+            source_checked: String::new(),
+            restore_profiles: true,
+            log: Vec::new(),
+            stats: Vec::new(),
+            shared: Arc::new(Shared::default()),
+            rx,
+            tx,
+            running: None,
+            started: Instant::now(),
+            speed_ref: (Instant::now(), 0),
+            speed: 0.0,
+            last_outcome: None,
+            dark,
+            logo,
+        };
+        app.push_log(Level::Info, format!("{} dossier(s) système détecté(s), {} profil(s) disponible(s)",
+            app.folders.iter().filter(|f| f.available()).count(),
+            app.profiles.iter().filter(|p| p.available()).count()));
+        app
+    }
+
+    fn push_log(&mut self, l: Level, m: String) {
+        self.log.push((l, m));
+        if self.log.len() > MAX_LOG_LINES {
+            self.log.drain(..500);
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    fn selected_sources(&self) -> Vec<(String, PathBuf)> {
+        let mut v: Vec<(String, PathBuf)> =
+            self.folders.iter().filter(|f| f.selected && f.available()).map(|f| (f.display.clone(), f.path.clone())).collect();
+        v.extend(self.custom.iter().map(|p| (p.display().to_string(), p.clone())));
+        v
+    }
+
+    fn begin(&mut self, what: &'static str) {
+        self.running = Some(what);
+        self.started = Instant::now();
+        self.speed_ref = (Instant::now(), 0);
+        self.speed = 0.0;
+        self.shared.cancel.store(false, Relaxed);
+        self.shared.reset();
+        self.last_outcome = None;
+    }
+
+    fn start_analyze(&mut self, ctx: &egui::Context) {
+        let sources = self.selected_sources();
+        if sources.is_empty() {
+            self.push_log(Level::Warn, "Aucun dossier sélectionné".into());
+            return;
+        }
+        self.begin("Analyse");
+        self.push_log(Level::Info, "Analyse des tailles…".into());
+        let (tx, ctx, shared) = (self.tx.clone(), ctx.clone(), self.shared.clone());
+        std::thread::spawn(move || {
+            let stats = ops::analyze(&sources, &shared);
+            let _ = tx.send(Msg::Stats(stats));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_backup(&mut self, ctx: &egui::Context) {
+        let req = BackupRequest {
+            dest: PathBuf::from(self.dest.trim()),
+            folders: self.folders.iter().filter(|f| f.selected && f.available()).cloned().collect(),
+            custom: self.custom.clone(),
+            profiles: self.profiles.iter().filter(|p| p.selected && p.available()).cloned().collect(),
+            options: self.options.clone(),
+        };
+        if req.folders.is_empty() && req.custom.is_empty() && req.profiles.is_empty() {
+            self.push_log(Level::Warn, "Rien à sauvegarder : sélectionnez au moins un dossier ou un profil".into());
+            return;
+        }
+        self.begin("Sauvegarde");
+        self.push_log(Level::Info, format!("Sauvegarde vers {}", req.dest.display()));
+        let (tx, ctx, shared, settings) = (self.tx.clone(), ctx.clone(), self.shared.clone(), self.settings.clone());
+        std::thread::spawn(move || {
+            let (tx2, ctx2) = (tx.clone(), ctx.clone());
+            let log = move |l: Level, m: String| {
+                let _ = tx2.send(Msg::Log(l, m));
+                ctx2.request_repaint();
+            };
+            let out = ops::backup(&req, &settings, &shared, &log);
+            let _ = tx.send(Msg::Done(Box::new(out)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_restore(&mut self, ctx: &egui::Context) {
+        let req = RestoreRequest { source: PathBuf::from(self.source.trim()), options: self.options.clone(), restore_profiles: self.restore_profiles };
+        self.begin("Restauration");
+        self.push_log(Level::Info, format!("Restauration depuis {}", req.source.display()));
+        let (tx, ctx, shared, settings) = (self.tx.clone(), ctx.clone(), self.shared.clone(), self.settings.clone());
+        std::thread::spawn(move || {
+            let (tx2, ctx2) = (tx.clone(), ctx.clone());
+            let log = move |l: Level, m: String| {
+                let _ = tx2.send(Msg::Log(l, m));
+                ctx2.request_repaint();
+            };
+            let out = ops::restore(&req, &settings, &shared, &log);
+            let _ = tx.send(Msg::Done(Box::new(out)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Log(l, s) => self.push_log(l, s),
+                Msg::Stats(s) => {
+                    let (size, files) = s.iter().fold((0, 0), |a, x| (a.0 + x.size, a.1 + x.files));
+                    for x in &s {
+                        let l = if x.available { Level::Info } else { Level::Warn };
+                        self.push_log(l, format!("{:<26} {:>9} fichiers  {}", x.name, x.files, format_size(x.size)));
+                    }
+                    self.push_log(
+                        Level::Info,
+                        format!("Total : {} source(s), {}, {} fichiers (analyse en {})", s.len(), format_size(size), files, format_duration(self.started.elapsed())),
+                    );
+                    self.stats = s;
+                    self.running = None;
+                }
+                Msg::Done(o) => {
+                    let lvl = if o.complete() { Level::Info } else if o.cancelled { Level::Warn } else { Level::Error };
+                    self.push_log(lvl, o.summary.clone());
+                    if let Some(r) = &o.report {
+                        self.push_log(Level::Info, format!("Rapport : {}", r.display()));
+                        if o.has_problems() {
+                            let _ = std::process::Command::new("notepad.exe").arg(r).spawn();
+                        }
+                    }
+                    self.running = None;
+                    self.last_outcome = Some(*o);
+                }
+            }
+        }
+    }
+
+    fn check_source(&mut self) {
+        if self.source_checked == self.source {
+            return;
+        }
+        self.source_checked = self.source.clone();
+        let root = PathBuf::from(self.source.trim());
+        self.source_info = if self.source.trim().is_empty() {
+            String::new()
+        } else if !root.is_dir() {
+            "Dossier introuvable".into()
+        } else {
+            match std::fs::read_to_string(root.join(ops::MANIFEST_FILE)).ok().and_then(|s| serde_json::from_str::<ops::Manifest>(s.trim_start_matches('\u{feff}')).ok()) {
+                Some(m) => format!("Sauvegarde du {} — poste {} — utilisateur {} — {} dossier(s)", m.date, m.machine, m.user, m.folders.len()),
+                None if root.join(ops::MAPPINGS_FILE).exists() => "Sauvegarde WinBackup (ancienne version, sans manifeste)".into(),
+                None => "⚠ Ce dossier ne ressemble pas à une sauvegarde WinBackup".into(),
+            }
+        };
+    }
+
+    fn pick_folder(title: &str) -> Option<PathBuf> {
+        rfd::FileDialog::new().set_title(title).pick_folder()
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, dark: bool) {
+        self.dark = dark;
+        crate::style::set_dark(ctx, dark);
+        self.settings.default_theme = if dark { "Dark" } else { "Light" }.into();
+        self.settings.save();
+    }
+}
+
+fn level_color(l: Level, dark: bool) -> Color32 {
+    match (l, dark) {
+        (Level::Info, true) => Color32::from_rgb(190, 197, 210),
+        (Level::Info, false) => Color32::from_rgb(60, 66, 80),
+        (Level::Warn, _) => style::WARN,
+        (Level::Error, _) => style::ERR,
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain();
+
+        // Raccourcis clavier
+        let (a, s, r, x, t) = ctx.input(|i| {
+            let c = i.modifiers.command;
+            (c && i.key_pressed(egui::Key::A), c && i.key_pressed(egui::Key::S), c && i.key_pressed(egui::Key::R), c && i.key_pressed(egui::Key::X), c && i.key_pressed(egui::Key::T))
+        });
+        if t {
+            let d = !self.dark;
+            self.set_theme(&ctx, d);
+        }
+        if x && self.busy() {
+            self.shared.cancel.store(true, Relaxed);
+        }
+        if !self.busy() {
+            if a {
+                self.start_analyze(&ctx);
+            } else if s {
+                self.start_backup(&ctx);
+            } else if r && !self.source.trim().is_empty() {
+                self.start_restore(&ctx);
+            }
+        }
+
+        if self.busy() {
+            // Rafraîchissement doux uniquement pendant une opération
+            ctx.request_repaint_after(Duration::from_millis(150));
+            let done = self.shared.done_bytes.load(Relaxed);
+            if done < self.speed_ref.1 {
+                self.speed_ref = (Instant::now(), 0);
+            }
+            let dt = self.speed_ref.0.elapsed().as_secs_f64();
+            if dt > 1.0 {
+                self.speed = (done - self.speed_ref.1) as f64 / dt;
+                self.speed_ref = (Instant::now(), done);
+            }
+        }
+
+        let pal = style::palette(self.dark);
+
+        // ── Barre latérale
+        egui::Panel::left("nav")
+            .exact_size(210.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(14, 18)))
+            .show_inside(ui, |ui| self.ui_sidebar(ui, &ctx));
+
+        // ── Dock du bas : actions, progression, journal
+        egui::Panel::bottom("dock")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(20, 12)))
+            .show_inside(ui, |ui| self.ui_dock(ui, &ctx));
+
+        // ── Contenu
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(24, 18))).show_inside(ui, |ui| {
+            let busy = self.busy();
+            let (title, sub) = match self.tab {
+                Tab::Backup => ("Sauvegarde", "Choisissez ce qui doit être copié, puis lancez la sauvegarde."),
+                Tab::Restore => ("Restauration", "Remettez les données d'une sauvegarde sur ce poste. Rien n'est supprimé."),
+                Tab::Settings => ("Réglages", "Performance et valeurs par défaut."),
+            };
+            ui.label(RichText::new(title).size(26.0).strong());
+            ui.label(RichText::new(sub).color(pal.weak));
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().id_salt("main").auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_enabled_ui(!busy, |ui| match self.tab {
+                    Tab::Backup => self.ui_backup(ui),
+                    Tab::Restore => self.ui_restore(ui),
+                    Tab::Settings => self.ui_settings(ui),
+                });
+            });
+        });
+    }
+}
+
+impl App {
+    fn ui_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = style::palette(self.dark);
+        ui.horizontal(|ui| {
+            if let Some(logo) = &self.logo {
+                ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(34.0, 34.0)));
+            }
+            ui.vertical(|ui| {
+                ui.add_space(-2.0);
+                ui.label(RichText::new("WinBackup").size(18.0).strong());
+                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.5).color(pal.weak));
+            });
+        });
+        ui.add_space(18.0);
+        for (tab, ic, label) in [
+            (Tab::Backup, style::icon::BACKUP, "Sauvegarde"),
+            (Tab::Restore, style::icon::RESTORE, "Restauration"),
+            (Tab::Settings, style::icon::SETTINGS, "Réglages"),
+        ] {
+            let selected = self.tab == tab;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+            if selected {
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(10), style::ACCENT.gamma_multiply(if self.dark { 0.22 } else { 0.16 }));
+                ui.painter().rect_filled(egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 9.0), egui::vec2(3.0, 22.0)), egui::CornerRadius::same(2), style::ACCENT);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(10), pal.card_stroke.gamma_multiply(0.5));
+            }
+            let col = if selected { style::ACCENT } else { pal.text };
+            ui.painter().text(rect.left_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, ic.to_string(), egui::FontId::new(16.0, style::icons()), col);
+            ui.painter().text(rect.left_center() + egui::vec2(42.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.5), col);
+            if resp.clicked() {
+                self.tab = tab;
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            let (ic, txt) = if self.dark { (style::icon::SUN, "Thème clair") } else { (style::icon::MOON, "Thème sombre") };
+            if style::icon_button(ui, ic, txt).on_hover_text("Ctrl+T").clicked() {
+                let d = !self.dark;
+                self.set_theme(ctx, d);
+            }
+            ui.label(RichText::new("Ctrl+A analyser · S sauvegarder\nR restaurer · X annuler").size(11.0).color(pal.weak));
+        });
+    }
+
+    fn ui_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = style::palette(self.dark);
+        let busy = self.busy();
+
+        // Ligne d'actions
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| match self.tab {
+                Tab::Backup => {
+                    if style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").clicked() {
+                        self.start_backup(ctx);
+                    }
+                    if style::icon_button(ui, style::icon::SEARCH, "Analyser").clicked() {
+                        self.start_analyze(ctx);
+                    }
+                }
+                Tab::Restore => {
+                    ui.add_enabled_ui(!self.source.trim().is_empty(), |ui| {
+                        if style::primary_button(ui, style::icon::RESTORE, "Restaurer").clicked() {
+                            self.start_restore(ctx);
+                        }
+                    });
+                }
+                Tab::Settings => {}
+            });
+            if busy && style::icon_button(ui, style::icon::CANCEL, "Annuler").clicked() {
+                self.shared.cancel.store(true, Relaxed);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if busy {
+                    return;
+                }
+                if let Some(o) = &self.last_outcome {
+                    if let Some(r) = o.report.clone() {
+                        if style::icon_button(ui, style::icon::REPORT, "Rapport").clicked() {
+                            let _ = std::process::Command::new("notepad.exe").arg(r).spawn();
+                        }
+                    }
+                    if o.complete() {
+                        style::chip(ui, "Terminé", style::OK);
+                    } else if o.cancelled {
+                        style::chip(ui, "Annulé", style::WARN);
+                    } else {
+                        style::chip(ui, "Terminé avec des problèmes", style::ERR);
+                    }
+                } else {
+                    style::chip(ui, "Prêt", pal.weak);
+                }
+            });
+        });
+
+        // Progression
+        if busy {
+            ui.add_space(6.0);
+            let sh = &self.shared;
+            let (scanned_b, done_b) = (sh.scanned_bytes.load(Relaxed), sh.done_bytes.load(Relaxed));
+            let (scanned_f, done_f, failed) = (sh.scanned_files.load(Relaxed), sh.done_files.load(Relaxed), sh.failed_files.load(Relaxed));
+            let what = self.running.unwrap_or("");
+            if what == "Analyse" {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Analyse des tailles en cours…");
+                });
+            } else {
+                let frac = if scanned_b > 0 { (done_b as f32 / scanned_b as f32).clamp(0.0, 1.0) } else { 0.0 };
+                ui.add(egui::ProgressBar::new(frac).fill(style::ACCENT).desired_height(16.0).corner_radius(egui::CornerRadius::same(8)).show_percentage());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(what).strong());
+                    ui.label(RichText::new(sh.current.lock().unwrap().clone()).color(pal.weak));
+                    ui.label(RichText::new(format!("{done_f} / {scanned_f} fichiers")).color(pal.weak));
+                    ui.label(RichText::new(format!("{} / {}", format_size(done_b), format_size(scanned_b))).color(pal.weak));
+                    if self.speed > 0.0 {
+                        ui.label(RichText::new(format!("{}/s", format_size(self.speed as u64))).color(style::ACCENT));
+                    }
+                    if failed > 0 {
+                        ui.label(RichText::new(format!("{failed} en échec")).color(style::ERR));
+                    }
+                });
+            }
+        }
+
+        // Journal
+        ui.add_space(4.0);
+        let dark = self.dark;
+        egui::CollapsingHeader::new(RichText::new("Journal").strong()).default_open(true).show(ui, |ui| {
+            egui::Frame::new().fill(pal.field).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("log").max_height(100.0).min_scrolled_height(100.0).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (l, m) in &self.log {
+                        ui.label(RichText::new(m).color(level_color(*l, dark)).monospace());
+                    }
+                });
+            });
+        });
+    }
+
+    fn ui_backup(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark;
+        let pal = style::palette(dark);
+
+        style::card(ui, dark, Some(style::icon::SAVE), "Destination", |ui| {
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 130.0;
+                ui.add(egui::TextEdit::singleline(&mut self.dest).desired_width(w).margin(egui::Margin::symmetric(10, 8)));
+                if style::icon_button(ui, style::icon::FOLDER, "Parcourir").clicked() {
+                    if let Some(p) = Self::pick_folder("Dossier de destination") {
+                        self.dest = p.display().to_string();
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        ui.columns(2, |cols| {
+            // Colonne gauche : dossiers
+            style::card(&mut cols[0], dark, Some(style::icon::FOLDER), "Dossiers", |ui| {
+                for f in &mut self.folders {
+                    let avail = f.available();
+                    let stat = self.stats.iter().find(|s| s.path == f.path).map(|s| format_size(s.size)).unwrap_or_default();
+                    let right = if !avail { "absent".to_string() } else { stat };
+                    style::switch(ui, dark, &mut f.selected, &f.display, &right, avail).on_hover_text(f.path.display().to_string());
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Dossiers supplémentaires").size(12.5).color(pal.weak));
+                let mut remove = None;
+                for (i, p) in self.custom.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(style::icon_text(style::icon::REMOVE, 13.0)).small().frame(false)).on_hover_text("Retirer").clicked() {
+                            remove = Some(i);
+                        }
+                        ui.label(p.display().to_string());
+                    });
+                }
+                if let Some(i) = remove {
+                    self.custom.remove(i);
+                }
+                if style::icon_button(ui, style::icon::ADD, "Ajouter un dossier").clicked() {
+                    if let Some(p) = Self::pick_folder("Dossier à sauvegarder") {
+                        if !self.custom.contains(&p) {
+                            self.custom.push(p);
+                        }
+                    }
+                }
+            });
+
+            // Colonne droite : applications + système + options
+            let ui = &mut cols[1];
+            style::card(ui, dark, Some(style::icon::APPS), "Navigateurs, messagerie, Office", |ui| {
+                for p in &mut self.profiles {
+                    let avail = p.available();
+                    style::switch(ui, dark, &mut p.selected, p.display, if avail { "" } else { "absent" }, avail);
+                }
+            });
+            ui.add_space(10.0);
+            style::card(ui, dark, Some(style::icon::SYSTEM), "Système", |ui| {
+                style::switch(ui, dark, &mut self.options.wallpaper, "Fond d'écran", "", true);
+                style::switch(ui, dark, &mut self.options.icons, "Positions des icônes du bureau", "", true);
+                style::switch(ui, dark, &mut self.options.resolution, "Résolution d'écran", "", true);
+                style::switch(ui, dark, &mut self.options.network_drives, "Lecteurs réseau (sans identifiants)", "", true);
+                style::switch(ui, dark, &mut self.options.printers, "Liste des imprimantes", "", true);
+                style::switch(ui, dark, &mut self.options.programs, "Liste des programmes installés", "", true);
+            });
+            ui.add_space(10.0);
+            style::card(ui, dark, Some(style::icon::CHECK), "Fiabilité", |ui| {
+                style::switch(ui, dark, &mut self.options.verify, "Vérifier après copie", "", true).on_hover_text("Compare source et copie : plus sûr, un peu plus long");
+                style::switch(ui, dark, &mut self.options.close_apps, "Fermer les applications des profils", "", true).on_hover_text("Navigateurs, Outlook… (évite les fichiers verrouillés)");
+            });
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(style::icon_text(style::icon::WARNING, 13.0).color(style::WARN));
+            ui.label(RichText::new("Les mots de passe des navigateurs ne sont pas sauvegardés : exportez-les avant (ex. chrome://password-manager).").size(12.5).color(pal.weak));
+        });
+        ui.add_space(8.0);
+    }
+
+    fn ui_restore(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark;
+        let pal = style::palette(dark);
+        style::card(ui, dark, Some(style::icon::FOLDER), "Sauvegarde à restaurer", |ui| {
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 130.0;
+                ui.add(egui::TextEdit::singleline(&mut self.source).desired_width(w).margin(egui::Margin::symmetric(10, 8)));
+                if style::icon_button(ui, style::icon::FOLDER, "Parcourir").clicked() {
+                    if let Some(p) = Self::pick_folder("Dossier de la sauvegarde") {
+                        self.source = p.display().to_string();
+                    }
+                }
+            });
+            self.check_source();
+            if !self.source_info.is_empty() {
+                let warn = self.source_info.starts_with('⚠') || self.source_info.starts_with("Dossier introuvable");
+                ui.label(RichText::new(&self.source_info).color(if warn { style::WARN } else { pal.weak }));
+            }
+        });
+        ui.add_space(10.0);
+        style::card(ui, dark, Some(style::icon::SETTINGS), "Éléments à restaurer", |ui| {
+            style::switch(ui, dark, &mut self.restore_profiles, "Profils (navigateurs, messagerie, Office)", "", true);
+            style::switch(ui, dark, &mut self.options.wallpaper, "Fond d'écran", "", true);
+            style::switch(ui, dark, &mut self.options.icons, "Positions des icônes du bureau", "", true);
+            style::switch(ui, dark, &mut self.options.resolution, "Résolution d'écran", "", true);
+            style::switch(ui, dark, &mut self.options.network_drives, "Remapper les lecteurs réseau", "", true);
+            style::switch(ui, dark, &mut self.options.verify, "Vérifier après copie", "", true);
+            style::switch(ui, dark, &mut self.options.close_apps, "Fermer les applications des profils", "", true);
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(style::icon_text(style::icon::CHECK, 13.0).color(style::OK));
+            ui.label(RichText::new("Aucune suppression sur ce poste : les fichiers existants sont conservés.").size(12.5).color(pal.weak));
+        });
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let dark = self.dark;
+        style::card(ui, dark, Some(style::icon::SYSTEM), "Performance", |ui| {
+            egui::Grid::new("perf").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                ui.label("Dossiers copiés en parallèle (0 = auto)");
+                ui.add(egui::DragValue::new(&mut self.settings.parallel_sources).range(0..=8));
+                ui.end_row();
+                ui.label("Threads de copie (0 = auto)");
+                ui.add(egui::DragValue::new(&mut self.settings.copy_threads).range(0..=64));
+                ui.end_row();
+                ui.label("Nouvelles tentatives par fichier");
+                ui.add(egui::DragValue::new(&mut self.settings.max_retry_attempts).range(0..=10));
+                ui.end_row();
+            });
+        });
+        ui.add_space(10.0);
+        style::card(ui, dark, Some(style::icon::FOLDER), "Destination par défaut", |ui| {
+            egui::Grid::new("dest").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                ui.label("Réseau (NAS)");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.default_network_path).desired_width(360.0));
+                ui.end_row();
+                ui.label("Local (secours)");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.default_local_path).desired_width(360.0));
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            style::switch(ui, dark, &mut self.settings.verify_after_copy, "Vérifier après copie par défaut", "", true);
+        });
+        ui.add_space(12.0);
+        if style::primary_button(ui, style::icon::SAVE, "Enregistrer les réglages").clicked() {
+            self.settings.save();
+            self.push_log(Level::Info, "Réglages enregistrés (winbackup.json)".into());
+        }
+    }
+}

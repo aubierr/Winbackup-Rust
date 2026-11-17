@@ -1,0 +1,475 @@
+//! Exports et restaurations « hors fichiers » : lecteurs réseau, imprimantes, programmes installés,
+//! paramètres du bureau (fond d'écran, résolution, positions des icônes).
+
+use crate::util::{now_stamp, wide};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use winreg::enums::*;
+use winreg::RegKey;
+
+pub const DESKTOP_SETTINGS_DIR: &str = "_DesktopSettings";
+
+// ───────────────────────── Lecteurs réseau ─────────────────────────
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "PascalCase")]
+pub struct NetworkDrive {
+    pub letter: String,
+    pub remote_path: String,
+}
+
+pub const NETWORK_FILE: &str = "network_drives.json";
+
+pub fn read_network_drives() -> Vec<NetworkDrive> {
+    let mut v = Vec::new();
+    if let Ok(net) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Network") {
+        for letter in net.enum_keys().flatten() {
+            if let Ok(k) = net.open_subkey(&letter) {
+                if let Ok(p) = k.get_value::<String, _>("RemotePath") {
+                    if !p.trim().is_empty() {
+                        v.push(NetworkDrive { letter: letter.to_uppercase(), remote_path: p });
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+pub fn save_network_drives(root: &Path, drives: &[NetworkDrive]) -> std::io::Result<()> {
+    std::fs::write(root.join(NETWORK_FILE), serde_json::to_string_pretty(drives).unwrap())
+}
+
+pub fn load_network_drives(root: &Path) -> Vec<NetworkDrive> {
+    std::fs::read_to_string(root.join(NETWORK_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+fn used_letters() -> Vec<char> {
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char).collect()
+}
+
+/// Remappe les lecteurs (`net use`, sans identifiants). Retourne ceux à remapper à la main.
+pub fn restore_network_drives(root: &Path, log: &dyn Fn(String)) -> Vec<NetworkDrive> {
+    use std::os::windows::process::CommandExt;
+    let mut failed = Vec::new();
+    let used = used_letters();
+    for d in load_network_drives(root) {
+        let letter = d.letter.chars().next().unwrap_or('?').to_ascii_uppercase();
+        if used.contains(&letter) {
+            log(format!("Lecteur {letter}: déjà utilisé sur ce poste, {} non remappé", d.remote_path));
+            failed.push(d);
+            continue;
+        }
+        let child = std::process::Command::new("net")
+            .args(["use", &format!("{letter}:"), &d.remote_path, "/persistent:yes"])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let ok = match child {
+            Ok(mut c) => {
+                let start = std::time::Instant::now();
+                loop {
+                    match c.try_wait() {
+                        Ok(Some(s)) => break s.success(),
+                        Ok(None) if start.elapsed().as_secs() < 30 => std::thread::sleep(std::time::Duration::from_millis(100)),
+                        _ => {
+                            let _ = c.kill();
+                            log(format!("Lecteur {letter}: le serveur {} ne répond pas", d.remote_path));
+                            break false;
+                        }
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        if ok {
+            log(format!("Lecteur réseau {letter}: remappé vers {}", d.remote_path));
+        } else {
+            failed.push(d);
+        }
+    }
+    if !failed.is_empty() {
+        log(format!(
+            "Lecteurs réseau à remapper manuellement : {}",
+            failed.iter().map(|d| format!("{}: → {}", d.letter, d.remote_path)).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    failed
+}
+
+// ───────────────────────── Programmes installés ─────────────────────────
+
+pub fn export_programs(root: &Path) -> std::io::Result<usize> {
+    let mut out = String::new();
+    let _ = writeln!(out, "=== PROGRAMS INSTALLED ===\n\n# WinBackup - Export des programmes");
+    let _ = writeln!(out, "# Machine : {}\n# Date    : {}\n\n{}", crate::util::machine_name(), now_stamp(), "=".repeat(60));
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        for rel in [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            let Ok(key) = RegKey::predef(hive).open_subkey(rel) else { continue };
+            for sub in key.enum_keys().flatten() {
+                let Ok(sk) = key.open_subkey(&sub) else { continue };
+                let g = |n: &str| sk.get_value::<String, _>(n).unwrap_or_default();
+                let name = g("DisplayName");
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let mut e = String::new();
+                let _ = writeln!(e, "Name       : {name}\nVersion    : {}\nPublisher  : {}", g("DisplayVersion"), g("Publisher"));
+                for (label, key) in [("InstallDate", "InstallDate"), ("Location   ", "InstallLocation"), ("Uninstall  ", "UninstallString"), ("URL        ", "URLInfoAbout")] {
+                    let v = g(key);
+                    if !v.trim().is_empty() {
+                        let _ = writeln!(e, "{label}: {v}");
+                    }
+                }
+                let _ = writeln!(e, "{}", "-".repeat(60));
+                entries.push((name.to_lowercase(), e));
+            }
+        }
+    }
+    entries.sort();
+    entries.dedup();
+    for (_, e) in &entries {
+        out.push_str(e);
+    }
+    out.push_str("=== END OF LIST ===\n");
+    std::fs::write(root.join("programs.txt"), out)?;
+    Ok(entries.len())
+}
+
+// ───────────────────────── Imprimantes ─────────────────────────
+
+pub fn export_printers(root: &Path) -> std::io::Result<usize> {
+    use windows_sys::Win32::Graphics::Printing::{
+        EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_2W,
+    };
+    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    let mut needed = 0u32;
+    let mut returned = 0u32;
+    unsafe { EnumPrintersW(flags, std::ptr::null(), 2, std::ptr::null_mut(), 0, &mut needed, &mut returned) };
+    let mut out = String::new();
+    let _ = writeln!(out, "=== PRINTERS ===\n# Machine : {}\n# Date    : {}\n", crate::util::machine_name(), now_stamp());
+    let mut count = 0;
+    if needed > 0 {
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            EnumPrintersW(flags, std::ptr::null(), 2, buf.as_mut_ptr(), needed, &mut needed, &mut returned)
+        };
+        if ok != 0 {
+            let infos = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, returned as usize) };
+            let s = |p: *mut u16| -> String {
+                if p.is_null() {
+                    return String::new();
+                }
+                let mut n = 0;
+                unsafe {
+                    while *p.add(n) != 0 {
+                        n += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+                }
+            };
+            for i in infos {
+                let _ = writeln!(out, "Name   : {}", s(i.pPrinterName));
+                let _ = writeln!(out, "Driver : {}", s(i.pDriverName));
+                let _ = writeln!(out, "Port   : {}", s(i.pPortName));
+                let share = s(i.pShareName);
+                if !share.is_empty() {
+                    let _ = writeln!(out, "Share  : {share}");
+                }
+                let _ = writeln!(out, "{}", "-".repeat(60));
+                count += 1;
+            }
+        }
+    }
+    out.push_str("=== END OF LIST ===\n");
+    std::fs::write(root.join("printers.txt"), out)?;
+    Ok(count)
+}
+
+// ───────────────────────── Bureau ─────────────────────────
+
+pub fn local_wallpaper_dir() -> PathBuf {
+    crate::paths::local_app_data().join("WinBackup").join("Wallpaper")
+}
+
+fn current_wallpaper() -> Option<PathBuf> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETDESKWALLPAPER};
+    let mut buf = [0u16; 520];
+    let ok = unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr() as *mut _, 0) };
+    if ok == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..n]);
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+fn screen_size() -> (i32, i32, bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), GetSystemMetrics(SM_CMONITORS) > 1) }
+}
+
+pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolution: bool, log: &dyn Fn(String)) {
+    let dir = root.join(DESKTOP_SETTINGS_DIR);
+    if std::fs::create_dir_all(&dir).is_err() {
+        log("Impossible de créer le dossier des paramètres du bureau".into());
+        return;
+    }
+    if wallpaper {
+        match current_wallpaper() {
+            Some(p) if p.is_file() => {
+                let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                match std::fs::copy(&p, dir.join(format!("wallpaper{ext}"))) {
+                    Ok(_) => log(format!("Fond d'écran sauvegardé : {}", p.display())),
+                    Err(e) => log(format!("Fond d'écran non copié : {e}")),
+                }
+            }
+            _ => log("Aucun fond d'écran (image) à sauvegarder".into()),
+        }
+    }
+    let (w, h, multi) = screen_size();
+    if resolution {
+        let v = json!({ "Width": w, "Height": h, "IsMultiMonitor": multi, "Note": "Résolution de l'écran principal",
+                        "Timestamp": now_stamp().replace(' ', "T"), "Version": "3.0" });
+        let _ = std::fs::write(dir.join("screen_resolution.json"), serde_json::to_string_pretty(&v).unwrap());
+        log(format!("Résolution sauvegardée : {w}x{h}"));
+    }
+    if icons {
+        match icon_positions() {
+            Some(list) if !list.is_empty() => {
+                let items: Vec<Value> = list
+                    .iter()
+                    .map(|(n, x, y)| {
+                        json!({ "Name": n, "X": x, "Y": y, "ScreenWidth": w, "ScreenHeight": h,
+                                "NormalizedX": *x as f64 / w.max(1) as f64, "NormalizedY": *y as f64 / h.max(1) as f64 })
+                    })
+                    .collect();
+                let v = json!({ "Icons": list.iter().map(|(n, _, _)| n).collect::<Vec<_>>(),
+                                "IconsWithPositions": items, "IsMultiMonitor": multi,
+                                "Timestamp": now_stamp().replace(' ', "T"), "Version": "3.0" });
+                let _ = std::fs::write(dir.join("icon_positions.json"), serde_json::to_string_pretty(&v).unwrap());
+                log(format!("Positions de {} icônes sauvegardées", list.len()));
+            }
+            _ => log("Positions des icônes non disponibles".into()),
+        }
+    }
+}
+
+/// `apply` = false : ne modifie rien (utile pour les tests).
+pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolution: bool, log: &dyn Fn(String)) {
+    let dir = if root.join(DESKTOP_SETTINGS_DIR).is_dir() { root.join(DESKTOP_SETTINGS_DIR) } else { root.to_path_buf() };
+    if wallpaper {
+        let found = std::fs::read_dir(&dir).ok().and_then(|rd| {
+            rd.flatten().map(|e| e.path()).find(|p| {
+                p.file_stem().map_or(false, |s| s.eq_ignore_ascii_case("wallpaper")) && p.extension().is_some()
+            })
+        });
+        match found {
+            Some(src) => {
+                // Copie locale : le fond ne doit pas pointer vers le NAS
+                let local = local_wallpaper_dir();
+                let _ = std::fs::create_dir_all(&local);
+                let dest = local.join(src.file_name().unwrap());
+                match std::fs::copy(&src, &dest) {
+                    Ok(_) => {
+                        set_wallpaper(&dest);
+                        log(format!("Fond d'écran restauré : {}", dest.display()));
+                    }
+                    Err(e) => log(format!("Fond d'écran non restauré : {e}")),
+                }
+            }
+            None => log("Aucun fond d'écran dans la sauvegarde".into()),
+        }
+    }
+    if resolution {
+        if let Some(v) = read_json(&dir.join("screen_resolution.json")) {
+            let (w, h) = (v["Width"].as_i64().unwrap_or(0) as i32, v["Height"].as_i64().unwrap_or(0) as i32);
+            if w > 0 && h > 0 {
+                match set_resolution(w, h) {
+                    true => log(format!("Résolution restaurée : {w}x{h}")),
+                    false => log(format!("Résolution {w}x{h} non appliquée (non prise en charge par cet écran)")),
+                }
+            }
+        }
+    }
+    if icons {
+        if let Some(v) = read_json(&dir.join("icon_positions.json")) {
+            let (w, h, _) = screen_size();
+            let list: Vec<(String, i32, i32)> = v["IconsWithPositions"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|i| {
+                            let name = i["Name"].as_str()?.to_string();
+                            // Adaptation à la résolution de ce poste
+                            let nx = i["NormalizedX"].as_f64().unwrap_or(0.0);
+                            let ny = i["NormalizedY"].as_f64().unwrap_or(0.0);
+                            let (ox, oy) = (i["X"].as_i64().unwrap_or(0) as i32, i["Y"].as_i64().unwrap_or(0) as i32);
+                            let same = i["ScreenWidth"].as_i64() == Some(w as i64) && i["ScreenHeight"].as_i64() == Some(h as i64);
+                            let (x, y) = if same { (ox, oy) } else { ((nx * w as f64) as i32, (ny * h as f64) as i32) };
+                            Some((name, x, y))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let n = apply_icon_positions(&list);
+            log(format!("{n} position(s) d'icône restaurée(s) sur {}", list.len()));
+        }
+    }
+}
+
+fn read_json(p: &Path) -> Option<Value> {
+    serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok()
+}
+
+fn set_wallpaper(p: &Path) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let w = wide(p.as_os_str());
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, w.as_ptr() as *mut _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+}
+
+fn set_resolution(w: i32, h: i32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+            return false;
+        }
+        dm.dmPelsWidth = w as u32;
+        dm.dmPelsHeight = h as u32;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        if ChangeDisplaySettingsW(&dm, CDS_TEST) != DISP_CHANGE_SUCCESSFUL {
+            return false;
+        }
+        ChangeDisplaySettingsW(&dm, CDS_UPDATEREGISTRY) == DISP_CHANGE_SUCCESSFUL
+    }
+}
+
+// ───────────── Icônes du bureau (liste SysListView32 de l'explorateur) ─────────────
+
+const LVM_GETITEMCOUNT: u32 = 0x1004;
+const LVM_GETITEMPOSITION: u32 = 0x1010;
+const LVM_SETITEMPOSITION: u32 = 0x100F;
+const LVM_GETITEMTEXTW: u32 = 0x1073;
+
+fn desktop_listview() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let class = |s: &str| wide(OsStr::new(s));
+        let progman = FindWindowW(class("Progman").as_ptr(), std::ptr::null());
+        let mut defview = if progman.is_null() {
+            std::ptr::null_mut()
+        } else {
+            FindWindowExW(progman, std::ptr::null_mut(), class("SHELLDLL_DefView").as_ptr(), std::ptr::null())
+        };
+        if defview.is_null() {
+            // Bureau avec fond d'écran dynamique : la vue est dans une fenêtre WorkerW
+            let mut worker = std::ptr::null_mut();
+            loop {
+                worker = FindWindowExW(std::ptr::null_mut(), worker, class("WorkerW").as_ptr(), std::ptr::null());
+                if worker.is_null() {
+                    break;
+                }
+                defview = FindWindowExW(worker, std::ptr::null_mut(), class("SHELLDLL_DefView").as_ptr(), std::ptr::null());
+                if !defview.is_null() {
+                    break;
+                }
+            }
+        }
+        if defview.is_null() {
+            return None;
+        }
+        let lv = FindWindowExW(defview, std::ptr::null_mut(), class("SysListView32").as_ptr(), std::ptr::null());
+        (!lv.is_null()).then_some(lv)
+    }
+}
+
+/// Lit nom + position de chaque icône en passant par la mémoire du processus explorer.
+fn icon_positions() -> Option<Vec<(String, i32, i32)>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, POINT};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::*;
+    use windows_sys::Win32::System::Threading::*;
+    use windows_sys::Win32::UI::Controls::{LVIF_TEXT, LVITEMW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let lv = desktop_listview()?;
+        let count = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0) as i32;
+        if count <= 0 {
+            return Some(vec![]);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(lv, &mut pid);
+        let proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return None;
+        }
+        let item_sz = std::mem::size_of::<LVITEMW>();
+        let total = item_sz + 520 * 2 + 16;
+        let remote = VirtualAllocEx(proc, std::ptr::null(), total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if remote.is_null() {
+            CloseHandle(proc);
+            return None;
+        }
+        let text_remote = (remote as usize + item_sz) as *mut u16;
+        let pt_remote = (remote as usize + item_sz + 520 * 2) as *mut POINT;
+        let mut out = Vec::new();
+        for i in 0..count {
+            let mut item: LVITEMW = std::mem::zeroed();
+            item.mask = LVIF_TEXT;
+            item.iItem = i;
+            item.pszText = text_remote;
+            item.cchTextMax = 260;
+            let mut written = 0usize;
+            windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(
+                proc, remote, &item as *const _ as *const _, item_sz, &mut written,
+            );
+            let n = SendMessageW(lv, LVM_GETITEMTEXTW, i as usize, remote as isize);
+            if n <= 0 {
+                continue;
+            }
+            let mut name = vec![0u16; 262];
+            let mut read = 0usize;
+            ReadProcessMemory(proc, text_remote as *const _, name.as_mut_ptr() as *mut _, 520, &mut read);
+            let len = name.iter().position(|&c| c == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&name[..len]);
+            if SendMessageW(lv, LVM_GETITEMPOSITION, i as usize, pt_remote as isize) == 0 {
+                continue;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            ReadProcessMemory(proc, pt_remote as *const _, &mut pt as *mut _ as *mut _, std::mem::size_of::<POINT>(), &mut read);
+            out.push((name, pt.x, pt.y));
+        }
+        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+        CloseHandle(proc);
+        Some(out)
+    }
+}
+
+fn apply_icon_positions(list: &[(String, i32, i32)]) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let Some(current) = icon_positions() else { return 0 };
+    let Some(lv) = desktop_listview() else { return 0 };
+    let mut n = 0;
+    for (idx, (name, _, _)) in current.iter().enumerate() {
+        if let Some((_, x, y)) = list.iter().find(|(n2, _, _)| n2.eq_ignore_ascii_case(name)) {
+            let lparam = ((*y as u32 as isize & 0xFFFF) << 16) | (*x as u32 as isize & 0xFFFF);
+            unsafe { SendMessageW(lv, LVM_SETITEMPOSITION, idx, lparam) };
+            n += 1;
+        }
+    }
+    n
+}

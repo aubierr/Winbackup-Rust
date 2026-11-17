@@ -1,0 +1,83 @@
+//! Réglages : `winbackup.json` à côté de l'exécutable (mêmes noms que la version C# quand ils existent).
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Settings {
+    /// 0 = automatique, sinon nombre de dossiers copiés en même temps
+    pub parallel_sources: usize,
+    /// 0 = automatique, sinon nombre de threads de copie
+    pub copy_threads: usize,
+    /// Nouvelles tentatives par fichier en cas d'échec
+    pub max_retry_attempts: u32,
+    pub retry_base_delay_seconds: u64,
+    pub verify_after_copy: bool,
+    pub default_network_path: String,
+    pub default_local_path: String,
+    /// "Dark" ou "Light"
+    pub default_theme: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            parallel_sources: 0,
+            copy_threads: 0,
+            max_retry_attempts: 1,
+            retry_base_delay_seconds: 1,
+            verify_after_copy: true,
+            default_network_path: r"\\192.168.0.210\Public".into(),
+            default_local_path: r"C:\Sauv".into(),
+            default_theme: "Dark".into(),
+        }
+    }
+}
+
+fn config_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("winbackup.json")))
+        .unwrap_or_else(|| PathBuf::from("winbackup.json"))
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        std::fs::read_to_string(config_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(config_path(), json);
+        }
+    }
+
+    pub fn dark(&self) -> bool {
+        !self.default_theme.eq_ignore_ascii_case("light")
+    }
+}
+
+/// Destination par défaut : NAS s'il répond, sinon disque local — `<base>\Sauv_<date>\<machine>`.
+pub fn default_backup_root(s: &Settings) -> PathBuf {
+    let date = crate::util::today_stamp();
+    let machine = crate::util::machine_name();
+    let net = PathBuf::from(&s.default_network_path);
+    // Test rapide (le NAS éteint ne doit pas bloquer l'ouverture de l'application)
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe = net.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(probe.is_dir());
+    });
+    let reachable = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false);
+    let base = if reachable { net } else { PathBuf::from(&s.default_local_path) };
+    let base = if reachable { base } else { PathBuf::from(format!("{}_{}", base.display(), date)) };
+    if reachable {
+        base.join(format!("Sauv_{date}")).join(machine)
+    } else {
+        base.join(machine)
+    }
+}

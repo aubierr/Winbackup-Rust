@@ -1,0 +1,49 @@
+[package]
+name = "winbackup"
+version = "3.0.0"
+edition = "2021"
+description = "Sauvegarde et restauration rapides d'un poste Windows (réécriture Rust, légère)"
+authors = ["Kévin A"]
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.55"
+rfd = { version = "0.15", default-features = false }
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+png = { version = "0.18.1", default-features = false }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_IO",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Ioctl",
+  "Win32_Security",
+  "Win32_UI_Shell",
+  "Win32_UI_Controls",
+  "Win32_System_Console",
+  "Win32_System_SystemInformation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Printing",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+]
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
