@@ -81,6 +81,17 @@ pub fn run(argv: &[String]) -> i32 {
             print!("{HELP}");
             0
         }
+        #[cfg(feature = "selftest")]
+        "selftest" => {
+            let r = crate::selftest::run();
+            for (name, ok) in &r.checks {
+                println!("{} {name}", if *ok { "OK    " } else { "ÉCHEC " });
+            }
+            let bad = r.checks.iter().filter(|c| !c.1).count();
+            println!("
+{} contrôle(s), {} échec(s)", r.checks.len(), bad);
+            if r.ok() { 0 } else { 1 }
+        }
         "list" => {
             for f in paths::default_system_folders() {
                 println!("{:<22} {}{}", f.display, f.path.display(), if f.available() { "" } else { "  (absent)" });
