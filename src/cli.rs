@@ -140,6 +140,11 @@ pub fn run(argv: &[String]) -> i32 {
                 .filter(|p| wanted == "all" || wanted.split(',').any(|w| w.trim() == p.name.to_lowercase()))
                 .collect();
             println!("Destination : {}", dest.display());
+            if let Some(msg) = profiles::password_reminder(&profs) {
+                println!("
+⚠  {msg}
+");
+            }
             let req = BackupRequest { dest, folders, custom: a.values("--add").into_iter().map(PathBuf::from).collect(), profiles: profs, options };
             report(&ops::backup(&req, &settings, &shared, &log))
         }

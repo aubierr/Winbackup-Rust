@@ -112,6 +112,37 @@ pub fn close_processes(names: &[&str]) -> Vec<String> {
     open
 }
 
+/// Rappel à afficher avant la sauvegarde : les mots de passe des navigateurs Chromium ne sont pas repris
+/// (chiffrés avec le compte Windows). `None` si aucun navigateur concerné n'est sélectionné.
+pub fn password_reminder(selected: &[Profile]) -> Option<String> {
+    let lines: Vec<String> = selected
+        .iter()
+        .filter_map(|p| {
+            let url = match p.name {
+                "Chrome" => "chrome://password-manager/passwords",
+                "Edge" => "edge://wallet/passwords",
+                "Opera" => "opera://password-manager/passwords",
+                "Brave" => "brave://password-manager/passwords",
+                "Vivaldi" => "vivaldi://password-manager/settings",
+                _ => return None,
+            };
+            Some(format!("  • {} : {}", p.display, url))
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Les mots de passe enregistrés dans ces navigateurs ne seront PAS repris sur le nouveau poste (ils sont chiffrés avec votre compte Windows).
+
+Exportez-les avant de continuer (Paramètres > Gestionnaire de mots de passe > Exporter), ou activez la synchronisation du navigateur :
+
+{}",
+        lines.join("
+")
+    ))
+}
+
 /// Navigateurs Chromium : leur `Local State` contient une clé de chiffrement propre au poste.
 pub fn is_chromium(name: &str) -> bool {
     matches!(name, "Chrome" | "Edge" | "Brave" | "Vivaldi" | "Opera")
@@ -344,5 +375,13 @@ mod tests {
         assert_eq!(closed, vec!["wbtestapp".to_string()]);
         assert!(child.try_wait().unwrap().is_some(), "le processus doit être terminé");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_reminder_lists_chromium_browsers_only() {
+        let mk = |name: &'static str| Profile { name, display: name, process: "", path: PathBuf::new(), selected: true };
+        assert!(password_reminder(&[mk("Firefox"), mk("Thunderbird")]).is_none());
+        let m = password_reminder(&[mk("Edge"), mk("Firefox"), mk("Chrome")]).unwrap();
+        assert!(m.contains("edge://wallet/passwords") && m.contains("chrome://password-manager/passwords") && !m.contains("Firefox"));
     }
 }
