@@ -83,3 +83,23 @@ pub fn default_backup_root(s: &Settings) -> PathBuf {
         PathBuf::from(&s.default_local_path).join(machine)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_root_has_no_date_and_one_folder_per_machine() {
+        let s = Settings { default_network_path: r"Z:\inexistant
+as".into(), ..Settings::default() };
+        assert_eq!(s.default_local_path, r"C:\Sauv_WinBackup");
+        let local = default_backup_root(&s);
+        assert_eq!(local, PathBuf::from(r"C:\Sauv_WinBackup").join(crate::util::machine_name()));
+
+        let base = std::env::temp_dir().join(format!("wb_nas_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let s = Settings { default_network_path: base.display().to_string(), ..Settings::default() };
+        assert_eq!(default_backup_root(&s), base.join("Sauv_WinBackup").join(crate::util::machine_name()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
