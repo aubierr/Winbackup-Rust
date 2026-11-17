@@ -194,6 +194,21 @@ impl App {
             self.push_log(Level::Warn, "Rien à sauvegarder : sélectionnez au moins un dossier ou un profil".into());
             return;
         }
+        // Rappel : les mots de passe des navigateurs ne sont pas repris
+        if let Some(msg) = profiles::password_reminder(&req.profiles) {
+            let answer = rfd::MessageDialog::new()
+                .set_title("Mots de passe des navigateurs")
+                .set_description(format!("{msg}
+
+Continuer la sauvegarde ?"))
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer != rfd::MessageDialogResult::Yes {
+                self.push_log(Level::Warn, "Sauvegarde annulée : exportez d'abord les mots de passe des navigateurs".into());
+                return;
+            }
+        }
         self.begin("Sauvegarde");
         self.push_log(Level::Info, format!("Sauvegarde vers {}", req.dest.display()));
         let (tx, ctx, shared, settings) = (self.tx.clone(), ctx.clone(), self.shared.clone(), self.settings.clone());
