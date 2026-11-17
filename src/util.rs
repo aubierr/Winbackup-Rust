@@ -88,10 +88,6 @@ pub fn now_stamp() -> String {
     )
 }
 
-pub fn today_stamp() -> String {
-    now_stamp()[..10].to_string()
-}
-
 pub fn machine_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
 }

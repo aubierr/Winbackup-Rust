@@ -190,7 +190,7 @@ fn read_backup(dir: &Path) -> Option<FoundBackup> {
     Some(FoundBackup { path: dir.to_path_buf(), date, machine, user: m.user })
 }
 
-/// Cherche dans `root` les dossiers `<prefix>*` (ex. `Sauv_2026-11-17`) et leurs sous-dossiers (un par poste)
+/// Cherche dans `root` les dossiers `<prefix>*` (ex. `Sauv`, ou `Sauv_2026-11-17` des anciennes versions) et leurs sous-dossiers (un par poste)
 /// qui contiennent une sauvegarde WinBackup (tous les postes ; le tri met ensuite celui-ci en premier).
 pub fn find_backups_in(root: &Path, prefix: &str) -> Vec<FoundBackup> {
     let mut found = Vec::new();
@@ -216,10 +216,11 @@ pub fn find_backups_in(root: &Path, prefix: &str) -> Vec<FoundBackup> {
 pub fn find_backups(settings: &Settings) -> Vec<FoundBackup> {
     let mut found = Vec::new();
     let net = PathBuf::from(&settings.default_network_path);
-    found.extend(find_backups_in(&net, "Sauv_"));
+    found.extend(find_backups_in(&net, "Sauv"));
     let local = PathBuf::from(&settings.default_local_path);
-    if let (Some(parent), Some(stem)) = (local.parent(), local.file_name()) {
-        found.extend(find_backups_in(parent, &stem.to_string_lossy()));
+    // Le dossier local contient directement les postes ; on regarde aussi ses voisins « Sauv* » (anciennes versions)
+    if let Some(parent) = local.parent() {
+        found.extend(find_backups_in(parent, "Sauv"));
     }
     // Sauvegardes de ce poste d'abord (le nom du poste est conservé après remplacement), puis les plus récentes
     let me = machine_name().to_lowercase();

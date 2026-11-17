@@ -29,7 +29,7 @@ impl Default for Settings {
             retry_base_delay_seconds: 1,
             verify_after_copy: true,
             default_network_path: r"\\192.168.0.210\Public".into(),
-            default_local_path: r"C:\Sauv".into(),
+            default_local_path: format!(r"C:\{BACKUP_FOLDER}"),
             default_theme: "Dark".into(),
         }
     }
@@ -61,9 +61,13 @@ impl Settings {
     }
 }
 
-/// Destination par défaut : NAS s'il répond, sinon disque local — `<base>\Sauv_<date>\<machine>`.
+/// Nom du dossier de sauvegarde, sans date.
+pub const BACKUP_FOLDER: &str = "Sauv_WinBackup";
+
+/// Destination par défaut : NAS s'il répond (`<NAS>\Sauv_WinBackup\<poste>`), sinon disque local (`C:\Sauv_WinBackup\<poste>`).
+/// Sans date dans le chemin : un remplacement de poste réparti sur plusieurs jours reste dans un seul dossier
+/// (la copie incrémentale ne recopie que ce qui a changé).
 pub fn default_backup_root(s: &Settings) -> PathBuf {
-    let date = crate::util::today_stamp();
     let machine = crate::util::machine_name();
     let net = PathBuf::from(&s.default_network_path);
     // Test rapide (le NAS éteint ne doit pas bloquer l'ouverture de l'application)
@@ -73,11 +77,9 @@ pub fn default_backup_root(s: &Settings) -> PathBuf {
         let _ = tx.send(probe.is_dir());
     });
     let reachable = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false);
-    let base = if reachable { net } else { PathBuf::from(&s.default_local_path) };
-    let base = if reachable { base } else { PathBuf::from(format!("{}_{}", base.display(), date)) };
     if reachable {
-        base.join(format!("Sauv_{date}")).join(machine)
+        net.join(BACKUP_FOLDER).join(machine)
     } else {
-        base.join(machine)
+        PathBuf::from(&s.default_local_path).join(machine)
     }
 }
