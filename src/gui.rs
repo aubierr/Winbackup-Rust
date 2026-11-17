@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 const MAX_LOG_LINES: usize = 3000;
 
 enum Msg {
+    Found(Vec<ops::FoundBackup>),
     Log(Level, String),
     Stats(Vec<SourceStat>),
     Done(Box<Outcome>),
@@ -40,6 +41,9 @@ struct App {
     source: String,
     source_info: String,
     source_checked: String,
+    found: Vec<ops::FoundBackup>,
+    searching: bool,
+    source_auto: bool,
     restore_profiles: bool,
     log: Vec<(Level, String)>,
     stats: Vec<SourceStat>,
@@ -106,17 +110,21 @@ impl App {
         let logo = load_icon().map(|i| cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba), egui::TextureOptions::LINEAR));
         let (tx, rx) = channel();
         let options = Options { verify: settings.verify_after_copy, ..Options::default() };
+        let default_dest = default_backup_root(&settings).display().to_string();
         let mut app = App {
-            dest: default_backup_root(&settings).display().to_string(),
+            dest: default_dest.clone(),
             settings,
             tab: Tab::Backup,
             folders: paths::default_system_folders(),
             profiles: profiles::all_profiles(),
             custom: Vec::new(),
             options,
-            source: String::new(),
+            source: default_dest.clone(),
             source_info: String::new(),
             source_checked: String::new(),
+            found: Vec::new(),
+            searching: false,
+            source_auto: true,
             restore_profiles: true,
             log: Vec::new(),
             stats: Vec::new(),
@@ -131,6 +139,7 @@ impl App {
             dark,
             logo,
         };
+        app.search_backups(&cc.egui_ctx);
         app.push_log(Level::Info, format!("{} dossier(s) système détecté(s), {} profil(s) disponible(s)",
             app.folders.iter().filter(|f| f.available()).count(),
             app.profiles.iter().filter(|p| p.available()).count()));
@@ -245,6 +254,16 @@ Continuer la sauvegarde ?"))
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Log(l, s) => self.push_log(l, s),
+                Msg::Found(f) => {
+                    self.searching = false;
+                    if let Some(first) = f.first() {
+                        self.push_log(Level::Info, format!("{} sauvegarde(s) trouvée(s) aux emplacements par défaut", f.len()));
+                        if self.source_auto {
+                            self.source = first.path.display().to_string();
+                        }
+                    }
+                    self.found = f;
+                }
                 Msg::Stats(s) => {
                     let (size, files) = s.iter().fold((0, 0), |a, x| (a.0 + x.size, a.1 + x.files));
                     for x in &s {
@@ -272,6 +291,19 @@ Continuer la sauvegarde ?"))
                 }
             }
         }
+    }
+
+    /// Cherche les sauvegardes existantes en arrière-plan (un NAS éteint ne doit pas figer l'interface).
+    fn search_backups(&mut self, ctx: &egui::Context) {
+        if self.searching {
+            return;
+        }
+        self.searching = true;
+        let (tx, ctx, settings) = (self.tx.clone(), ctx.clone(), self.settings.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Found(ops::find_backups(&settings)));
+            ctx.request_repaint();
+        });
     }
 
     fn check_source(&mut self) {
@@ -386,7 +418,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().id_salt("main").auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_enabled_ui(!busy, |ui| match self.tab {
                     Tab::Backup => self.ui_backup(ui),
-                    Tab::Restore => self.ui_restore(ui),
+                    Tab::Restore => self.ui_restore(ui, &ctx),
                     Tab::Settings => self.ui_settings(ui),
                 });
             });
@@ -614,17 +646,47 @@ impl App {
         ui.add_space(8.0);
     }
 
-    fn ui_restore(&mut self, ui: &mut egui::Ui) {
+    fn ui_restore(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let dark = self.dark;
         let pal = style::palette(dark);
         style::card(ui, dark, Some(style::icon::FOLDER), "Sauvegarde à restaurer", |ui| {
             ui.horizontal(|ui| {
                 let w = ui.available_width() - 130.0;
-                ui.add(egui::TextEdit::singleline(&mut self.source).desired_width(w).margin(egui::Margin::symmetric(10, 8)));
+                if ui.add(egui::TextEdit::singleline(&mut self.source).desired_width(w).margin(egui::Margin::symmetric(10, 8))).changed() {
+                    self.source_auto = false;
+                }
                 if style::icon_button(ui, style::icon::FOLDER, "Parcourir").clicked() {
                     if let Some(p) = Self::pick_folder("Dossier de la sauvegarde") {
                         self.source = p.display().to_string();
+                        self.source_auto = false;
                     }
+                }
+            });
+            // Sauvegardes trouvées aux emplacements par défaut
+            ui.horizontal(|ui| {
+                if self.searching {
+                    ui.spinner();
+                    ui.label(RichText::new("Recherche des sauvegardes…").color(pal.weak));
+                } else if self.found.is_empty() {
+                    ui.label(RichText::new("Aucune sauvegarde trouvée aux emplacements par défaut.").color(pal.weak));
+                } else {
+                    let current = self.found.iter().find(|b| b.path.display().to_string() == self.source).map(|b| b.label()).unwrap_or_else(|| "Sauvegardes trouvées…".into());
+                    let mut chosen = None;
+                    egui::ComboBox::from_id_salt("found").width(ui.available_width() - 110.0).selected_text(current).show_ui(ui, |ui| {
+                        for b in &self.found {
+                            if ui.selectable_label(b.path.display().to_string() == self.source, b.label()).clicked() {
+                                chosen = Some(b.path.display().to_string());
+                            }
+                        }
+                    });
+                    if let Some(c) = chosen {
+                        self.source = c;
+                        self.source_auto = false;
+                    }
+                }
+                if !self.searching && ui.small_button("Actualiser").clicked() {
+                    self.source_auto = true;
+                    self.search_backups(ctx);
                 }
             });
             self.check_source();
