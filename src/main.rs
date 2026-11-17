@@ -8,6 +8,8 @@ mod gui;
 mod ops;
 mod paths;
 mod profiles;
+#[cfg(any(test, feature = "selftest"))]
+mod selftest;
 mod storage;
 mod style;
 mod util;

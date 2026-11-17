@@ -48,3 +48,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[features]
+# Commande « selftest » (absente de l'exécutable normal)
+selftest = []

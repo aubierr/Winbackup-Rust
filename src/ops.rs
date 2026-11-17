@@ -462,6 +462,11 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
 // ───────────────────────── Restauration ─────────────────────────
 
 pub fn restore(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn) -> Outcome {
+    restore_with(req, settings, shared, log, profiles::all_profiles())
+}
+
+/// Restauration avec une liste de profils connus fournie (permet de tester sans toucher aux vrais profils).
+pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn, known_profiles: Vec<Profile>) -> Outcome {
     let start = Instant::now();
     let root = &req.source;
     let mut out = Outcome { kind: "RESTAURATION", root: root.clone(), ..Default::default() };
@@ -508,7 +513,7 @@ pub fn restore(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, 
     }
 
     // Profils présents dans la sauvegarde
-    let all = profiles::all_profiles();
+    let all = known_profiles;
     let profiles_root = root.join(PROFILES_DIR);
     let mut restore_profiles: Vec<Profile> = Vec::new();
     if req.restore_profiles && profiles_root.is_dir() {

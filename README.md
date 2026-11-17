@@ -67,6 +67,17 @@ Limites connues (propres à Windows et aux navigateurs, pas à WinBackup) :
 - Si une application n'a pas pu être fermée, ses fichiers verrouillés en exclusivité (cookies, sessions) sont signalés
   dans le rapport comme non copiés ; les autres fichiers ouverts sont lus en partage.
 
+## Contrôler une installation (sans alourdir le programme)
+
+Les tests ne sont pas dans l'exécutable normal. `cargo test` lance 45 contrôles de sauvegarde puis restauration
+sur de fausses données (dossiers avec accents, chemins > 260 caractères, lecture seule ; Chrome, Firefox,
+Thunderbird, Outlook, Pense-bêtes). Pour obtenir une version avec la commande `winbackup selftest`, utilisable
+sur le poste de test :
+
+```
+cargo build --release --features selftest
+```
+
 ## Compiler
 
 Prérequis : Rust (rustup) + Visual Studio Build Tools (charge de travail C++).
