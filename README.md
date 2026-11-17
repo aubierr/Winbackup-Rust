@@ -1,7 +1,7 @@
 # WinBackup 3.0 (Rust)
 
 Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste Windows avant son remplacement
-(dossiers utilisateur, navigateurs, messagerie, Office, bureau, lecteurs réseau, imprimantes, programmes).
+(dossiers utilisateur, navigateurs, messagerie, bureau, lecteurs réseau, imprimantes, programmes).
 
 | | WinBackup 2.12 (.NET/WPF) | WinBackup 3.0 (Rust) |
 |---|---|---|
@@ -53,8 +53,7 @@ d'identifiants de composants à la racine…), caches, `.ost`. Edge : 275 Mo →
 |---|---|---|
 | Chrome, Edge, Brave, Vivaldi, Opera | Profil complet sans caches ni composants ; extensions utilisateur conservées | `Local State` **fusionné** : liste des profils et préférences restaurées, mais la clé de chiffrement du poste actuel est conservée (celle de l'ancien poste rendrait le navigateur incapable de lire ses données). |
 | Firefox, Thunderbird | Profils + `profiles.ini`, `installs.ini` ; journaux SQLite (`-wal`) conservés | `profiles.ini` adapté : sections `[Install…]` retirées, profil réellement utilisé de l'ancienne installation repris par défaut ; reconstruit si absent. Mots de passe (`key4.db` + `logins.json`) portables. |
-| Outlook | Signatures, modèles, dictionnaire, `RoamCache` ; `.ost` exclus (recréés) | Copie. Les `.pst` sont dans Documents. Le profil de messagerie (registre) n'est pas sauvegardé : le compte se reconfigure à l'ouverture. |
-| Pense-bêtes | `LocalState` avec `plum.sqlite-wal` (notes récentes) | Copie, application fermée |
+| Outlook | Signatures, `RoamCache` ; `.ost` exclus (recréés) | Copie. Les `.pst` sont dans Documents. Le profil de messagerie (registre) n'est pas sauvegardé : le compte se reconfigure à l'ouverture. |
 
 Fermeture des applications : demande de fermeture normale d'abord (le navigateur enregistre cookies, session et bases),
 arrêt forcé seulement après 6 s.
@@ -71,7 +70,7 @@ Limites connues (propres à Windows et aux navigateurs, pas à WinBackup) :
 
 Les tests ne sont pas dans l'exécutable normal. `cargo test` lance 45 contrôles de sauvegarde puis restauration
 sur de fausses données (dossiers avec accents, chemins > 260 caractères, lecture seule ; Chrome, Firefox,
-Thunderbird, Outlook, Pense-bêtes). Pour obtenir une version avec la commande `winbackup selftest`, utilisable
+Thunderbird, Outlook). Pour obtenir une version avec la commande `winbackup selftest`, utilisable
 sur le poste de test :
 
 ```

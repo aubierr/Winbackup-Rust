@@ -37,14 +37,6 @@ pub fn all_profiles() -> Vec<Profile> {
         p("Thunderbird", "Thunderbird", "thunderbird", ra.join(r"Thunderbird\Profiles")),
         p("Outlook", "Outlook", "outlook", la.join(r"Microsoft\Outlook")),
         p("OutlookSignatures", "Signatures Outlook", "", ra.join(r"Microsoft\Signatures")),
-        p("OfficeTemplates", "Modèles Office", "", ra.join(r"Microsoft\Templates")),
-        p("OfficeDictionary", "Dictionnaire Office", "", ra.join(r"Microsoft\UProof")),
-        p(
-            "StickyNotes",
-            "Pense-bêtes",
-            "Microsoft.Notes",
-            la.join(r"Packages\Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe\LocalState"),
-        ),
     ]
 }
 
