@@ -616,7 +616,7 @@ impl App {
 
             // Colonne droite : applications + système + options
             let ui = &mut cols[1];
-            style::card(ui, dark, Some(style::icon::APPS), "Navigateurs, messagerie, Office", |ui| {
+            style::card(ui, dark, Some(style::icon::APPS), "Navigateurs et messagerie", |ui| {
                 for p in &mut self.profiles {
                     let avail = p.available();
                     let right = if !avail { "absent".to_string() } else { self.stats.iter().find(|s| s.path == p.path).map(|s| format_size(s.size)).unwrap_or_default() };
@@ -697,7 +697,7 @@ impl App {
         });
         ui.add_space(10.0);
         style::card(ui, dark, Some(style::icon::SETTINGS), "Éléments à restaurer", |ui| {
-            style::switch(ui, dark, &mut self.restore_profiles, "Profils (navigateurs, messagerie, Office)", "", true);
+            style::switch(ui, dark, &mut self.restore_profiles, "Profils (navigateurs et messagerie)", "", true);
             style::switch(ui, dark, &mut self.options.wallpaper, "Fond d'écran", "", true);
             style::switch(ui, dark, &mut self.options.icons, "Positions des icônes du bureau", "", true);
             style::switch(ui, dark, &mut self.options.resolution, "Résolution d'écran", "", true);

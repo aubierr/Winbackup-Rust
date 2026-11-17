@@ -211,7 +211,7 @@ fn thunderbird(base: &Path, r: &mut Report) {
     r.check("thunderbird : courriers restaurés", read(&profiles.join("qqq111.default-release/Mail/Local Folders/Archives")).as_deref() == Some("archives"));
 }
 
-/// Office / Outlook / Pense-bêtes : signatures, modèles, notes (avec journal), .ost exclus.
+/// Outlook : signatures, RoamCache, .ost exclus.
 fn office(base: &Path, r: &mut Report) {
     let sig = base.join("Signatures");
     write(&sig.join("Ma signature.htm"), "<p>Cordialement</p>");
@@ -220,15 +220,12 @@ fn office(base: &Path, r: &mut Report) {
     write(&outlook.join("RoamCache/Stream_Autocomplete.dat"), "auto");
     write(&outlook.join("compte@exemple.ost"), vec![1u8; 1000]);
     write(&outlook.join("Offline Address Books/x/oab.bin"), "oab");
-    let notes = base.join("LocalState");
-    write(&notes.join("plum.sqlite"), "base");
-    write(&notes.join("plum.sqlite-wal"), "notes-recentes");
-    let ps = vec![profile("OutlookSignatures", sig.clone()), profile("Outlook", outlook.clone()), profile("StickyNotes", notes.clone())];
+    let ps = vec![profile("OutlookSignatures", sig.clone()), profile("Outlook", outlook.clone())];
     let dest = base.join("sauv");
     let out = run_backup(&dest, vec![], ps.clone());
     r.check("office : sauvegarde complète", out.complete());
     r.check("office : .ost et carnets hors connexion exclus", !dest.join("Profiles/Outlook/compte@exemple.ost").exists() && !dest.join("Profiles/Outlook/Offline Address Books").exists());
-    for d in [&sig, &outlook, &notes] {
+    for d in [&sig, &outlook] {
         fs::remove_dir_all(d).unwrap();
     }
     let out = run_restore(&dest, ps);
@@ -236,7 +233,6 @@ fn office(base: &Path, r: &mut Report) {
     r.check("office : signature restaurée", read(&sig.join("Ma signature.htm")).as_deref() == Some("<p>Cordialement</p>"));
     r.check("office : images de signature restaurées", sig.join("Ma signature_files/logo.png").is_file());
     r.check("office : RoamCache Outlook restauré", outlook.join("RoamCache/Stream_Autocomplete.dat").is_file());
-    r.check("office : notes récentes (WAL) restaurées", read(&notes.join("plum.sqlite-wal")).as_deref() == Some("notes-recentes"));
 }
 
 #[cfg(test)]
