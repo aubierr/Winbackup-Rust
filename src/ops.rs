@@ -223,7 +223,6 @@ pub struct RestoreRequest {
 #[derive(Default)]
 pub struct Outcome {
     pub kind: &'static str,
-    pub root: PathBuf,
     pub failed_sources: usize,
     pub total_sources: usize,
     pub warnings: usize,
@@ -282,7 +281,7 @@ fn describe_plan(hw: &storage::Hardware, plan: &storage::Plan) -> String {
 
 pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn) -> Outcome {
     let start = Instant::now();
-    let mut out = Outcome { kind: "SAUVEGARDE", root: req.dest.clone(), ..Default::default() };
+    let mut out = Outcome { kind: "SAUVEGARDE", ..Default::default() };
     let mut timings = Timings(Vec::new());
     shared.reset();
 
@@ -469,7 +468,7 @@ pub fn restore(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, 
 pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn, known_profiles: Vec<Profile>) -> Outcome {
     let start = Instant::now();
     let root = &req.source;
-    let mut out = Outcome { kind: "RESTAURATION", root: root.clone(), ..Default::default() };
+    let mut out = Outcome { kind: "RESTAURATION", ..Default::default() };
     let mut timings = Timings(Vec::new());
     let mut notes: Vec<(Level, String)> = Vec::new();
     shared.reset();

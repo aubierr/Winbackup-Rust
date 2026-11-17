@@ -152,7 +152,7 @@ impl Section {
         Section { name: name.into(), lines: Vec::new() }
     }
     fn index(&self, key: &str) -> Option<usize> {
-        self.lines.iter().position(|l| l.split_once('=').map_or(false, |(k, _)| k.trim().eq_ignore_ascii_case(key)))
+        self.lines.iter().position(|l| l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key)))
     }
     fn get(&self, key: &str) -> Option<String> {
         self.index(key).map(|i| self.lines[i].split_once('=').unwrap().1.trim().to_string())
@@ -224,16 +224,16 @@ pub fn sanitize_profiles_ini(content: &str) -> String {
         let profiles: Vec<usize> = sections.iter().enumerate().filter(|(_, s)| is_profile(&s.name)).map(|(i, _)| i).collect();
         install_default
             .as_ref()
-            .and_then(|d| profiles.iter().copied().find(|&i| sections[i].get("Path").map_or(false, |p| same_path(&p, d))))
+            .and_then(|d| profiles.iter().copied().find(|&i| sections[i].get("Path").is_some_and(|p| same_path(&p, d))))
             .or_else(|| profiles.iter().copied().find(|&i| sections[i].get("Default").as_deref() == Some("1")))
             .or_else(|| profiles.first().copied())
     };
-    for i in 0..sections.len() {
-        if is_profile(&sections[i].name) {
+    for (i, sec) in sections.iter_mut().enumerate() {
+        if is_profile(&sec.name) {
             if Some(i) == default_idx {
-                sections[i].set("Default", "1");
+                sec.set("Default", "1");
             } else {
-                sections[i].remove("Default");
+                sec.remove("Default");
             }
         }
     }

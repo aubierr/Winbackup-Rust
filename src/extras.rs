@@ -273,7 +273,7 @@ pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resol
     if wallpaper {
         let found = std::fs::read_dir(&dir).ok().and_then(|rd| {
             rd.flatten().map(|e| e.path()).find(|p| {
-                p.file_stem().map_or(false, |s| s.eq_ignore_ascii_case("wallpaper")) && p.extension().is_some()
+                p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("wallpaper")) && p.extension().is_some()
             })
         });
         match found {

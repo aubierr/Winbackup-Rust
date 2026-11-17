@@ -85,7 +85,7 @@ pub fn link_speed_bps() -> u64 {
         for r in rows {
             // OperStatus 1 = Up ; Type 24 = boucle locale, 131 = tunnel
             if r.OperStatus == 1 && r.Type != 24 && r.Type != 131 {
-                best = best.max(r.TransmitLinkSpeed).min(u64::MAX);
+                best = best.max(r.TransmitLinkSpeed);
             }
         }
         FreeMibTable(table as *const _);
@@ -134,10 +134,8 @@ pub fn choose_threads(hw: &Hardware) -> usize {
         4 // lien 100 Mb/s : déjà saturé
     } else if hw.local == StorageKind::Ssd && !hw.involves_network {
         16
-    } else if hw.involves_network {
-        8
     } else {
-        8 // HDD ou inconnu : au-delà, les têtes font des allers-retours
+        8 // HDD, inconnu ou réseau rapide : au-delà, les têtes font des allers-retours
     };
     // Petit processeur : pas plus de 4 threads par cœur
     wanted.min((hw.cpus * 4).max(2))

@@ -245,7 +245,7 @@ mod tests {
     fn full_selftest_passes() {
         let r = super::run();
         let failed: Vec<_> = r.checks.iter().filter(|c| !c.1).map(|c| c.0.clone()).collect();
-        assert!(failed.is_empty(), "échecs : {failed:#?}");
+        assert!(r.ok() && failed.is_empty(), "échecs : {failed:#?}");
         assert!(r.checks.len() > 40);
     }
 }
