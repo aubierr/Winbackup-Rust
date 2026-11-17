@@ -190,45 +190,83 @@ fn read_backup(dir: &Path) -> Option<FoundBackup> {
     Some(FoundBackup { path: dir.to_path_buf(), date, machine, user: m.user })
 }
 
-/// Cherche dans `root` les dossiers `<prefix>*` (ex. `Sauv`, ou `Sauv_2026-11-17` des anciennes versions) et leurs sous-dossiers (un par poste)
-/// qui contiennent une sauvegarde WinBackup (tous les postes ; le tri met ensuite celui-ci en premier).
-pub fn find_backups_in(root: &Path, prefix: &str) -> Vec<FoundBackup> {
-    let mut found = Vec::new();
-    let Ok(rd) = std::fs::read_dir(root) else { return found };
-    let prefix = prefix.to_lowercase();
-    for e in rd.flatten() {
-        if !e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix) || !e.path().is_dir() {
-            continue;
+/// Exécute `f` sur chaque élément avec au plus 8 threads (les accès réseau se chevauchent au lieu de s'additionner).
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|s| {
+        for _ in 0..items.len().min(8) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let r = f(item);
+                out.lock().unwrap().push((i, r));
+            });
         }
-        if let Some(b) = read_backup(&e.path()) {
-            found.push(b);
-            continue;
-        }
-        if let Ok(sub) = std::fs::read_dir(e.path()) {
-            found.extend(sub.flatten().filter(|s| s.path().is_dir()).filter_map(|s| read_backup(&s.path())));
-        }
-    }
-    found
+    });
+    let mut v = out.into_inner().unwrap();
+    v.sort_by_key(|(i, _)| *i);
+    v.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Sauvegardes présentes aux emplacements par défaut (NAS, puis disque local) : celles de ce poste d'abord,
-/// de la plus récente à la plus ancienne.
-pub fn find_backups(settings: &Settings) -> Vec<FoundBackup> {
-    let mut found = Vec::new();
-    let net = PathBuf::from(&settings.default_network_path);
-    found.extend(find_backups_in(&net, "Sauv"));
-    let local = PathBuf::from(&settings.default_local_path);
-    // Le dossier local contient directement les postes ; on regarde aussi ses voisins « Sauv* » (anciennes versions)
-    if let Some(parent) = local.parent() {
-        found.extend(find_backups_in(parent, "Sauv"));
+/// Sauvegarde dans `dir`, ou une par sous-dossier (un par poste).
+fn backups_in_dir(dir: &Path) -> Vec<FoundBackup> {
+    if let Some(b) = read_backup(dir) {
+        return vec![b];
     }
-    // Sauvegardes de ce poste d'abord (le nom du poste est conservé après remplacement), puis les plus récentes
+    match std::fs::read_dir(dir) {
+        Ok(sub) => sub.flatten().filter(|s| s.path().is_dir()).filter_map(|s| read_backup(&s.path())).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Cherche dans `root` les dossiers `<prefix>*` (ex. `Sauv_Pharmagest`, ou `Sauv_2026-11-17` des anciennes versions)
+/// et leurs sous-dossiers (un par poste) qui contiennent une sauvegarde WinBackup (tous les postes ; le tri met
+/// ensuite celui-ci en premier). Les dossiers sont lus en parallèle (NAS).
+pub fn find_backups_in(root: &Path, prefix: &str) -> Vec<FoundBackup> {
+    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
+    let prefix = prefix.to_lowercase();
+    let dirs: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    par_map(&dirs, |d| backups_in_dir(d)).into_iter().flatten().collect()
+}
+
+/// Ce poste d'abord (le nom du poste est conservé après remplacement), puis du plus récent au plus ancien.
+pub fn sort_found(found: &mut Vec<FoundBackup>) {
     let me = machine_name().to_lowercase();
     found.sort_by(|a, b| {
         let (ma, mb) = (a.machine.to_lowercase() == me, b.machine.to_lowercase() == me);
         mb.cmp(&ma).then_with(|| b.date.cmp(&a.date))
     });
     found.dedup_by(|a, b| crate::util::norm_key(&a.path) == crate::util::norm_key(&b.path));
+}
+
+/// Recherche aux emplacements par défaut ; le disque local et le NAS sont explorés en même temps et chaque
+/// résultat est remis dès qu'il est prêt (`on_batch`) : un NAS lent ou éteint ne retarde pas les sauvegardes locales.
+pub fn find_backups_streaming(settings: &Settings, on_batch: &(dyn Fn(Vec<FoundBackup>) + Sync)) {
+    let net = PathBuf::from(&settings.default_network_path);
+    let local = PathBuf::from(&settings.default_local_path);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // Le dossier local est « Sauv_Pharmagest » (ou « Sauv » des anciennes versions) : on regarde ses voisins « Sauv* »
+            if let Some(parent) = local.parent() {
+                on_batch(find_backups_in(parent, "Sauv"));
+            }
+        });
+        s.spawn(|| on_batch(find_backups_in(&net, "Sauv")));
+    });
+}
+
+/// Sauvegardes présentes aux emplacements par défaut : celles de ce poste d'abord, de la plus récente à la plus ancienne.
+pub fn find_backups(settings: &Settings) -> Vec<FoundBackup> {
+    let all = std::sync::Mutex::new(Vec::new());
+    find_backups_streaming(settings, &|b| all.lock().unwrap().extend(b));
+    let mut found = all.into_inner().unwrap();
+    sort_found(&mut found);
     found
 }
 
