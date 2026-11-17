@@ -25,7 +25,6 @@ pub mod icon {
     pub const MOON: char = '\u{E708}';
     pub const CHECK: char = '\u{E73E}';
     pub const WARNING: char = '\u{E7BA}';
-    pub const ERROR: char = '\u{EA39}';
     pub const REPORT: char = '\u{E8A5}';
     pub const APPS: char = '\u{E71D}';
     pub const SYSTEM: char = '\u{E770}';

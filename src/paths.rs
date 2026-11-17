@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use windows_sys::core::GUID;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::*;
@@ -82,10 +82,6 @@ pub fn one_drive() -> Option<PathBuf> {
     p.is_dir().then_some(p)
 }
 
-pub fn public_root() -> PathBuf {
-    known(&FOLDERID_Public).unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
-}
-
 /// Dossiers publics existants (Bureau public, Documents publics…).
 pub fn public_folders() -> Vec<PathBuf> {
     [
@@ -100,12 +96,6 @@ pub fn public_folders() -> Vec<PathBuf> {
     .filter_map(|id| known(id))
     .filter(|p| p.is_dir())
     .collect()
-}
-
-pub fn is_public_path(p: &Path) -> bool {
-    let root = crate::util::norm_key(&public_root());
-    let k = crate::util::norm_key(p);
-    k == root || k.starts_with(&format!("{root}\\"))
 }
 
 /// Un dossier proposé à la sauvegarde.

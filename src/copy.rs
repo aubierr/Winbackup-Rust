@@ -52,10 +52,11 @@ fn is_component_id(name: &str) -> bool {
 impl Filter {
     /// Exclusions de base : fichiers cachés/système, desktop.ini, thumbs.db, *.tmp, *.cache.
     pub fn standard() -> Self {
-        let mut f = Filter::default();
-        f.names = vec!["desktop.ini".into(), "thumbs.db".into(), ".ds_store".into()];
-        f.exts = vec![".tmp".into(), ".cache".into()];
-        f
+        Filter {
+            names: vec!["desktop.ini".into(), "thumbs.db".into(), ".ds_store".into()],
+            exts: vec![".tmp".into(), ".cache".into()],
+            ..Filter::default()
+        }
     }
 
     /// Profils navigateurs / messagerie : sans caches ni composants régénérables, `.ost`, fichiers de verrou.
@@ -105,10 +106,10 @@ impl Filter {
 
     fn skip_dir(&self, name: &str, depth: usize) -> bool {
         let l = name.to_lowercase();
-        if self.dirs.iter().any(|d| *d == l) {
+        if self.dirs.contains(&l) {
             return true;
         }
-        if depth == 0 && (self.root_dirs.iter().any(|d| *d == l) || (self.component_ids && is_component_id(&l))) {
+        if depth == 0 && (self.root_dirs.contains(&l) || (self.component_ids && is_component_id(&l))) {
             return true;
         }
         self.public_system_dirs && matches!(l.as_str(), "ma musique" | "mes images" | "mes vidéos")
@@ -119,7 +120,7 @@ impl Filter {
             return true;
         }
         let l = name.to_lowercase();
-        if self.names.iter().any(|n| *n == l) {
+        if self.names.contains(&l) {
             return true;
         }
         self.exts.iter().any(|e| l.ends_with(e.as_str()))
@@ -402,9 +403,6 @@ pub struct Task {
 #[derive(Default, Clone, Debug)]
 pub struct TaskResult {
     pub label: String,
-    pub src: PathBuf,
-    pub dst: PathBuf,
-    pub files: u64,
     pub copied: u64,
     pub skipped: u64,
     pub failed: u64,
@@ -425,8 +423,6 @@ impl TaskResult {
 
 struct TaskState {
     label: String,
-    src: PathBuf,
-    dst: PathBuf,
     pending: AtomicU64,
     files: AtomicU64,
     copied: AtomicU64,
@@ -493,8 +489,6 @@ pub fn run(tasks: Vec<Task>, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>
         .map(|t| {
             Arc::new(TaskState {
                 label: t.label.clone(),
-                src: t.src.clone(),
-                dst: t.dst.clone(),
                 pending: AtomicU64::new(0),
                 files: AtomicU64::new(0),
                 copied: AtomicU64::new(0),
@@ -559,9 +553,6 @@ pub fn run(tasks: Vec<Task>, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>
         .iter()
         .map(|s| TaskResult {
             label: s.label.clone(),
-            src: s.src.clone(),
-            dst: s.dst.clone(),
-            files: s.files.load(Relaxed),
             copied: s.copied.load(Relaxed),
             skipped: s.skipped.load(Relaxed),
             failed: s.failed.load(Relaxed),

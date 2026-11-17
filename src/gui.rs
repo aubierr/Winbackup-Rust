@@ -84,7 +84,7 @@ fn load_icon() -> Option<egui::IconData> {
         let e = &ico[6 + i * 16..6 + (i + 1) * 16];
         let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
         let off = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
-        if ico.get(off..off + 4) == Some(&[0x89, b'P', b'N', b'G']) && best.map_or(true, |(_, s)| size > s) {
+        if ico.get(off..off + 4) == Some(&[0x89, b'P', b'N', b'G']) && best.is_none_or(|(_, s)| size > s) {
             best = Some((off, size));
         }
     }
@@ -347,17 +347,17 @@ impl eframe::App for App {
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(14, 18)))
-            .show_inside(ui, |ui| self.ui_sidebar(ui, &ctx));
+            .show(ui, |ui| self.ui_sidebar(ui, &ctx));
 
         // ── Dock du bas : actions, progression, journal
         egui::Panel::bottom("dock")
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(20, 12)))
-            .show_inside(ui, |ui| self.ui_dock(ui, &ctx));
+            .show(ui, |ui| self.ui_dock(ui, &ctx));
 
         // ── Contenu
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(24, 18))).show_inside(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(24, 18))).show(ui, |ui| {
             let busy = self.busy();
             let (title, sub) = match self.tab {
                 Tab::Backup => ("Sauvegarde", "Choisissez ce qui doit être copié, puis lancez la sauvegarde."),
