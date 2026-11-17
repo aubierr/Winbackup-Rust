@@ -48,31 +48,96 @@ pub fn all_profiles() -> Vec<Profile> {
     ]
 }
 
-/// Ferme les applications en une seule commande (une attente, pas 2 s par processus).
-pub fn close_processes(names: &[&str]) -> Vec<String> {
+/// Processus (noms d'exécutable en minuscules, sans `.exe`) actuellement en cours.
+fn running_processes() -> std::collections::HashSet<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut set = std::collections::HashSet::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return set;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e);
+        while ok != 0 {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let name = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
+            set.insert(name.strip_suffix(".exe").unwrap_or(&name).to_string());
+            ok = Process32NextW(snap, &mut e);
+        }
+        CloseHandle(snap);
+    }
+    set
+}
+
+fn taskkill(names: &[String], force: bool) {
     use std::os::windows::process::CommandExt;
-    let mut closed = Vec::new();
     let mut cmd = std::process::Command::new("taskkill");
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut any = false;
-    for n in names.iter().filter(|n| !n.is_empty()) {
+    for n in names {
         cmd.arg("/IM").arg(format!("{n}.exe"));
-        any = true;
     }
-    if !any {
-        return closed;
+    if force {
+        cmd.arg("/F");
     }
-    cmd.arg("/F");
-    if let Ok(out) = cmd.output() {
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        for n in names {
-            if !n.is_empty() && text.to_lowercase().contains(&format!("\"{}.exe\"", n.to_lowercase())) {
-                closed.push(n.to_string());
+    let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+}
+
+/// Ferme les applications : d'abord proprement (le navigateur enregistre cookies, session, bases),
+/// puis de force celles qui restent après 6 s. Retourne les applications qui tournaient.
+pub fn close_processes(names: &[&str]) -> Vec<String> {
+    let wanted: Vec<String> = names.iter().filter(|n| !n.is_empty()).map(|n| n.to_lowercase()).collect();
+    let running = running_processes();
+    let open: Vec<String> = wanted.iter().filter(|n| running.contains(*n)).cloned().collect();
+    if open.is_empty() {
+        return Vec::new();
+    }
+    taskkill(&open, false);
+    let start = std::time::Instant::now();
+    let mut left = open.clone();
+    while start.elapsed() < std::time::Duration::from_secs(6) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let now = running_processes();
+        left.retain(|n| now.contains(n));
+        if left.is_empty() {
+            break;
+        }
+    }
+    if !left.is_empty() {
+        taskkill(&left, true);
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+    open
+}
+
+/// Navigateurs Chromium : leur `Local State` contient une clé de chiffrement propre au poste.
+pub fn is_chromium(name: &str) -> bool {
+    matches!(name, "Chrome" | "Edge" | "Brave" | "Vivaldi" | "Opera")
+}
+
+/// Restaure `Local State` (liste des profils, préférences globales) sans la clé de chiffrement de l'ancien poste :
+/// celle du poste actuel est conservée, sinon retirée (le navigateur en recrée une). Sans cela, le navigateur
+/// ne pourrait plus déchiffrer ses propres données sur le nouveau poste.
+pub fn merge_local_state(backup_file: &std::path::Path, dest_file: &std::path::Path) -> Result<(), String> {
+    let read = |p: &std::path::Path| -> Option<serde_json::Value> {
+        serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok()
+    };
+    let mut saved = read(backup_file).ok_or("Local State illisible dans la sauvegarde")?;
+    let current_crypt = read(dest_file).and_then(|v| v.get("os_crypt").cloned());
+    if let Some(obj) = saved.as_object_mut() {
+        match current_crypt {
+            Some(c) => {
+                obj.insert("os_crypt".into(), c);
+            }
+            None => {
+                obj.remove("os_crypt");
             }
         }
     }
-    std::thread::sleep(std::time::Duration::from_millis(600));
-    closed
+    let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+    std::fs::write(dest_file, json).map_err(|e| e.to_string())
 }
 
 // ───────────── profiles.ini (Firefox / Thunderbird) ─────────────
@@ -239,5 +304,45 @@ mod tests {
         assert_eq!(s.iter().find(|x| x.name == "Profile1").unwrap().get("Default").as_deref(), Some("1"));
         assert_eq!(s.iter().find(|x| x.name == "Profile0").unwrap().get("Name").as_deref(), Some("default"));
         assert!(build_profiles_ini(&[]).is_none());
+    }
+
+    #[test]
+    fn local_state_keeps_current_crypt_key() {
+        let d = std::env::temp_dir().join(format!("wb_ls_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (b, t) = (d.join("backup.json"), d.join("dest.json"));
+        std::fs::write(&b, r#"{"os_crypt":{"encrypted_key":"ANCIEN"},"profile":{"info_cache":{"Default":{"name":"Moi"}}}}"#).unwrap();
+        std::fs::write(&t, r#"{"os_crypt":{"encrypted_key":"NOUVEAU"}}"#).unwrap();
+        merge_local_state(&b, &t).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&t).unwrap()).unwrap();
+        assert_eq!(v["os_crypt"]["encrypted_key"], "NOUVEAU");
+        assert_eq!(v["profile"]["info_cache"]["Default"]["name"], "Moi");
+        // destination sans Local State : la clé de l'ancien poste est retirée
+        let t2 = d.join("none.json");
+        merge_local_state(&b, &t2).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&t2).unwrap()).unwrap();
+        assert!(v.get("os_crypt").is_none() && v["profile"].is_object());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn chromium_detection_and_no_process_when_absent() {
+        assert!(is_chromium("Edge") && !is_chromium("Firefox"));
+        assert!(close_processes(&["winbackup-inexistant-xyz"]).is_empty());
+    }
+
+    #[test]
+    fn close_processes_stops_a_running_app() {
+        // Processus de test à nous (copie de ping.exe sous un nom unique) : jamais une application de l'utilisateur
+        let dir = std::env::temp_dir().join(format!("wb_kill_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("wbtestapp.exe");
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &exe).unwrap();
+        let mut child = std::process::Command::new(&exe).args(["-t", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let closed = close_processes(&["wbtestapp"]);
+        assert_eq!(closed, vec!["wbtestapp".to_string()]);
+        assert!(child.try_wait().unwrap().is_some(), "le processus doit être terminé");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

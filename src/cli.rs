@@ -13,7 +13,7 @@ Sans argument : interface graphique.
 
 Usage console :
   winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,...|all]
-                    [--no-system] [--no-verify] [--network-drives] [--resolution]
+                    [--no-system] [--no-verify] [--no-close] [--network-drives] [--resolution]
   winbackup restore --from DOSSIER [--no-profiles] [--no-verify] [--network-drives] [--resolution]
   winbackup analyze [--add DOSSIER]...
   winbackup list    (dossiers système et profils détectés)
@@ -67,6 +67,7 @@ pub fn run(argv: &[String]) -> i32 {
         resolution: a.flag("--resolution"),
         network_drives: a.flag("--network-drives"),
         verify: !a.flag("--no-verify") && settings.verify_after_copy,
+        close_apps: !a.flag("--no-close"),
         ..Options::default()
     };
 

@@ -42,6 +42,31 @@ Destination par défaut : `\\192.168.0.210\Public\Sauv_<date>\<poste>` si le NAS
 - Parallélisme adapté au matériel : 1 dossier à la fois sur lien 100 Mb/s, 2 sur HDD/NAS/petit CPU, 3 sur SSD ≥ 4 cœurs ;
   threads plafonnés à 4 par cœur.
 
+## Profils : ce qui est copié, ce qui est restauré
+
+Mesuré sur de vrais profils (Brave, Edge, Thunderbird) : la compression (zlib) ne gagne que 14 à 23 % car ces
+données sont déjà compressées, pour un temps de copie très supérieur : **pas de compression**. Le gain vient
+des exclusions : composants téléchargés par le navigateur (Safe Browsing, Widevine, ProvenanceData, dossiers
+d'identifiants de composants à la racine…), caches, `.ost`. Edge : 275 Mo → 32 Mo.
+
+| Logiciel | Sauvegarde | Restauration |
+|---|---|---|
+| Chrome, Edge, Brave, Vivaldi, Opera | Profil complet sans caches ni composants ; extensions utilisateur conservées | `Local State` **fusionné** : liste des profils et préférences restaurées, mais la clé de chiffrement du poste actuel est conservée (celle de l'ancien poste rendrait le navigateur incapable de lire ses données). |
+| Firefox, Thunderbird | Profils + `profiles.ini`, `installs.ini` ; journaux SQLite (`-wal`) conservés | `profiles.ini` adapté : sections `[Install…]` retirées, profil réellement utilisé de l'ancienne installation repris par défaut ; reconstruit si absent. Mots de passe (`key4.db` + `logins.json`) portables. |
+| Outlook | Signatures, modèles, dictionnaire, `RoamCache` ; `.ost` exclus (recréés) | Copie. Les `.pst` sont dans Documents. Le profil de messagerie (registre) n'est pas sauvegardé : le compte se reconfigure à l'ouverture. |
+| Pense-bêtes | `LocalState` avec `plum.sqlite-wal` (notes récentes) | Copie, application fermée |
+
+Fermeture des applications : demande de fermeture normale d'abord (le navigateur enregistre cookies, session et bases),
+arrêt forcé seulement après 6 s.
+
+Limites connues (propres à Windows et aux navigateurs, pas à WinBackup) :
+- Mots de passe et cookies Chromium : chiffrés avec le compte Windows, illisibles sur un autre poste. Exportez-les avant
+  (`chrome://password-manager`), ou activez la synchronisation du navigateur.
+- Sur un autre poste, un navigateur Chromium peut réinitialiser certains réglages protégés ou désactiver des extensions
+  installées hors du store (signature des préférences liée au poste).
+- Si une application n'a pas pu être fermée, ses fichiers verrouillés en exclusivité (cookies, sessions) sont signalés
+  dans le rapport comme non copiés ; les autres fichiers ouverts sont lus en partage.
+
 ## Compiler
 
 Prérequis : Rust (rustup) + Visual Studio Build Tools (charge de travail C++).
