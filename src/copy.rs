@@ -1,0 +1,715 @@
+//! Moteur de copie natif (remplace robocopy).
+//!
+//! * un ou plusieurs « scanners » parcourent les dossiers sources et alimentent une file bornée ;
+//! * un pool de threads copie les fichiers avec `CopyFileExW` (copie côté noyau, dates conservées) ;
+//! * copie incrémentale : un fichier déjà identique (taille + date à 2 s près) est ignoré ;
+//! * jamais de suppression à destination (pas de mode miroir) ;
+//! * la même mécanique sert à la vérification (mode `Verify`) : comparaison source ↔ destination.
+
+use crate::storage::Plan;
+use crate::util::{long_path, overlaps, wide};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows_sys::Win32::Storage::FileSystem::{
+    CopyFileExW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+};
+
+const COPY_FILE_ALLOW_DECRYPTED_DESTINATION: u32 = 0x8;
+const COPY_FILE_NO_BUFFERING: u32 = 0x1000;
+const ATTR_HS: u32 = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+/// Tolérance sur les dates (NAS, clés USB exFAT/FAT32) : 2 s en unités de 100 ns.
+const TIME_TOLERANCE: u64 = 20_000_000;
+const NO_BUFFERING_MIN: u64 = 64 * 1024 * 1024;
+const MAX_LISTED: usize = 50;
+
+// ───────────────────────── Filtre ─────────────────────────
+
+/// Exclusions appliquées à une copie (équivalent de /XA:HS /XF /XD de robocopy).
+#[derive(Clone, Debug, Default)]
+pub struct Filter {
+    dirs: Vec<String>,
+    names: Vec<String>,
+    exts: Vec<String>,
+    public_system_dirs: bool,
+}
+
+impl Filter {
+    /// Exclusions de base : fichiers cachés/système, desktop.ini, thumbs.db, *.tmp, *.cache.
+    pub fn standard() -> Self {
+        let mut f = Filter::default();
+        f.names = vec!["desktop.ini".into(), "thumbs.db".into(), ".ds_store".into()];
+        f.exts = vec![".tmp".into(), ".cache".into()];
+        f
+    }
+
+    /// Profils navigateurs / messagerie : sans caches régénérables, `.ost`, fichiers de verrou.
+    pub fn profile() -> Self {
+        let mut f = Filter::standard();
+        for d in [
+            "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache", "DawnCache",
+            "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache", "CacheStorage", "ScriptCache",
+            "Crashpad", "component_crx_cache", "optimization_guide_model_store", "Offline Address Books",
+        ] {
+            f.dirs.push(d.to_lowercase());
+        }
+        for e in [".ost", ".lock", ".slt", ".sqlite-wal", ".sqlite-shm"] {
+            f.exts.push(e.into());
+        }
+        f
+    }
+
+    pub fn with_public_dirs(mut self) -> Self {
+        self.public_system_dirs = true;
+        self
+    }
+
+    fn skip_dir(&self, name: &str) -> bool {
+        let l = name.to_lowercase();
+        if self.dirs.iter().any(|d| *d == l) {
+            return true;
+        }
+        self.public_system_dirs && matches!(l.as_str(), "ma musique" | "mes images" | "mes vidéos")
+    }
+
+    fn skip_file(&self, name: &str, attrs: u32) -> bool {
+        if attrs & ATTR_HS != 0 {
+            return true;
+        }
+        let l = name.to_lowercase();
+        if self.names.iter().any(|n| *n == l) {
+            return true;
+        }
+        self.exts.iter().any(|e| l.ends_with(e.as_str()))
+    }
+}
+
+// ───────────────────────── Parcours ─────────────────────────
+
+pub struct FileEntry {
+    pub src: PathBuf,
+    pub dst: Option<PathBuf>,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+/// Parcourt `src`. Si `dst` est fourni, crée les dossiers de destination (sauf si `create_dirs` est faux).
+/// `on_file` renvoie `false` pour arrêter le parcours.
+pub fn walk(
+    src: &Path,
+    dst: Option<&Path>,
+    create_dirs: bool,
+    filter: &Filter,
+    cancel: &AtomicBool,
+    on_err: &mut dyn FnMut(String),
+    on_file: &mut dyn FnMut(FileEntry) -> bool,
+) {
+    // Source = un fichier unique
+    if let Ok(md) = std::fs::metadata(long_path(src)) {
+        if md.is_file() {
+            let name = src.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if !filter.skip_file(&name, md.file_attributes()) {
+                let d = dst.map(|d| {
+                    if create_dirs {
+                        let _ = std::fs::create_dir_all(long_path(d));
+                    }
+                    d.join(&name)
+                });
+                on_file(FileEntry { src: src.to_path_buf(), dst: d, size: md.len(), mtime: md.last_write_time() });
+            }
+            return;
+        }
+    }
+
+    let mut stack: Vec<(PathBuf, Option<PathBuf>)> = vec![(src.to_path_buf(), dst.map(|d| d.to_path_buf()))];
+    if create_dirs {
+        if let Some(d) = dst {
+            if let Err(e) = std::fs::create_dir_all(long_path(d)) {
+                on_err(format!("Création de {} impossible : {e}", d.display()));
+            }
+        }
+    }
+    while let Some((sdir, ddir)) = stack.pop() {
+        if cancel.load(Relaxed) {
+            return;
+        }
+        let rd = match std::fs::read_dir(long_path(&sdir)) {
+            Ok(r) => r,
+            Err(e) => {
+                on_err(format!("Lecture de {} impossible : {e}", sdir.display()));
+                continue;
+            }
+        };
+        for entry in rd {
+            let Ok(entry) = entry else { continue };
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if ft.is_dir() {
+                if ft.is_symlink() || filter.skip_dir(&name_s) {
+                    continue;
+                }
+                // Les jonctions apparaissent comme dossiers : on les écarte via les attributs.
+                if let Ok(md) = entry.metadata() {
+                    if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        continue;
+                    }
+                }
+                let sub_s = sdir.join(&name);
+                let sub_d = ddir.as_ref().map(|d| d.join(&name));
+                if create_dirs {
+                    if let Some(d) = &sub_d {
+                        if let Err(e) = std::fs::create_dir_all(long_path(d)) {
+                            on_err(format!("Création de {} impossible : {e}", d.display()));
+                            continue;
+                        }
+                    }
+                }
+                stack.push((sub_s, sub_d));
+            } else if ft.is_file() {
+                let Ok(md) = entry.metadata() else { continue };
+                let attrs = md.file_attributes();
+                if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || filter.skip_file(&name_s, attrs) {
+                    continue;
+                }
+                let fe = FileEntry {
+                    src: sdir.join(&name),
+                    dst: ddir.as_ref().map(|d| d.join(&name)),
+                    size: md.len(),
+                    mtime: md.last_write_time(),
+                };
+                if !on_file(fe) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Taille et nombre de fichiers d'une source (utilisé par « Analyser »).
+pub fn measure(src: &Path, filter: &Filter, cancel: &AtomicBool) -> (u64, u64) {
+    let (mut size, mut count) = (0u64, 0u64);
+    walk(src, None, false, filter, cancel, &mut |_| {}, &mut |f| {
+        size += f.size;
+        count += 1;
+        true
+    });
+    (size, count)
+}
+
+/// La source contient-elle au moins un fichier copiable ? (s'arrête au premier)
+pub fn has_content(src: &Path, filter: &Filter) -> bool {
+    let mut found = false;
+    let cancel = AtomicBool::new(false);
+    walk(src, None, false, filter, &cancel, &mut |_| {}, &mut |_| {
+        found = true;
+        false
+    });
+    found
+}
+
+// ───────────────────────── Copie d'un fichier ─────────────────────────
+
+struct CopyCtx<'a> {
+    shared: &'a Shared,
+    last: i64,
+}
+
+unsafe extern "system" fn progress_cb(
+    _total: i64,
+    transferred: i64,
+    _stream_total: i64,
+    _stream_transferred: i64,
+    _stream: u32,
+    _reason: u32,
+    _src: windows_sys::Win32::Foundation::HANDLE,
+    _dst: windows_sys::Win32::Foundation::HANDLE,
+    data: *const c_void,
+) -> u32 {
+    let ctx = &mut *(data as *mut CopyCtx);
+    let delta = transferred - ctx.last;
+    if delta > 0 {
+        ctx.shared.done_bytes.fetch_add(delta as u64, Relaxed);
+        ctx.last = transferred;
+    }
+    if ctx.shared.cancel.load(Relaxed) {
+        1 // PROGRESS_CANCEL
+    } else {
+        0 // PROGRESS_CONTINUE
+    }
+}
+
+fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Result<()> {
+    let s = wide(long_path(src).as_os_str());
+    let d = wide(long_path(dst).as_os_str());
+    let flags = COPY_FILE_ALLOW_DECRYPTED_DESTINATION | if size >= NO_BUFFERING_MIN { COPY_FILE_NO_BUFFERING } else { 0 };
+    let mut ctx = CopyCtx { shared, last: 0 };
+    for attempt in 0..2 {
+        ctx.last = 0;
+        let mut cancel: i32 = 0;
+        let ok = unsafe {
+            CopyFileExW(s.as_ptr(), d.as_ptr(), Some(progress_cb), &mut ctx as *mut _ as *const c_void, &mut cancel, flags)
+        };
+        if ok != 0 {
+            if ctx.last < size as i64 {
+                shared.done_bytes.fetch_add((size as i64 - ctx.last) as u64, Relaxed);
+            }
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        // 5 = accès refusé : destination en lecture seule → on retire l'attribut et on réessaie
+        if attempt == 0 && err.raw_os_error() == Some(5) && dst.exists() {
+            unsafe { SetFileAttributesW(d.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+            continue;
+        }
+        return Err(err);
+    }
+    unreachable!()
+}
+
+fn describe(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(32) | Some(33) => "fichier verrouillé par une autre application".into(),
+        Some(5) => "accès refusé".into(),
+        Some(112) => "espace disque insuffisant".into(),
+        Some(1235) => "copie annulée".into(),
+        _ => e.to_string(),
+    }
+}
+
+/// Date + taille identiques à 2 s près ?
+fn same_file(dst: &Path, size: u64, mtime: u64) -> bool {
+    match std::fs::metadata(long_path(dst)) {
+        Ok(m) => m.len() == size && m.last_write_time().abs_diff(mtime) <= TIME_TOLERANCE,
+        Err(_) => false,
+    }
+}
+
+// ───────────────────────── Pilotage ─────────────────────────
+
+/// Compteurs partagés avec l'interface (lecture sans verrou).
+#[derive(Default)]
+pub struct Shared {
+    pub cancel: AtomicBool,
+    pub scanned_files: AtomicU64,
+    pub scanned_bytes: AtomicU64,
+    pub done_files: AtomicU64,
+    pub done_bytes: AtomicU64,
+    pub failed_files: AtomicU64,
+    pub current: Mutex<String>,
+}
+
+impl Shared {
+    pub fn reset(&self) {
+        for a in [&self.scanned_files, &self.scanned_bytes, &self.done_files, &self.done_bytes, &self.failed_files] {
+            a.store(0, Relaxed);
+        }
+        *self.current.lock().unwrap() = String::new();
+    }
+    pub fn set_current(&self, s: &str) {
+        *self.current.lock().unwrap() = s.to_string();
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Copy,
+    Verify,
+}
+
+pub struct Task {
+    pub label: String,
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub filter: Arc<Filter>,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct TaskResult {
+    pub label: String,
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub files: u64,
+    pub copied: u64,
+    pub skipped: u64,
+    pub failed: u64,
+    pub bytes: u64,
+    pub source_missing: bool,
+    pub errors: Vec<String>,
+    /// Vérification : fichiers absents ou différents (liste tronquée)
+    pub mismatches: Vec<String>,
+    pub mismatch_count: u64,
+    pub cancelled: bool,
+}
+
+impl TaskResult {
+    pub fn ok(&self) -> bool {
+        !self.source_missing && self.failed == 0 && self.mismatch_count == 0 && !self.cancelled && self.errors.is_empty()
+    }
+}
+
+struct TaskState {
+    label: String,
+    src: PathBuf,
+    dst: PathBuf,
+    pending: AtomicU64,
+    files: AtomicU64,
+    copied: AtomicU64,
+    skipped: AtomicU64,
+    failed: AtomicU64,
+    bytes: AtomicU64,
+    missing: AtomicBool,
+    mismatch_count: AtomicU64,
+    errors: Mutex<Vec<String>>,
+    mismatches: Mutex<Vec<String>>,
+}
+
+impl TaskState {
+    fn push_error(&self, e: String) {
+        let mut v = self.errors.lock().unwrap();
+        if v.len() < MAX_LISTED * 4 {
+            v.push(e);
+        }
+    }
+}
+
+struct Job {
+    task: Arc<TaskState>,
+    src: PathBuf,
+    dst: PathBuf,
+    size: u64,
+    mtime: u64,
+}
+
+pub struct RunOptions {
+    pub plan: Plan,
+    pub retries: u32,
+    pub retry_delay: Duration,
+}
+
+/// Regroupe les tâches dont les destinations se chevauchent : elles s'exécutent l'une après l'autre.
+fn group_overlapping(tasks: &[Task]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, t) in tasks.iter().enumerate() {
+        let hits: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.iter().any(|&j| overlaps(&tasks[j].dst, &t.dst)))
+            .map(|(gi, _)| gi)
+            .collect();
+        if hits.is_empty() {
+            groups.push(vec![i]);
+            continue;
+        }
+        let first = hits[0];
+        for &gi in hits.iter().skip(1).rev() {
+            let extra = groups.remove(gi);
+            groups[first].extend(extra);
+        }
+        groups[first].push(i);
+    }
+    groups
+}
+
+/// Exécute les tâches (copie ou vérification). Retourne un résultat par tâche, dans l'ordre.
+pub fn run(tasks: Vec<Task>, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) -> Vec<TaskResult> {
+    let states: Vec<Arc<TaskState>> = tasks
+        .iter()
+        .map(|t| {
+            Arc::new(TaskState {
+                label: t.label.clone(),
+                src: t.src.clone(),
+                dst: t.dst.clone(),
+                pending: AtomicU64::new(0),
+                files: AtomicU64::new(0),
+                copied: AtomicU64::new(0),
+                skipped: AtomicU64::new(0),
+                failed: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                missing: AtomicBool::new(false),
+                mismatch_count: AtomicU64::new(0),
+                errors: Mutex::new(Vec::new()),
+                mismatches: Mutex::new(Vec::new()),
+            })
+        })
+        .collect();
+
+    let groups = group_overlapping(&tasks);
+    let queue: Mutex<VecDeque<Vec<usize>>> = Mutex::new(groups.into_iter().collect());
+    let (tx, rx) = sync_channel::<Job>(2048);
+    let rx: Mutex<Receiver<Job>> = Mutex::new(rx);
+    let n_scanners = opts.plan.parallel_sources.max(1).min(tasks.len().max(1));
+    let n_workers = opts.plan.threads.max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..n_workers {
+            scope.spawn(|| loop {
+                let job = { rx.lock().unwrap().recv() };
+                let Ok(job) = job else { break };
+                process_job(job, mode, opts, shared);
+            });
+        }
+        let mut scanners = Vec::new();
+        for _ in 0..n_scanners {
+            let tx = tx.clone();
+            let queue = &queue;
+            let tasks = &tasks;
+            let states = &states;
+            scanners.push(scope.spawn(move || loop {
+                let group = queue.lock().unwrap().pop_front();
+                let Some(group) = group else { break };
+                let last = group.len() - 1;
+                for (pos, &i) in group.iter().enumerate() {
+                    if shared.cancelled() {
+                        break;
+                    }
+                    scan_task(&tasks[i], &states[i], mode, &tx, shared);
+                    if pos != last {
+                        // La tâche suivante écrit peut-être au même endroit : on attend la fin de celle-ci.
+                        while states[i].pending.load(Relaxed) > 0 && !shared.cancelled() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            }));
+        }
+        drop(tx);
+        for s in scanners {
+            let _ = s.join();
+        }
+    });
+
+    let cancelled = shared.cancelled();
+    states
+        .iter()
+        .map(|s| TaskResult {
+            label: s.label.clone(),
+            src: s.src.clone(),
+            dst: s.dst.clone(),
+            files: s.files.load(Relaxed),
+            copied: s.copied.load(Relaxed),
+            skipped: s.skipped.load(Relaxed),
+            failed: s.failed.load(Relaxed),
+            bytes: s.bytes.load(Relaxed),
+            source_missing: s.missing.load(Relaxed),
+            errors: s.errors.lock().unwrap().clone(),
+            mismatches: s.mismatches.lock().unwrap().clone(),
+            mismatch_count: s.mismatch_count.load(Relaxed),
+            cancelled,
+        })
+        .collect()
+}
+
+fn scan_task(task: &Task, st: &Arc<TaskState>, mode: Mode, tx: &std::sync::mpsc::SyncSender<Job>, shared: &Arc<Shared>) {
+    shared.set_current(&task.label);
+    if !task.src.exists() {
+        st.missing.store(true, Relaxed);
+        st.push_error(format!("Source introuvable : {}", task.src.display()));
+        return;
+    }
+    let create = mode == Mode::Copy;
+    let mut errors: Vec<String> = Vec::new();
+    walk(
+        &task.src,
+        Some(&task.dst),
+        create,
+        &task.filter,
+        &shared.cancel,
+        &mut |e| errors.push(e),
+        &mut |f| {
+            st.files.fetch_add(1, Relaxed);
+            shared.scanned_files.fetch_add(1, Relaxed);
+            shared.scanned_bytes.fetch_add(f.size, Relaxed);
+            st.pending.fetch_add(1, Relaxed);
+            let job = Job { task: st.clone(), src: f.src, dst: f.dst.unwrap(), size: f.size, mtime: f.mtime };
+            if tx.send(job).is_err() {
+                return false;
+            }
+            !shared.cancelled()
+        },
+    );
+    for e in errors {
+        st.push_error(e);
+    }
+}
+
+fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
+    let st = &job.task;
+    if shared.cancelled() {
+        st.pending.fetch_sub(1, Relaxed);
+        return;
+    }
+    match mode {
+        Mode::Verify => {
+            if !same_file(&job.dst, job.size, job.mtime) {
+                st.mismatch_count.fetch_add(1, Relaxed);
+                let mut v = st.mismatches.lock().unwrap();
+                if v.len() < MAX_LISTED {
+                    v.push(job.src.display().to_string());
+                }
+            }
+            shared.done_files.fetch_add(1, Relaxed);
+            shared.done_bytes.fetch_add(job.size, Relaxed);
+        }
+        Mode::Copy => {
+            if same_file(&job.dst, job.size, job.mtime) {
+                st.skipped.fetch_add(1, Relaxed);
+                shared.done_bytes.fetch_add(job.size, Relaxed);
+            } else {
+                let mut last_err = None;
+                for attempt in 0..=opts.retries {
+                    match copy_file(&job.src, &job.dst, job.size, shared) {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            let fatal = shared.cancelled() || matches!(e.raw_os_error(), Some(2) | Some(3) | Some(112));
+                            last_err = Some(e);
+                            if fatal || attempt == opts.retries {
+                                break;
+                            }
+                            std::thread::sleep(opts.retry_delay);
+                        }
+                    }
+                }
+                match last_err {
+                    None => {
+                        st.copied.fetch_add(1, Relaxed);
+                        st.bytes.fetch_add(job.size, Relaxed);
+                    }
+                    Some(e) => {
+                        if !shared.cancelled() {
+                            st.failed.fetch_add(1, Relaxed);
+                            shared.failed_files.fetch_add(1, Relaxed);
+                            st.push_error(format!("{} : {}", job.src.display(), describe(&e)));
+                        }
+                    }
+                }
+            }
+            shared.done_files.fetch_add(1, Relaxed);
+        }
+    }
+    st.pending.fetch_sub(1, Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("winbackup_test_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn opts() -> RunOptions {
+        RunOptions { plan: Plan { parallel_sources: 2, threads: 4 }, retries: 0, retry_delay: Duration::from_millis(1) }
+    }
+
+    fn make_src(root: &Path) {
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir_all(root.join("Cache")).unwrap();
+        fs::create_dir_all(root.join("vide")).unwrap();
+        fs::write(root.join("x.txt"), "hello").unwrap();
+        fs::write(root.join("a/y.bin"), vec![7u8; 100_000]).unwrap();
+        fs::write(root.join("a/b/z.txt"), "z").unwrap();
+        fs::write(root.join("desktop.ini"), "x").unwrap();
+        fs::write(root.join("junk.tmp"), "x").unwrap();
+        fs::write(root.join("Cache/c.dat"), "x").unwrap();
+        fs::write(root.join("mail.ost"), "x").unwrap();
+    }
+
+    #[test]
+    fn round_trip_standard() {
+        let base = tmp("rt");
+        let (src, dst, back) = (base.join("src"), base.join("dst"), base.join("back"));
+        make_src(&src);
+        let shared = Arc::new(Shared::default());
+        let f = Arc::new(Filter::standard());
+        let mk = |s: &Path, d: &Path| Task { label: "t".into(), src: s.into(), dst: d.into(), filter: f.clone() };
+
+        let r = run(vec![mk(&src, &dst)], Mode::Copy, &opts(), &shared);
+        assert!(r[0].ok(), "{:?}", r[0].errors);
+        // desktop.ini et *.tmp exclus ; Cache et .ost copiés avec le filtre standard
+        assert_eq!(r[0].copied, 5);
+        assert!(!dst.join("desktop.ini").exists());
+        assert!(dst.join("vide").is_dir(), "les dossiers vides sont recréés");
+        assert_eq!(fs::read(dst.join("a/y.bin")).unwrap().len(), 100_000);
+
+        // Deuxième passe : tout est ignoré (incrémental)
+        let r = run(vec![mk(&src, &dst)], Mode::Copy, &opts(), &shared);
+        assert_eq!((r[0].copied, r[0].skipped), (0, 5));
+
+        let v = run(vec![mk(&src, &dst)], Mode::Verify, &opts(), &shared);
+        assert!(v[0].ok());
+
+        // Restauration puis comparaison
+        let r = run(vec![mk(&dst, &back)], Mode::Copy, &opts(), &shared);
+        assert!(r[0].ok());
+        assert_eq!(fs::read_to_string(back.join("a/b/z.txt")).unwrap(), "z");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn profile_filter_skips_caches() {
+        let base = tmp("prof");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        make_src(&src);
+        let shared = Arc::new(Shared::default());
+        let t = Task { label: "p".into(), src: src.clone(), dst: dst.clone(), filter: Arc::new(Filter::profile()) };
+        let r = run(vec![t], Mode::Copy, &opts(), &shared);
+        assert_eq!(r[0].copied, 3);
+        assert!(!dst.join("Cache").exists());
+        assert!(!dst.join("mail.ost").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_detects_missing_and_changed() {
+        let base = tmp("ver");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        make_src(&src);
+        let shared = Arc::new(Shared::default());
+        let f = Arc::new(Filter::standard());
+        let mk = |m| (vec![Task { label: "t".into(), src: src.clone(), dst: dst.clone(), filter: f.clone() }], m);
+        let (t, m) = mk(Mode::Copy);
+        run(t, m, &opts(), &shared);
+        fs::remove_file(dst.join("x.txt")).unwrap();
+        fs::write(dst.join("a/b/z.txt"), "changé et plus long").unwrap();
+        let (t, m) = mk(Mode::Verify);
+        let r = run(t, m, &opts(), &shared);
+        assert_eq!(r[0].mismatch_count, 2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_source_is_reported() {
+        let base = tmp("miss");
+        let shared = Arc::new(Shared::default());
+        let t = Task { label: "m".into(), src: base.join("nope"), dst: base.join("d"), filter: Arc::new(Filter::standard()) };
+        let r = run(vec![t], Mode::Copy, &opts(), &shared);
+        assert!(r[0].source_missing && !r[0].ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overlapping_destinations_are_grouped() {
+        let f = Arc::new(Filter::standard());
+        let mk = |d: &str| Task { label: d.into(), src: "C:\\s".into(), dst: d.into(), filter: f.clone() };
+        let tasks = vec![mk(r"C:\a"), mk(r"C:\b"), mk(r"C:\a\sub"), mk(r"C:\c")];
+        let g = group_overlapping(&tasks);
+        assert_eq!(g.len(), 3);
+        assert!(g.iter().any(|x| x == &vec![0, 2]));
+    }
+}

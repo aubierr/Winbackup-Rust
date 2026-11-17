@@ -1,0 +1,163 @@
+//! Mode console : `winbackup backup|restore|analyze|list …` (scripts, postes sans OpenGL).
+
+use crate::config::{default_backup_root, Settings};
+use crate::copy::Shared;
+use crate::ops::{self, BackupRequest, Level, Options, RestoreRequest};
+use crate::{paths, profiles, util};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const HELP: &str = "WinBackup — sauvegarde/restauration rapide d'un poste Windows
+
+Sans argument : interface graphique.
+
+Usage console :
+  winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,...|all]
+                    [--no-system] [--no-verify] [--network-drives] [--resolution]
+  winbackup restore --from DOSSIER [--no-profiles] [--no-verify] [--network-drives] [--resolution]
+  winbackup analyze [--add DOSSIER]...
+  winbackup list    (dossiers système et profils détectés)
+  winbackup help
+";
+
+fn attach_console() {
+    // L'exécutable est de type « fenêtre » : on se rattache à la console parente pour afficher du texte.
+    unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
+}
+
+struct Args {
+    v: Vec<String>,
+}
+impl Args {
+    fn flag(&self, name: &str) -> bool {
+        self.v.iter().any(|a| a == name)
+    }
+    fn values(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.v.len() {
+            if self.v[i] == name && i + 1 < self.v.len() {
+                out.push(self.v[i + 1].clone());
+                i += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+    fn value(&self, name: &str) -> Option<String> {
+        self.values(name).into_iter().next()
+    }
+}
+
+pub fn run(argv: &[String]) -> i32 {
+    attach_console();
+    let a = Args { v: argv[1..].to_vec() };
+    let settings = Settings::load();
+    let shared = Arc::new(Shared::default());
+    let log = |lvl: Level, m: String| {
+        let tag = match lvl {
+            Level::Info => "   ",
+            Level::Warn => "⚠  ",
+            Level::Error => "❌ ",
+        };
+        println!("{tag}{m}");
+    };
+
+    let options = Options {
+        resolution: a.flag("--resolution"),
+        network_drives: a.flag("--network-drives"),
+        verify: !a.flag("--no-verify") && settings.verify_after_copy,
+        ..Options::default()
+    };
+
+    // Ctrl+C annule proprement
+    let sh = shared.clone();
+    CTRL_SHARED.set(sh).ok();
+    unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(ctrl_handler), 1) };
+
+    match argv[0].as_str() {
+        "help" | "--help" | "-h" | "/?" => {
+            print!("{HELP}");
+            0
+        }
+        "list" => {
+            for f in paths::default_system_folders() {
+                println!("{:<22} {}{}", f.display, f.path.display(), if f.available() { "" } else { "  (absent)" });
+            }
+            println!();
+            for p in profiles::all_profiles() {
+                println!("{:<22} {}{}", p.display, p.path.display(), if p.available() { "" } else { "  (absent)" });
+            }
+            0
+        }
+        "analyze" => {
+            let mut src: Vec<(String, PathBuf)> = if a.flag("--no-system") {
+                vec![]
+            } else {
+                paths::default_system_folders().into_iter().filter(|f| f.available()).map(|f| (f.display, f.path)).collect()
+            };
+            src.extend(a.values("--add").into_iter().map(|p| (p.clone(), PathBuf::from(p))));
+            let t = std::time::Instant::now();
+            let stats = ops::analyze(&src, &shared);
+            let (mut size, mut files) = (0, 0);
+            for s in &stats {
+                println!("{:<24} {:>10} fichiers {:>12}", s.name, s.files, util::format_size(s.size));
+                size += s.size;
+                files += s.files;
+            }
+            println!("{:<24} {:>10} fichiers {:>12}   ({})", "TOTAL", files, util::format_size(size), util::format_duration(t.elapsed()));
+            0
+        }
+        "backup" => {
+            let dest = a.value("--dest").map(PathBuf::from).unwrap_or_else(|| default_backup_root(&settings));
+            let folders = if a.flag("--no-system") {
+                vec![]
+            } else {
+                paths::default_system_folders().into_iter().filter(|f| f.available()).collect()
+            };
+            let wanted = a.value("--profiles").unwrap_or_default().to_lowercase();
+            let profs: Vec<_> = profiles::all_profiles()
+                .into_iter()
+                .filter(|p| wanted == "all" || wanted.split(',').any(|w| w.trim() == p.name.to_lowercase()))
+                .collect();
+            println!("Destination : {}", dest.display());
+            let req = BackupRequest { dest, folders, custom: a.values("--add").into_iter().map(PathBuf::from).collect(), profiles: profs, options };
+            report(&ops::backup(&req, &settings, &shared, &log))
+        }
+        "restore" => {
+            let Some(from) = a.value("--from") else {
+                eprintln!("--from DOSSIER est obligatoire");
+                return 2;
+            };
+            let req = RestoreRequest { source: PathBuf::from(from), options, restore_profiles: !a.flag("--no-profiles") };
+            report(&ops::restore(&req, &settings, &shared, &log))
+        }
+        other => {
+            eprintln!("Commande inconnue : {other}\n{HELP}");
+            2
+        }
+    }
+}
+
+fn report(o: &ops::Outcome) -> i32 {
+    println!("\n{}", o.summary);
+    if let Some(r) = &o.report {
+        println!("Rapport : {}", r.display());
+    }
+    if o.complete() {
+        0
+    } else if o.cancelled {
+        130
+    } else {
+        1
+    }
+}
+
+static CTRL_SHARED: std::sync::OnceLock<Arc<Shared>> = std::sync::OnceLock::new();
+
+unsafe extern "system" fn ctrl_handler(_t: u32) -> i32 {
+    if let Some(s) = CTRL_SHARED.get() {
+        s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    1
+}
