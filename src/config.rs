@@ -53,7 +53,7 @@ impl Settings {
 
     /// Anciennes valeurs par défaut enregistrées par les versions précédentes : remplacées par les nouvelles.
     fn migrate(mut self) -> Self {
-        if self.default_local_path.trim_end_matches('\').eq_ignore_ascii_case(r"C:\Sauv") {
+        if self.default_local_path.trim_end_matches('\\').eq_ignore_ascii_case(r"C:\Sauv") {
             self.default_local_path = Settings::default().default_local_path;
         }
         self
