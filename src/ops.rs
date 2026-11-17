@@ -536,11 +536,13 @@ pub fn restore(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, 
         tasks.push(Task { label: m.backup_name.clone(), src, dst, filter: filter_for(m) });
     }
     for p in &restore_profiles {
+        // Chromium : « Local State » est fusionné à part (clé de chiffrement du poste conservée)
+        let filter = if profiles::is_chromium(p.name) { Filter::profile().without_file("Local State") } else { Filter::profile() };
         tasks.push(Task {
             label: format!("Profil {}", p.display),
             src: profiles_root.join(p.name),
             dst: p.path.clone(),
-            filter: Arc::new(Filter::profile()),
+            filter: Arc::new(filter),
         });
     }
 
@@ -558,6 +560,21 @@ pub fn restore(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, 
         copy::run(tasks, Mode::Copy, &run_options(settings, plan), shared)
     });
     let copy_elapsed = copy_start.elapsed();
+
+    // Chromium : fusion de « Local State » (profils, préférences) sans la clé de chiffrement de l'ancien poste
+    for p in restore_profiles.iter().filter(|p| profiles::is_chromium(p.name)) {
+        let saved = profiles_root.join(p.name).join("Local State");
+        if saved.is_file() {
+            match profiles::merge_local_state(&saved, &p.path.join("Local State")) {
+                Ok(()) => log(Level::Info, format!("Local State de {} fusionné (clé de chiffrement du poste conservée)", p.display)),
+                Err(e) => {
+                    let m = format!("Local State de {} non restauré : {e}", p.display);
+                    log(Level::Warn, m.clone());
+                    notes.push((Level::Warn, m));
+                }
+            }
+        }
+    }
 
     // profiles.ini de Firefox / Thunderbird adapté à ce poste
     for p in restore_profiles.iter().filter(|p| p.is_mozilla()) {

@@ -33,10 +33,20 @@ const MAX_LISTED: usize = 50;
 /// Exclusions appliquées à une copie (équivalent de /XA:HS /XF /XD de robocopy).
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
+    /// Dossiers exclus à n'importe quelle profondeur (minuscules)
     dirs: Vec<String>,
+    /// Dossiers exclus seulement à la racine de la source (composants téléchargés par les navigateurs)
+    root_dirs: Vec<String>,
+    /// Exclut, à la racine, les dossiers nommés comme un identifiant de composant (32 lettres a–p)
+    component_ids: bool,
     names: Vec<String>,
     exts: Vec<String>,
     public_system_dirs: bool,
+}
+
+/// Identifiant d'extension/composant Chromium : 32 lettres de `a` à `p`.
+fn is_component_id(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
 impl Filter {
@@ -48,17 +58,35 @@ impl Filter {
         f
     }
 
-    /// Profils navigateurs / messagerie : sans caches régénérables, `.ost`, fichiers de verrou.
+    /// Profils navigateurs / messagerie : sans caches ni composants régénérables, `.ost`, fichiers de verrou.
+    /// Les journaux `-wal` sont conservés (données récentes de SQLite si l'application a été fermée de force).
     pub fn profile() -> Self {
         let mut f = Filter::standard();
         for d in [
             "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache", "DawnCache",
             "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache", "CacheStorage", "ScriptCache",
             "Crashpad", "component_crx_cache", "optimization_guide_model_store", "Offline Address Books",
+            "extensions_crx_cache", "adblock_cache", "BrowserMetrics", "blob_storage",
+            // Firefox / Thunderbird
+            "cache2", "startupCache", "shader-cache", "jumpListCache", "crashes", "minidumps",
         ] {
             f.dirs.push(d.to_lowercase());
         }
-        for e in [".ost", ".lock", ".slt", ".sqlite-wal", ".sqlite-shm"] {
+        for d in [
+            "Safe Browsing", "Subresource Filter", "CertificateRevocation", "ProvenanceData", "WidevineCdm",
+            "MediaFoundationWidevineCdm", "Speech Recognition", "EdgeLanguageDetectionModel",
+            "Edge Entity Extraction", "Edge Shopping", "OptimizationHints", "OnDeviceHeadSuggestModel",
+            "PKIMetadata", "ZxcvbnData", "hyphen-data", "MEIPreload", "ThirdPartyModuleList64",
+            "FileTypePolicies", "TrustTokenKeyCommitments", "OriginTrials", "SSLErrorAssistant",
+            "crowd_deny", "FirstPartySetsPreloaded", "AutofillStates", "pnacl", "Floc",
+        ] {
+            f.root_dirs.push(d.to_lowercase());
+        }
+        f.component_ids = true;
+        for n in ["lockfile", "SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            f.names.push(n.to_lowercase());
+        }
+        for e in [".ost", ".lock", ".slt", ".sqlite-shm"] {
             f.exts.push(e.into());
         }
         f
@@ -69,9 +97,18 @@ impl Filter {
         self
     }
 
-    fn skip_dir(&self, name: &str) -> bool {
+    /// Exclut un nom de fichier (insensible à la casse).
+    pub fn without_file(mut self, name: &str) -> Self {
+        self.names.push(name.to_lowercase());
+        self
+    }
+
+    fn skip_dir(&self, name: &str, depth: usize) -> bool {
         let l = name.to_lowercase();
         if self.dirs.iter().any(|d| *d == l) {
+            return true;
+        }
+        if depth == 0 && (self.root_dirs.iter().any(|d| *d == l) || (self.component_ids && is_component_id(&l))) {
             return true;
         }
         self.public_system_dirs && matches!(l.as_str(), "ma musique" | "mes images" | "mes vidéos")
@@ -126,7 +163,7 @@ pub fn walk(
         }
     }
 
-    let mut stack: Vec<(PathBuf, Option<PathBuf>)> = vec![(src.to_path_buf(), dst.map(|d| d.to_path_buf()))];
+    let mut stack: Vec<(PathBuf, Option<PathBuf>, usize)> = vec![(src.to_path_buf(), dst.map(|d| d.to_path_buf()), 0)];
     if create_dirs {
         if let Some(d) = dst {
             if let Err(e) = std::fs::create_dir_all(long_path(d)) {
@@ -134,7 +171,7 @@ pub fn walk(
             }
         }
     }
-    while let Some((sdir, ddir)) = stack.pop() {
+    while let Some((sdir, ddir, depth)) = stack.pop() {
         if cancel.load(Relaxed) {
             return;
         }
@@ -151,7 +188,7 @@ pub fn walk(
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
             if ft.is_dir() {
-                if ft.is_symlink() || filter.skip_dir(&name_s) {
+                if ft.is_symlink() || filter.skip_dir(&name_s, depth) {
                     continue;
                 }
                 // Les jonctions apparaissent comme dossiers : on les écarte via les attributs.
@@ -170,7 +207,7 @@ pub fn walk(
                         }
                     }
                 }
-                stack.push((sub_s, sub_d));
+                stack.push((sub_s, sub_d, depth + 1));
             } else if ft.is_file() {
                 let Ok(md) = entry.metadata() else { continue };
                 let attrs = md.file_attributes();
@@ -262,6 +299,10 @@ fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Res
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
+        // 32/33 = fichier ouvert par une autre application : lecture en partage complet
+        if matches!(err.raw_os_error(), Some(32) | Some(33)) {
+            return copy_shared(src, dst, shared).or(Err(err));
+        }
         // 5 = accès refusé : destination en lecture seule → on retire l'attribut et on réessaie
         if attempt == 0 && err.raw_os_error() == Some(5) && dst.exists() {
             unsafe { SetFileAttributesW(d.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
@@ -270,6 +311,32 @@ fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Res
         return Err(err);
     }
     unreachable!()
+}
+
+/// Copie de secours pour un fichier ouvert par une autre application (cookies d'un navigateur ouvert…) :
+/// lecture avec partage lecture/écriture/suppression, ce que `CopyFileExW` n'autorise pas.
+fn copy_shared(src: &Path, dst: &Path, shared: &Shared) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut input = std::fs::OpenOptions::new().read(true).share_mode(7).open(long_path(src))?;
+    let modified = input.metadata()?.modified().ok();
+    let mut out = std::fs::File::create(long_path(dst))?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        if shared.cancelled() {
+            return Err(std::io::Error::from_raw_os_error(1235));
+        }
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        shared.done_bytes.fetch_add(n as u64, Relaxed);
+    }
+    if let Some(m) = modified {
+        let _ = out.set_times(std::fs::FileTimes::new().set_modified(m));
+    }
+    Ok(())
 }
 
 fn describe(e: &std::io::Error) -> String {
@@ -711,5 +778,48 @@ mod tests {
         let g = group_overlapping(&tasks);
         assert_eq!(g.len(), 3);
         assert!(g.iter().any(|x| x == &vec![0, 2]));
+    }
+
+    #[test]
+    fn profile_filter_root_only_components() {
+        let base = tmp("comp");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let id = "a".repeat(32);
+        for d in [format!("{id}"), "Default/Extensions".to_string(), format!("Default/Extensions/{id}"), "Safe Browsing".into(), "Default/Safe Browsing".into()] {
+            fs::create_dir_all(src.join(&d)).unwrap();
+            fs::write(src.join(&d).join("f.dat"), "x").unwrap();
+        }
+        fs::write(src.join("Default/History-wal"), "x").unwrap();
+        fs::write(src.join("Default/History.sqlite-wal"), "x").unwrap();
+        fs::write(src.join("Default/History.sqlite-shm"), "x").unwrap();
+        fs::write(src.join("Default/lockfile"), "x").unwrap();
+        let shared = Arc::new(Shared::default());
+        let t = Task { label: "c".into(), src: src.clone(), dst: dst.clone(), filter: Arc::new(Filter::profile()) };
+        let r = run(vec![t], Mode::Copy, &opts(), &shared);
+        assert!(r[0].ok());
+        assert!(!dst.join(&id).exists(), "composant à la racine exclu");
+        assert!(!dst.join("Safe Browsing").exists());
+        assert!(dst.join(format!("Default/Extensions/{id}/f.dat")).exists(), "extension utilisateur conservée");
+        assert!(dst.join("Default/Safe Browsing/f.dat").exists(), "exclusion racine seulement");
+        assert!(dst.join("Default/History.sqlite-wal").exists(), "WAL conservé");
+        assert!(!dst.join("Default/History.sqlite-shm").exists());
+        assert!(!dst.join("Default/lockfile").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copies_file_held_open_by_another_process() {
+        use std::io::Write;
+        let base = tmp("locked");
+        fs::create_dir_all(&base).unwrap();
+        let (s, d) = (base.join("Cookies"), base.join("out"));
+        fs::write(&s, vec![9u8; 3000]).unwrap();
+        let mut holder = fs::OpenOptions::new().write(true).open(&s).unwrap(); // ouvert en écriture, partage par défaut
+        holder.write_all(b"").unwrap();
+        let shared = Shared::default();
+        copy_file(&s, &d, 3000, &shared).expect("copie de secours");
+        assert_eq!(fs::read(&d).unwrap().len(), 3000);
+        drop(holder);
+        let _ = fs::remove_dir_all(&base);
     }
 }
