@@ -161,22 +161,24 @@ pub struct SourceStat {
     pub available: bool,
 }
 
-pub fn analyze(sources: &[(String, PathBuf)], shared: &Shared) -> Vec<SourceStat> {
-    let filter = Filter::standard();
+/// `sources` : (nom, chemin, est un profil d'application). Les profils sont mesurés avec leurs exclusions
+/// (caches, composants…), donc à la taille réellement copiée.
+pub fn analyze(sources: &[(String, PathBuf, bool)], shared: &Shared) -> Vec<SourceStat> {
+    let (standard, profile) = (Filter::standard(), Filter::profile());
     let results = std::sync::Mutex::new(Vec::new());
     // Au plus 4 parcours simultanés : l'analyse ne doit pas saturer un petit poste
     let queue = std::sync::Mutex::new(sources.iter().enumerate().collect::<Vec<_>>());
-    let (filter, queue_ref, results_ref) = (&filter, &queue, &results);
+    let (standard, profile, queue_ref, results_ref) = (&standard, &profile, &queue, &results);
     std::thread::scope(|s| {
         for _ in 0..4.min(sources.len().max(1)) {
             s.spawn(move || loop {
                 let next = queue_ref.lock().unwrap().pop();
-                let Some((i, (name, path))) = next else { break };
+                let Some((i, (name, path, is_profile))) = next else { break };
                 if shared.cancelled() {
                     break;
                 }
                 let available = path.exists();
-                let (size, files) = if available { copy::measure(path, filter, &shared.cancel) } else { (0, 0) };
+                let (size, files) = if available { copy::measure(path, if *is_profile { profile } else { standard }, &shared.cancel) } else { (0, 0) };
                 results_ref.lock().unwrap().push((i, SourceStat { name: name.clone(), path: path.clone(), size, files, available }));
             });
         }

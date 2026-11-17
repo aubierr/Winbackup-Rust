@@ -15,7 +15,7 @@ Usage console :
   winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,...|all]
                     [--no-system] [--no-verify] [--no-close] [--network-drives] [--resolution]
   winbackup restore --from DOSSIER [--no-profiles] [--no-verify] [--network-drives] [--resolution]
-  winbackup analyze [--add DOSSIER]...
+  winbackup analyze [--add DOSSIER]... [--profiles chrome,edge,...|all] [--no-system]
   winbackup list    (dossiers système et profils détectés)
   winbackup help
 ";
@@ -103,12 +103,19 @@ pub fn run(argv: &[String]) -> i32 {
             0
         }
         "analyze" => {
-            let mut src: Vec<(String, PathBuf)> = if a.flag("--no-system") {
+            let mut src: Vec<(String, PathBuf, bool)> = if a.flag("--no-system") {
                 vec![]
             } else {
-                paths::default_system_folders().into_iter().filter(|f| f.available()).map(|f| (f.display, f.path)).collect()
+                paths::default_system_folders().into_iter().filter(|f| f.available()).map(|f| (f.display, f.path, false)).collect()
             };
-            src.extend(a.values("--add").into_iter().map(|p| (p.clone(), PathBuf::from(p))));
+            src.extend(a.values("--add").into_iter().map(|p| (p.clone(), PathBuf::from(p), false)));
+            let wanted = a.value("--profiles").unwrap_or_default().to_lowercase();
+            src.extend(
+                profiles::all_profiles()
+                    .into_iter()
+                    .filter(|p| p.available() && (wanted == "all" || wanted.split(',').any(|w| w.trim() == p.name.to_lowercase())))
+                    .map(|p| (format!("Profil {}", p.display), p.path, true)),
+            );
             let t = std::time::Instant::now();
             let stats = ops::analyze(&src, &shared);
             let (mut size, mut files) = (0, 0);

@@ -148,10 +148,11 @@ impl App {
         self.running.is_some()
     }
 
-    fn selected_sources(&self) -> Vec<(String, PathBuf)> {
-        let mut v: Vec<(String, PathBuf)> =
-            self.folders.iter().filter(|f| f.selected && f.available()).map(|f| (f.display.clone(), f.path.clone())).collect();
-        v.extend(self.custom.iter().map(|p| (p.display().to_string(), p.clone())));
+    fn selected_sources(&self) -> Vec<(String, PathBuf, bool)> {
+        let mut v: Vec<(String, PathBuf, bool)> =
+            self.folders.iter().filter(|f| f.selected && f.available()).map(|f| (f.display.clone(), f.path.clone(), false)).collect();
+        v.extend(self.custom.iter().map(|p| (p.display().to_string(), p.clone(), false)));
+        v.extend(self.profiles.iter().filter(|p| p.selected && p.available()).map(|p| (p.display.to_string(), p.path.clone(), true)));
         v
     }
 
@@ -571,7 +572,8 @@ impl App {
             style::card(ui, dark, Some(style::icon::APPS), "Navigateurs, messagerie, Office", |ui| {
                 for p in &mut self.profiles {
                     let avail = p.available();
-                    style::switch(ui, dark, &mut p.selected, p.display, if avail { "" } else { "absent" }, avail);
+                    let right = if !avail { "absent".to_string() } else { self.stats.iter().find(|s| s.path == p.path).map(|s| format_size(s.size)).unwrap_or_default() };
+                    style::switch(ui, dark, &mut p.selected, p.display, &right, avail);
                 }
             });
             ui.add_space(10.0);
