@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 const MAX_LOG_LINES: usize = 3000;
 
 enum Msg {
-    Found(Vec<ops::FoundBackup>),
+    FoundPart(Vec<ops::FoundBackup>),
+    FoundDone,
     Log(Level, String),
     Stats(Vec<SourceStat>),
     Done(Box<Outcome>),
@@ -44,6 +45,7 @@ struct App {
     found: Vec<ops::FoundBackup>,
     searching: bool,
     source_auto: bool,
+    log_height: f32,
     restore_profiles: bool,
     log: Vec<(Level, String)>,
     stats: Vec<SourceStat>,
@@ -125,6 +127,7 @@ impl App {
             found: Vec::new(),
             searching: false,
             source_auto: true,
+            log_height: 100.0,
             restore_profiles: true,
             log: Vec::new(),
             stats: Vec::new(),
@@ -254,15 +257,20 @@ Continuer la sauvegarde ?"))
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Log(l, s) => self.push_log(l, s),
-                Msg::Found(f) => {
-                    self.searching = false;
-                    if let Some(first) = f.first() {
-                        self.push_log(Level::Info, format!("{} sauvegarde(s) trouvée(s) aux emplacements par défaut", f.len()));
-                        if self.source_auto {
+                Msg::FoundPart(part) => {
+                    self.found.extend(part);
+                    ops::sort_found(&mut self.found);
+                    if self.source_auto {
+                        if let Some(first) = self.found.first() {
                             self.source = first.path.display().to_string();
                         }
                     }
-                    self.found = f;
+                }
+                Msg::FoundDone => {
+                    self.searching = false;
+                    if !self.found.is_empty() {
+                        self.push_log(Level::Info, format!("{} sauvegarde(s) trouvée(s) aux emplacements par défaut", self.found.len()));
+                    }
                 }
                 Msg::Stats(s) => {
                     let (size, files) = s.iter().fold((0, 0), |a, x| (a.0 + x.size, a.1 + x.files));
@@ -299,9 +307,14 @@ Continuer la sauvegarde ?"))
             return;
         }
         self.searching = true;
+        self.found.clear();
         let (tx, ctx, settings) = (self.tx.clone(), ctx.clone(), self.settings.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Found(ops::find_backups(&settings)));
+            ops::find_backups_streaming(&settings, &|batch| {
+                let _ = tx.send(Msg::FoundPart(batch));
+                ctx.request_repaint();
+            });
+            let _ = tx.send(Msg::FoundDone);
             ctx.request_repaint();
         });
     }
@@ -533,13 +546,25 @@ impl App {
                     ui.label("Analyse des tailles en cours…");
                 });
             } else {
-                let frac = if scanned_b > 0 { (done_b as f32 / scanned_b as f32).clamp(0.0, 1.0) } else { 0.0 };
-                ui.add(egui::ProgressBar::new(frac).fill(style::ACCENT).desired_height(16.0).corner_radius(egui::CornerRadius::same(8)).show_percentage());
+                // Barre de progression seulement à la restauration : à la sauvegarde le total n'est pas connu
+                // à l'avance (les dossiers sont copiés pendant qu'ils sont parcourus), la barre serait inexacte.
+                if what == "Restauration" {
+                    let frac = if scanned_b > 0 { (done_b as f32 / scanned_b as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(frac).fill(style::ACCENT).desired_height(16.0).corner_radius(egui::CornerRadius::same(8)).show_percentage());
+                }
                 ui.horizontal_wrapped(|ui| {
+                    if what != "Restauration" {
+                        ui.spinner();
+                    }
                     ui.label(RichText::new(what).strong());
                     ui.label(RichText::new(sh.current.lock().unwrap().clone()).color(pal.weak));
-                    ui.label(RichText::new(format!("{done_f} / {scanned_f} fichiers")).color(pal.weak));
-                    ui.label(RichText::new(format!("{} / {}", format_size(done_b), format_size(scanned_b))).color(pal.weak));
+                    if what == "Restauration" {
+                        ui.label(RichText::new(format!("{done_f} / {scanned_f} fichiers")).color(pal.weak));
+                        ui.label(RichText::new(format!("{} / {}", format_size(done_b), format_size(scanned_b))).color(pal.weak));
+                    } else {
+                        ui.label(RichText::new(format!("{done_f} fichiers traités")).color(pal.weak));
+                        ui.label(RichText::new(format_size(done_b)).color(pal.weak));
+                    }
                     if self.speed > 0.0 {
                         ui.label(RichText::new(format!("{}/s", format_size(self.speed as u64))).color(style::ACCENT));
                     }
@@ -553,14 +578,37 @@ impl App {
         // Journal
         ui.add_space(4.0);
         let dark = self.dark;
+        let max_h = (ui.ctx().content_rect().height() - 330.0).max(120.0);
         egui::CollapsingHeader::new(RichText::new("Journal").strong()).default_open(true).show(ui, |ui| {
+            // Poignée : tirer vers le haut pour agrandir, vers le bas pour réduire
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::drag());
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if resp.dragged() {
+                self.log_height -= resp.drag_delta().y;
+            }
+            let c = rect.center();
+            ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::vec2(48.0, 4.0)), egui::CornerRadius::same(2), if resp.hovered() || resp.dragged() { style::ACCENT } else { pal.card_stroke });
+            if resp.double_clicked() {
+                self.log_height = if self.log_height > 150.0 { 100.0 } else { max_h };
+            }
+            self.log_height = self.log_height.clamp(60.0, max_h);
+            let h = self.log_height;
             egui::Frame::new().fill(pal.field).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("log").max_height(100.0).min_scrolled_height(100.0).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("log").max_height(h).min_scrolled_height(h).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for (l, m) in &self.log {
                         ui.label(RichText::new(m).color(level_color(*l, dark)).monospace());
                     }
                 });
+            });
+            ui.horizontal(|ui| {
+                let expanded = self.log_height > 150.0;
+                if ui.small_button(if expanded { "Réduire le journal" } else { "Agrandir le journal" }).clicked() {
+                    self.log_height = if expanded { 100.0 } else { max_h };
+                }
+                ui.label(RichText::new("ou tirez la barre au-dessus").size(11.5).color(pal.weak));
             });
         });
     }
@@ -664,15 +712,10 @@ impl App {
             });
             // Sauvegardes trouvées aux emplacements par défaut
             ui.horizontal(|ui| {
-                if self.searching {
-                    ui.spinner();
-                    ui.label(RichText::new("Recherche des sauvegardes…").color(pal.weak));
-                } else if self.found.is_empty() {
-                    ui.label(RichText::new("Aucune sauvegarde trouvée aux emplacements par défaut.").color(pal.weak));
-                } else {
+                if !self.found.is_empty() {
                     let current = self.found.iter().find(|b| b.path.display().to_string() == self.source).map(|b| b.label()).unwrap_or_else(|| "Sauvegardes trouvées…".into());
                     let mut chosen = None;
-                    egui::ComboBox::from_id_salt("found").width(ui.available_width() - 110.0).selected_text(current).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("found").width(ui.available_width() - 160.0).selected_text(current).show_ui(ui, |ui| {
                         for b in &self.found {
                             if ui.selectable_label(b.path.display().to_string() == self.source, b.label()).clicked() {
                                 chosen = Some(b.path.display().to_string());
@@ -684,9 +727,17 @@ impl App {
                         self.source_auto = false;
                     }
                 }
-                if !self.searching && ui.small_button("Actualiser").clicked() {
-                    self.source_auto = true;
-                    self.search_backups(ctx);
+                if self.searching {
+                    ui.spinner();
+                    ui.label(RichText::new("Recherche…").color(pal.weak));
+                } else {
+                    if self.found.is_empty() {
+                        ui.label(RichText::new("Aucune sauvegarde trouvée aux emplacements par défaut.").color(pal.weak));
+                    }
+                    if ui.small_button("Actualiser").clicked() {
+                        self.source_auto = true;
+                        self.search_backups(ctx);
+                    }
                 }
             });
             self.check_source();
