@@ -14,8 +14,9 @@ Sans argument : interface graphique.
 Usage console :
   winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,...|all]
                     [--no-system] [--no-verify] [--no-close] [--network-drives] [--resolution]
-  winbackup restore --from DOSSIER [--no-profiles] [--no-verify] [--network-drives] [--resolution]
+  winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--network-drives] [--resolution]
   winbackup analyze [--add DOSSIER]... [--profiles chrome,edge,...|all] [--no-system]
+  (restore sans --from : la sauvegarde la plus récente des emplacements par défaut)
   winbackup list    (dossiers système et profils détectés)
   winbackup help
 ";
@@ -149,11 +150,20 @@ pub fn run(argv: &[String]) -> i32 {
             report(&ops::backup(&req, &settings, &shared, &log))
         }
         "restore" => {
-            let Some(from) = a.value("--from") else {
-                eprintln!("--from DOSSIER est obligatoire");
-                return 2;
+            let from = match a.value("--from") {
+                Some(f) => PathBuf::from(f),
+                None => match ops::find_backups(&settings).first() {
+                    Some(b) => {
+                        println!("Sauvegarde la plus récente trouvée : {}", b.label());
+                        b.path.clone()
+                    }
+                    None => {
+                        eprintln!("Aucune sauvegarde trouvée aux emplacements par défaut : indiquez --from DOSSIER");
+                        return 2;
+                    }
+                },
             };
-            let req = RestoreRequest { source: PathBuf::from(from), options, restore_profiles: !a.flag("--no-profiles") };
+            let req = RestoreRequest { source: from, options, restore_profiles: !a.flag("--no-profiles") };
             report(&ops::restore(&req, &settings, &shared, &log))
         }
         other => {

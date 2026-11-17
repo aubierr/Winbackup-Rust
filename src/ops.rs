@@ -150,6 +150,87 @@ pub fn validate_destination(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ───────────────────────── Recherche de sauvegardes existantes
+
+#[derive(Clone, Debug)]
+pub struct FoundBackup {
+    pub path: PathBuf,
+    pub date: String,
+    pub machine: String,
+    pub user: String,
+}
+
+impl FoundBackup {
+    pub fn label(&self) -> String {
+        let date = self.date.replace('T', " ");
+        let date = date.get(..16).unwrap_or(&date);
+        format!("{date} · {} · {} — {}", self.machine, self.user, self.path.display())
+    }
+}
+
+fn read_backup(dir: &Path) -> Option<FoundBackup> {
+    let has_mappings = dir.join(MAPPINGS_FILE).is_file();
+    let manifest = std::fs::read_to_string(dir.join(MANIFEST_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Manifest>(s.trim_start_matches('\u{feff}')).ok());
+    if manifest.is_none() && !has_mappings {
+        return None;
+    }
+    let m = manifest.unwrap_or_default();
+    let date = if m.date.is_empty() {
+        // Anciennes sauvegardes sans manifeste : date de modification du fichier de mappings
+        std::fs::metadata(dir.join(MAPPINGS_FILE)).ok().and_then(|x| x.modified().ok()).map(|t| {
+            let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            format!("{secs:012}") // ordre chronologique ; affichage approximatif
+        }).unwrap_or_default()
+    } else {
+        m.date
+    };
+    let machine = if m.machine.is_empty() { dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { m.machine };
+    Some(FoundBackup { path: dir.to_path_buf(), date, machine, user: m.user })
+}
+
+/// Cherche dans `root` les dossiers `<prefix>*` (ex. `Sauv_2026-11-17`) et leurs sous-dossiers (un par poste)
+/// qui contiennent une sauvegarde WinBackup (tous les postes ; le tri met ensuite celui-ci en premier).
+pub fn find_backups_in(root: &Path, prefix: &str) -> Vec<FoundBackup> {
+    let mut found = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else { return found };
+    let prefix = prefix.to_lowercase();
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix) || !e.path().is_dir() {
+            continue;
+        }
+        if let Some(b) = read_backup(&e.path()) {
+            found.push(b);
+            continue;
+        }
+        if let Ok(sub) = std::fs::read_dir(e.path()) {
+            found.extend(sub.flatten().filter(|s| s.path().is_dir()).filter_map(|s| read_backup(&s.path())));
+        }
+    }
+    found
+}
+
+/// Sauvegardes présentes aux emplacements par défaut (NAS, puis disque local) : celles de ce poste d'abord,
+/// de la plus récente à la plus ancienne.
+pub fn find_backups(settings: &Settings) -> Vec<FoundBackup> {
+    let mut found = Vec::new();
+    let net = PathBuf::from(&settings.default_network_path);
+    found.extend(find_backups_in(&net, "Sauv_"));
+    let local = PathBuf::from(&settings.default_local_path);
+    if let (Some(parent), Some(stem)) = (local.parent(), local.file_name()) {
+        found.extend(find_backups_in(parent, &stem.to_string_lossy()));
+    }
+    // Sauvegardes de ce poste d'abord (le nom du poste est conservé après remplacement), puis les plus récentes
+    let me = machine_name().to_lowercase();
+    found.sort_by(|a, b| {
+        let (ma, mb) = (a.machine.to_lowercase() == me, b.machine.to_lowercase() == me);
+        mb.cmp(&ma).then_with(|| b.date.cmp(&a.date))
+    });
+    found.dedup_by(|a, b| crate::util::norm_key(&a.path) == crate::util::norm_key(&b.path));
+    found
+}
+
 // ───────────────────────── Analyse ─────────────────────────
 
 #[derive(Clone, Debug)]
@@ -878,6 +959,48 @@ mod tests {
             assert_eq!(std::fs::read_to_string(c.join("a.txt")).unwrap(), format!("dossier{i}"));
             assert_eq!(std::fs::read(c.join("sous/b.bin")).unwrap().len(), 5000);
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn finds_backups_by_prefix_and_any_machine_name() {
+        let base = std::env::temp_dir().join(format!("winbackup_find_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mk = |rel: &str, date: &str, machine: &str| {
+            let d = base.join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            let m = Manifest { date: date.into(), machine: machine.into(), user: "u".into(), folders: vec![] };
+            std::fs::write(d.join(MANIFEST_FILE), serde_json::to_string(&m).unwrap()).unwrap();
+        };
+        mk("Sauv_2026-01-01/ANCIEN-PC", "2026-01-01 10:00:00", "ANCIEN-PC");
+        mk("Sauv_2026-03-05/AUTRE-PC", "2026-03-05T09:30:00", "AUTRE-PC");
+        mk("Sauv_2026-02-01", "2026-02-01 08:00:00", "DIRECT"); // sauvegarde directement dans le dossier daté
+        std::fs::create_dir_all(base.join("Autre/PC")).unwrap();
+        std::fs::create_dir_all(base.join("Sauv_vide/PC")).unwrap();
+        let mut f = find_backups_in(&base, "Sauv_");
+        f.sort_by(|a, b| b.date.cmp(&a.date));
+        let names: Vec<_> = f.iter().map(|b| b.machine.as_str()).collect();
+        assert_eq!(names, ["AUTRE-PC", "DIRECT", "ANCIEN-PC"]);
+        assert!(f[0].label().contains("2026-03-05 09:30") && f[0].label().contains("AUTRE-PC"));
+        assert!(find_backups_in(&base.join("nexiste-pas"), "Sauv_").is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn own_machine_backups_come_first() {
+        let base = std::env::temp_dir().join(format!("winbackup_own_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let me = machine_name();
+        for (rel, date, machine) in [("Sauv_2026-05-01/AUTRE", "2026-05-01 10:00:00", "AUTRE".to_string()), ("Sauv_2026-02-01/MOI", "2026-02-01 10:00:00", me.clone())] {
+            let d = base.join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            let m = Manifest { date: date.into(), machine, user: "u".into(), folders: vec![] };
+            std::fs::write(d.join(MANIFEST_FILE), serde_json::to_string(&m).unwrap()).unwrap();
+        }
+        let s = Settings { default_network_path: base.display().to_string(), default_local_path: r"Z:\inexistant\Sauv".into(), ..Settings::default() };
+        let f = find_backups(&s);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].machine, me, "la sauvegarde de ce poste passe avant une plus récente d'un autre poste");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
