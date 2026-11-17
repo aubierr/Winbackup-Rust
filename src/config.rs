@@ -47,7 +47,16 @@ impl Settings {
         std::fs::read_to_string(config_path())
             .ok()
             .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+            .map(Settings::migrate)
             .unwrap_or_default()
+    }
+
+    /// Anciennes valeurs par défaut enregistrées par les versions précédentes : remplacées par les nouvelles.
+    fn migrate(mut self) -> Self {
+        if self.default_local_path.trim_end_matches('\').eq_ignore_ascii_case(r"C:\Sauv") {
+            self.default_local_path = Settings::default().default_local_path;
+        }
+        self
     }
 
     pub fn save(&self) {
@@ -87,6 +96,14 @@ pub fn default_backup_root(s: &Settings) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_default_local_path_is_migrated() {
+        let old = Settings { default_local_path: r"C:\Sauv".into(), ..Settings::default() }.migrate();
+        assert_eq!(old.default_local_path, r"C:\Sauv_Pharmagest");
+        let custom = Settings { default_local_path: r"D:\Mes sauvegardes".into(), ..Settings::default() }.migrate();
+        assert_eq!(custom.default_local_path, r"D:\Mes sauvegardes");
+    }
 
     #[test]
     fn default_root_has_no_date_and_one_folder_per_machine() {
