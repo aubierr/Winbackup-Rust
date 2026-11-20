@@ -63,7 +63,11 @@ struct App {
 
 pub fn run() {
     let (settings, settings_warning) = Settings::load_checked();
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1020.0, 780.0]).with_min_inner_size([860.0, 600.0]).with_title("WinBackup");
+    let fit = fit_to_screen();
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size(fit.size).with_min_inner_size(fit.min_size).with_title("WinBackup");
+    if let Some(pos) = fit.pos {
+        viewport = viewport.with_position(pos);
+    }
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -73,6 +77,7 @@ pub fn run() {
         options,
         Box::new(move |cc| {
             let mut app = App::new(cc, settings);
+            app.log_height = fit.log_height;
             if let Some(w) = settings_warning {
                 app.push_log(Level::Warn, w);
             }
@@ -87,6 +92,59 @@ pub fn run() {
             .set_level(rfd::MessageLevel::Error)
             .show();
     }
+}
+
+/// Taille de la fenêtre au démarrage, en points (unités egui, mise à l'échelle Windows déjà déduite).
+struct Fit {
+    size: [f32; 2],
+    min_size: [f32; 2],
+    pos: Option<[f32; 2]>,
+    log_height: f32,
+}
+
+const BASE_SIZE: [f32; 2] = [1020.0, 780.0];
+const MIN_SIZE: [f32; 2] = [860.0, 600.0];
+/// Au-delà, la mise en page ne montre rien de plus : elle ne ferait que s'étirer
+const MAX_WIDTH: f32 = 1600.0;
+/// Contenu de l'onglet le plus long + boutons + journal d'une dizaine de lignes : plus haut serait du vide
+const MAX_HEIGHT: f32 = 960.0;
+
+/// Fenêtre adaptée à l'écran : le plus d'information possible sans être en plein écran.
+/// Zone utile = écran principal sans la barre des tâches.
+fn fit_to_screen() -> Fit {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut _, 0) } != 0;
+    let dpi = unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let d = GetDeviceCaps(dc, LOGPIXELSX as i32);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        d
+    };
+    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+    if !ok || r.right <= r.left || r.bottom <= r.top {
+        return Fit { size: BASE_SIZE, min_size: MIN_SIZE, pos: None, log_height: 100.0 };
+    }
+    let area = [(r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale];
+    fit_in(area, [r.left as f32 / scale, r.top as f32 / scale])
+}
+
+fn fit_in(area: [f32; 2], origin: [f32; 2]) -> Fit {
+    // Marge pour la barre de titre et les bords (les tailles egui sont celles de l'intérieur de la fenêtre)
+    const FRAME: [f32; 2] = [16.0, 40.0];
+    let avail = [(area[0] - FRAME[0]).max(400.0), (area[1] - FRAME[1]).max(300.0)];
+    let size = [
+        (avail[0] * 0.92).clamp(BASE_SIZE[0].min(avail[0]), MAX_WIDTH.min(avail[0])),
+        (avail[1] * 0.94).clamp(BASE_SIZE[1].min(avail[1]), MAX_HEIGHT.min(avail[1])),
+    ];
+    let min_size = [MIN_SIZE[0].min(size[0]), MIN_SIZE[1].min(size[1])];
+    // Centrée dans la zone utile
+    let pos = [origin[0] + (area[0] - size[0] - FRAME[0]) / 2.0, origin[1] + (area[1] - size[1] - FRAME[1]) / 2.0];
+    // La hauteur gagnée profite pour moitié au journal (le reste aux listes du haut)
+    let log_height = (100.0 + (size[1] - BASE_SIZE[1]) * 0.5).clamp(100.0, 420.0);
+    Fit { size, min_size, pos: Some([pos[0].max(origin[0]), pos[1].max(origin[1])]), log_height }
 }
 
 fn load_icon() -> Option<egui::IconData> {
@@ -386,6 +444,36 @@ Continuer la sauvegarde ?"
     }
 }
 
+/// Espace entre deux cartes
+const GAP: f32 = 8.0;
+/// Hauteur d'une ligne du journal (police à chasse fixe 12 + interligne)
+const LOG_LINE: f32 = 20.0;
+
+/// Répartit une liste en `n` colonnes (lecture de haut en bas), une seule si la place manque.
+fn in_columns<T>(ui: &mut egui::Ui, n: usize, items: &mut [T], mut f: impl FnMut(&mut egui::Ui, &mut T)) {
+    let n = n.clamp(1, (ui.available_width() / 240.0).max(1.0) as usize);
+    let per = items.len().div_ceil(n).max(1);
+    if n == 1 {
+        items.iter_mut().for_each(|it| f(ui, it));
+        return;
+    }
+    ui.columns(n, |cols| {
+        for (col, chunk) in cols.iter_mut().zip(items.chunks_mut(per)) {
+            chunk.iter_mut().for_each(|it| f(col, it));
+        }
+    });
+}
+
+/// Interrupteurs simples (valeur, libellé, info-bulle) en colonnes.
+fn switches(ui: &mut egui::Ui, dark: bool, n: usize, items: &mut [(&mut bool, &str, &str)]) {
+    in_columns(ui, n, items, |ui, (on, label, tip)| {
+        let r = style::switch(ui, dark, on, label, "", true);
+        if !tip.is_empty() {
+            r.on_hover_text(*tip);
+        }
+    });
+}
+
 /// Temps restant lisible, arrondi (évite un affichage qui saute à chaque image).
 fn remaining(total: u64, done: u64, speed: f64) -> Option<String> {
     if total == 0 || done >= total || speed < 1.0 {
@@ -471,7 +559,7 @@ impl eframe::App for App {
 
         // ── Barre latérale
         egui::Panel::left("nav")
-            .exact_size(210.0)
+            .exact_size(180.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(14, 18)))
@@ -481,20 +569,24 @@ impl eframe::App for App {
         egui::Panel::bottom("dock")
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(20, 12)))
+            .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(18, 8)))
             .show(ui, |ui| self.ui_dock(ui, &ctx));
 
         // ── Contenu
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(24, 18))).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(18, 12))).show(ui, |ui| {
             let busy = self.busy();
             let (title, sub) = match self.tab {
                 Tab::Backup => ("Sauvegarde", "Choisissez ce qui doit être copié, puis lancez la sauvegarde."),
                 Tab::Restore => ("Restauration", "Remettez les données d'une sauvegarde sur ce poste. Rien n'est supprimé."),
                 Tab::Settings => ("Réglages", "Performance et valeurs par défaut."),
             };
-            ui.label(RichText::new(title).size(26.0).strong());
-            ui.label(RichText::new(sub).color(pal.weak));
-            ui.add_space(10.0);
+            // Titre et explication sur une seule ligne
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(22.0).strong());
+                ui.add_space(8.0);
+                ui.label(RichText::new(sub).color(pal.weak));
+            });
+            ui.add_space(6.0);
             egui::ScrollArea::vertical().id_salt("main").auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_enabled_ui(!busy, |ui| match self.tab {
                     Tab::Backup => self.ui_backup(ui),
@@ -667,6 +759,7 @@ impl App {
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
+            let resp = resp.on_hover_text("Tirer pour agrandir ou réduire le journal · double-clic : agrandir / réduire");
             if resp.dragged() {
                 self.log_height -= resp.drag_delta().y;
             }
@@ -680,7 +773,8 @@ impl App {
                 self.log_height = if self.log_height > 150.0 { 100.0 } else { max_h };
             }
             self.log_height = self.log_height.clamp(60.0, max_h);
-            let h = self.log_height;
+            // Hauteur choisie = maximum : le cadre ne montre pas de lignes vides
+            let h = self.log_height.min((self.log.len().max(2) as f32 * LOG_LINE).max(40.0));
             egui::Frame::new().fill(pal.field).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("log").max_height(h).min_scrolled_height(h).stick_to_bottom(true).auto_shrink([false, false]).show(
                     ui,
@@ -692,13 +786,6 @@ impl App {
                     },
                 );
             });
-            ui.horizontal(|ui| {
-                let expanded = self.log_height > 150.0;
-                if ui.small_button(if expanded { "Réduire le journal" } else { "Agrandir le journal" }).clicked() {
-                    self.log_height = if expanded { 100.0 } else { max_h };
-                }
-                ui.label(RichText::new("ou tirez la barre au-dessus").size(11.5).color(pal.weak));
-            });
         });
     }
 
@@ -706,29 +793,28 @@ impl App {
         let dark = self.dark;
         let pal = style::palette(dark);
 
-        style::card(ui, dark, Some(style::icon::SAVE), "Destination", |ui| {
-            ui.horizontal(|ui| {
-                let w = ui.available_width() - 130.0;
-                ui.add(egui::TextEdit::singleline(&mut self.dest).desired_width(w).margin(egui::Margin::symmetric(10, 8)));
-                if style::icon_button(ui, style::icon::FOLDER, "Parcourir").clicked() {
-                    if let Some(p) = Self::pick_folder("Dossier de destination") {
-                        self.dest = p.display().to_string();
-                    }
+        style::card_row(ui, dark, style::icon::SAVE, "Destination", |ui| {
+            let w = ui.available_width() - 130.0;
+            ui.add(egui::TextEdit::singleline(&mut self.dest).desired_width(w).margin(egui::Margin::symmetric(10, 6)));
+            if style::icon_button(ui, style::icon::FOLDER, "Parcourir").clicked() {
+                if let Some(p) = Self::pick_folder("Dossier de destination") {
+                    self.dest = p.display().to_string();
                 }
-            });
+            }
         });
-        ui.add_space(10.0);
+        ui.add_space(GAP);
 
         ui.columns(2, |cols| {
             // Colonne gauche : dossiers
             style::card(&mut cols[0], dark, Some(style::icon::FOLDER), "Dossiers", |ui| {
-                for f in &mut self.folders {
+                let stats = &self.stats;
+                in_columns(ui, 2, &mut self.folders, |ui, f| {
                     let avail = f.available();
-                    let stat = self.stats.iter().find(|s| s.path == f.path).map(|s| format_size(s.size)).unwrap_or_default();
+                    let stat = stats.iter().find(|s| s.path == f.path).map(|s| format_size(s.size)).unwrap_or_default();
                     let right = if !avail { "absent".to_string() } else { stat };
                     style::switch(ui, dark, &mut f.selected, &f.display, &right, avail).on_hover_text(f.path.display().to_string());
-                }
-                ui.add_space(6.0);
+                });
+                ui.add_space(4.0);
                 ui.label(RichText::new("Dossiers supplémentaires").size(12.5).color(pal.weak));
                 let mut remove = None;
                 for (i, p) in self.custom.iter().enumerate() {
@@ -754,39 +840,51 @@ impl App {
             // Colonne droite : applications + système + options
             let ui = &mut cols[1];
             style::card(ui, dark, Some(style::icon::APPS), "Navigateurs et messagerie", |ui| {
-                for p in &mut self.profiles {
+                let stats = &self.stats;
+                in_columns(ui, 2, &mut self.profiles, |ui, p| {
                     let avail = p.available();
-                    let right = if !avail {
-                        "absent".to_string()
-                    } else {
-                        self.stats.iter().find(|s| s.path == p.path).map(|s| format_size(s.size)).unwrap_or_default()
-                    };
+                    let right =
+                        if !avail { "absent".to_string() } else { stats.iter().find(|s| s.path == p.path).map(|s| format_size(s.size)).unwrap_or_default() };
                     style::switch(ui, dark, &mut p.selected, p.display, &right, avail);
-                }
+                });
             });
-            ui.add_space(10.0);
+            ui.add_space(GAP);
+            let o = &mut self.options;
             style::card(ui, dark, Some(style::icon::SYSTEM), "Système", |ui| {
-                style::switch(ui, dark, &mut self.options.wallpaper, "Fond d'écran", "", true);
-                style::switch(ui, dark, &mut self.options.icons, "Positions des icônes du bureau", "", true);
-                style::switch(ui, dark, &mut self.options.resolution, "Résolution d'écran", "", true);
-                style::switch(ui, dark, &mut self.options.network_drives, "Lecteurs réseau (sans identifiants)", "", true);
-                style::switch(ui, dark, &mut self.options.printers, "Imprimantes (réseau, avec pilotes)", "", true)
-                    .on_hover_text("Liste des imprimantes + ce qu'il faut pour réinstaller les imprimantes partagées et IP");
-                style::switch(ui, dark, &mut self.options.wifi, "Réseaux Wi-Fi", "", true)
-                    .on_hover_text("Mots de passe inclus, en clair dans la sauvegarde (certains postes exigent les droits administrateur)");
-                style::switch(ui, dark, &mut self.options.taskbar, "Épinglés barre des tâches / menu Démarrer", "", true)
-                    .on_hover_text("Raccourcis épinglés ; l'explorateur redémarre à la restauration");
-                style::switch(ui, dark, &mut self.options.programs, "Liste des programmes installés", "", true);
+                switches(
+                    ui,
+                    dark,
+                    2,
+                    &mut [
+                        (&mut o.wallpaper, "Fond d'écran", ""),
+                        (&mut o.icons, "Positions des icônes", "Positions des icônes du bureau"),
+                        (&mut o.resolution, "Résolution d'écran", ""),
+                        (&mut o.network_drives, "Lecteurs réseau", "Lettres et chemins, sans identifiants"),
+                        (&mut o.printers, "Imprimantes et pilotes", "Liste des imprimantes + ce qu'il faut pour réinstaller les imprimantes partagées et IP"),
+                        (&mut o.wifi, "Réseaux Wi-Fi", "Mots de passe inclus, en clair dans la sauvegarde (certains postes exigent les droits administrateur)"),
+                        (
+                            &mut o.taskbar,
+                            "Épinglés (barre, Démarrer)",
+                            "Raccourcis épinglés de la barre des tâches et du menu Démarrer ; l'explorateur redémarre à la restauration",
+                        ),
+                        (&mut o.programs, "Liste des programmes", "Liste des programmes installés (programs.txt)"),
+                    ],
+                );
             });
-            ui.add_space(10.0);
+            ui.add_space(GAP);
             style::card(ui, dark, Some(style::icon::CHECK), "Fiabilité", |ui| {
-                style::switch(ui, dark, &mut self.options.verify, "Vérifier après copie", "", true)
-                    .on_hover_text("Compare source et copie : plus sûr, un peu plus long");
-                style::switch(ui, dark, &mut self.options.close_apps, "Fermer les applications des profils", "", true)
-                    .on_hover_text("Navigateurs, Outlook… (évite les fichiers verrouillés)");
+                switches(
+                    ui,
+                    dark,
+                    2,
+                    &mut [
+                        (&mut o.verify, "Vérifier après copie", "Compare source et copie : plus sûr, un peu plus long"),
+                        (&mut o.close_apps, "Fermer les applications", "Navigateurs, Outlook… (évite les fichiers verrouillés)"),
+                    ],
+                );
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(GAP);
         ui.horizontal(|ui| {
             ui.label(style::icon_text(style::icon::WARNING, 13.0).color(style::WARN));
             ui.label(
@@ -804,7 +902,7 @@ impl App {
         style::card(ui, dark, Some(style::icon::FOLDER), "Sauvegarde à restaurer", |ui| {
             ui.horizontal(|ui| {
                 let w = ui.available_width() - 130.0;
-                if ui.add(egui::TextEdit::singleline(&mut self.source).desired_width(w).margin(egui::Margin::symmetric(10, 8))).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut self.source).desired_width(w).margin(egui::Margin::symmetric(10, 6))).changed() {
                     self.source_auto = false;
                 }
                 if style::icon_button(ui, style::icon::FOLDER, "Parcourir").clicked() {
@@ -855,22 +953,29 @@ impl App {
                 ui.label(RichText::new(&self.source_info).color(if warn { style::WARN } else { pal.weak }));
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(GAP);
+        let o = &mut self.options;
         style::card(ui, dark, Some(style::icon::SETTINGS), "Éléments à restaurer", |ui| {
-            style::switch(ui, dark, &mut self.restore_profiles, "Profils (navigateurs et messagerie)", "", true);
-            style::switch(ui, dark, &mut self.options.wallpaper, "Fond d'écran", "", true);
-            style::switch(ui, dark, &mut self.options.icons, "Positions des icônes du bureau", "", true);
-            style::switch(ui, dark, &mut self.options.resolution, "Résolution d'écran", "", true);
-            style::switch(ui, dark, &mut self.options.network_drives, "Remapper les lecteurs réseau", "", true);
-            style::switch(ui, dark, &mut self.options.printers, "Réinstaller les imprimantes réseau", "", true);
-            style::switch(ui, dark, &mut self.options.wifi, "Réseaux Wi-Fi", "", true);
-            style::switch(ui, dark, &mut self.options.taskbar, "Épinglés barre des tâches / menu Démarrer", "", true)
-                .on_hover_text("Redémarre l'explorateur (la barre des tâches clignote quelques secondes)");
-            style::switch(ui, dark, &mut self.options.verify, "Vérifier après copie", "", true);
-            style::switch(ui, dark, &mut self.options.close_apps, "Fermer les applications des profils", "", true);
+            switches(
+                ui,
+                dark,
+                3,
+                &mut [
+                    (&mut self.restore_profiles, "Profils (navigateurs, messagerie)", ""),
+                    (&mut o.wallpaper, "Fond d'écran", ""),
+                    (&mut o.icons, "Positions des icônes", "Positions des icônes du bureau"),
+                    (&mut o.resolution, "Résolution d'écran", ""),
+                    (&mut o.network_drives, "Remapper les lecteurs réseau", ""),
+                    (&mut o.printers, "Réinstaller les imprimantes", "Imprimantes partagées et IP, avec leurs pilotes"),
+                    (&mut o.wifi, "Réseaux Wi-Fi", ""),
+                    (&mut o.taskbar, "Épinglés (barre, Démarrer)", "Redémarre l'explorateur (la barre des tâches clignote quelques secondes)"),
+                    (&mut o.verify, "Vérifier après copie", ""),
+                    (&mut o.close_apps, "Fermer les applications", "Navigateurs, Outlook… (évite les fichiers verrouillés)"),
+                ],
+            );
             admin_hint(ui, dark);
         });
-        ui.add_space(10.0);
+        ui.add_space(GAP);
         ui.horizontal(|ui| {
             ui.label(style::icon_text(style::icon::CHECK, 13.0).color(style::OK));
             ui.label(RichText::new("Aucune suppression sur ce poste : les fichiers existants sont conservés.").size(12.5).color(pal.weak));
@@ -917,7 +1022,27 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::remaining;
+    use super::{fit_in, remaining};
+
+    #[test]
+    fn window_fits_the_screen() {
+        // Portable 1366×768 (barre des tâches 40 px) : on ne dépasse pas la zone utile
+        let f = fit_in([1366.0, 728.0], [0.0, 0.0]);
+        assert!(f.size[0] <= 1350.0 && f.size[1] <= 688.0, "{:?}", f.size);
+        assert!(f.min_size[1] <= f.size[1]);
+        assert_eq!(f.log_height, 100.0);
+        // Écran 1920×1080 : plus grand que l'ancienne taille fixe, centré
+        let f = fit_in([1920.0, 1040.0], [0.0, 0.0]);
+        assert!(f.size[0] > 1020.0 && f.size[1] > 780.0, "{:?}", f.size);
+        assert!(f.log_height > 100.0);
+        let p = f.pos.unwrap();
+        assert!((p[0] - (1920.0 - 16.0 - f.size[0]) / 2.0).abs() < 1.0);
+        // Écran très large : largeur plafonnée
+        assert_eq!(fit_in([3440.0, 1400.0], [0.0, 0.0]).size[0], 1600.0);
+        // Second écran à gauche (coordonnées négatives)
+        let f = fit_in([1920.0, 1040.0], [-1920.0, 0.0]);
+        assert!(f.pos.unwrap()[0] < 0.0);
+    }
 
     #[test]
     fn remaining_time_text() {
