@@ -1,4 +1,4 @@
-# WinBackup 3.0 (Rust)
+# WinBackup 3.1 (Rust)
 
 Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste Windows avant son remplacement
 (dossiers utilisateur, navigateurs, messagerie, bureau, lecteurs réseau, imprimantes, programmes).
@@ -23,7 +23,9 @@ Mode console (scripts, poste sans OpenGL) :
 winbackup list
 winbackup analyze [--add DOSSIER]...
 winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,firefox|all] [--no-system] [--no-verify]
+                  [--no-wifi] [--no-printers] [--taskbar]
 winbackup restore --from DOSSIER [--no-profiles] [--no-verify] [--network-drives] [--resolution]
+                  [--no-wifi] [--no-printers] [--taskbar]
 ```
 
 Destination par défaut : `\\192.168.0.210\Public\Sauv_WinBackup\<poste>` si le NAS répond, sinon `C:\Sauv_WinBackup\<poste>`
@@ -43,6 +45,28 @@ aussi les anciennes sauvegardes `Sauv_<date>\<poste>`.
   automatiquement en cas de problème.
 - Parallélisme adapté au matériel : 1 dossier à la fois sur lien 100 Mb/s, 2 sur HDD/NAS/petit CPU, 3 sur SSD ≥ 4 cœurs ;
   threads plafonnés à 4 par cœur.
+
+## Wi-Fi, imprimantes, épinglés
+
+| Élément | Sauvegarde | Restauration |
+|---|---|---|
+| Wi-Fi (`_WiFi\`) | Profils exportés par `netsh`, **mot de passe en clair dans la sauvegarde** (dossier à protéger) | Réimportés pour l'utilisateur courant |
+| Imprimantes (`_Printers\`) | Imprimantes partagées (`\serveur\nom`) et IP ; les imprimantes WSD dont l'IPv4 est connue sont converties en IP (port 9100). Le paquet de pilote du fabricant est copié depuis le magasin de pilotes de Windows | Partagées : reconnectées (pilote fourni par le serveur). IP : pilote réinstallé (`pnputil`), port et imprimante recréés, **droits administrateur requis**. Imprimante par défaut reprise. USB : Windows les réinstalle au branchement |
+| Épinglés (`_Taskbar\`, option désactivée par défaut) | Raccourcis épinglés de la barre des tâches, ordre (registre `Taskband`), menu Démarrer de Windows 11 (`start2.bin`) | Remis en place, explorateur redémarré |
+
+Les imprimantes déjà présentes sur le poste (même nom) ne sont pas touchées. Celles qui n'ont pas pu être réinstallées
+sont listées dans le rapport.
+
+## Fiabilité
+
+- Pendant la copie, le volume total est mesuré en parallèle (lecture des seules métadonnées) : barre de progression,
+  temps restant et alerte si la destination d'une première sauvegarde n'a pas assez de place.
+- Vérification approfondie (Réglages, désactivée par défaut) : relit et compare le contenu de chaque fichier ; détecte une
+  copie abîmée (NAS instable) au prix d'une relecture complète.
+- `winbackup.json` illisible : réglages par défaut, avertissement dans le journal et copie du fichier fautif
+  (`winbackup.json.invalide`) au lieu d'un écrasement silencieux.
+- Erreur interne : `crash.txt` écrit à côté de l'exe (ou dans `%LOCALAPPDATA%\WinBackup`) avec un message, au lieu d'une
+  fermeture sans explication.
 
 ## Profils : ce qui est copié, ce qui est restauré
 
@@ -87,3 +111,9 @@ Prérequis : Rust (rustup) + Visual Studio Build Tools (charge de travail C++).
 cargo test
 cargo build --release      # → target\release\winbackup.exe
 ```
+
+La CI (GitHub Actions) vérifie le formatage (`cargo fmt --check`), `cargo clippy -- -D warnings` et les tests.
+Publier une version : passer `version` de `Cargo.toml` à la nouvelle valeur, puis pousser le tag correspondant
+(`git tag v3.1.0`, `git push origin v3.1.0`) : la release GitHub est créée avec l'exe. Si les secrets `SIGN_CERT_PFX`
+(certificat .pfx en base64) et `SIGN_CERT_PASSWORD` sont définis dans le dépôt, l'exe est signé (moins d'alertes
+SmartScreen / antivirus).

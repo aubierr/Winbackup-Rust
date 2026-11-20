@@ -4,6 +4,7 @@ use crate::config::Settings;
 use crate::copy::{self, Filter, Mode, RunOptions, Shared, Task, TaskResult};
 use crate::extras;
 use crate::paths::{self, SystemFolder};
+use crate::printers;
 use crate::profiles::{self, Profile};
 use crate::storage;
 use crate::util::{format_duration, format_size, machine_name, now_stamp, user_name};
@@ -18,7 +19,7 @@ pub const MANIFEST_FILE: &str = "backup_manifest.json";
 pub const MAPPINGS_FILE: &str = "backup_mappings.json";
 pub const REPORT_FILE: &str = "backup_report.txt";
 pub const PROFILES_DIR: &str = "Profiles";
-const RESERVED_NAMES: [&str; 3] = ["Profiles", "Public", extras::DESKTOP_SETTINGS_DIR];
+const RESERVED_NAMES: [&str; 6] = ["Profiles", "Public", extras::DESKTOP_SETTINGS_DIR, extras::WIFI_DIR, extras::TASKBAR_DIR, printers::PRINTERS_DIR];
 const MOZILLA_CONFIG_FILES: [&str; 4] = ["profiles.ini", "profiles.ini.lock", "profiles.ini.salt", "installs.ini"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,19 +171,21 @@ impl FoundBackup {
 
 fn read_backup(dir: &Path) -> Option<FoundBackup> {
     let has_mappings = dir.join(MAPPINGS_FILE).is_file();
-    let manifest = std::fs::read_to_string(dir.join(MANIFEST_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Manifest>(s.trim_start_matches('\u{feff}')).ok());
+    let manifest = std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok().and_then(|s| serde_json::from_str::<Manifest>(s.trim_start_matches('\u{feff}')).ok());
     if manifest.is_none() && !has_mappings {
         return None;
     }
     let m = manifest.unwrap_or_default();
     let date = if m.date.is_empty() {
         // Anciennes sauvegardes sans manifeste : date de modification du fichier de mappings
-        std::fs::metadata(dir.join(MAPPINGS_FILE)).ok().and_then(|x| x.modified().ok()).map(|t| {
-            let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            format!("{secs:012}") // ordre chronologique ; affichage approximatif
-        }).unwrap_or_default()
+        std::fs::metadata(dir.join(MAPPINGS_FILE))
+            .ok()
+            .and_then(|x| x.modified().ok())
+            .map(|t| {
+                let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                format!("{secs:012}") // ordre chronologique ; affichage approximatif
+            })
+            .unwrap_or_default()
     } else {
         m.date
     };
@@ -226,12 +229,8 @@ fn backups_in_dir(dir: &Path) -> Vec<FoundBackup> {
 pub fn find_backups_in(root: &Path, prefix: &str) -> Vec<FoundBackup> {
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
     let prefix = prefix.to_lowercase();
-    let dirs: Vec<PathBuf> = rd
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix))
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
+    let dirs: Vec<PathBuf> =
+        rd.flatten().filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix)).map(|e| e.path()).filter(|p| p.is_dir()).collect();
     par_map(&dirs, |d| backups_in_dir(d)).into_iter().flatten().collect()
 }
 
@@ -316,15 +315,49 @@ pub struct Options {
     pub icons: bool,
     pub resolution: bool,
     pub network_drives: bool,
+    /// Sauvegarde : liste + imprimantes réseau et pilotes ; restauration : réinstallation
     pub printers: bool,
     pub programs: bool,
+    pub wifi: bool,
+    /// Épinglés de la barre des tâches et du menu Démarrer (redémarre l'explorateur à la restauration)
+    pub taskbar: bool,
     pub verify: bool,
     pub close_apps: bool,
 }
 
+impl Options {
+    /// Aucun élément « système » (tests) : seulement la copie vérifiée.
+    #[cfg(any(test, feature = "selftest"))]
+    pub fn none() -> Self {
+        Options {
+            wallpaper: false,
+            icons: false,
+            resolution: false,
+            network_drives: false,
+            printers: false,
+            programs: false,
+            wifi: false,
+            taskbar: false,
+            verify: true,
+            close_apps: false,
+        }
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
-        Options { wallpaper: true, icons: true, resolution: false, network_drives: false, printers: true, programs: true, verify: true, close_apps: true }
+        Options {
+            wallpaper: true,
+            icons: true,
+            resolution: false,
+            network_drives: false,
+            printers: true,
+            programs: true,
+            wifi: true,
+            taskbar: false,
+            verify: true,
+            close_apps: true,
+        }
     }
 }
 
@@ -382,7 +415,12 @@ impl Timings {
 }
 
 fn run_options(settings: &Settings, plan: storage::Plan) -> RunOptions {
-    RunOptions { plan, retries: settings.max_retry_attempts, retry_delay: Duration::from_secs(settings.retry_base_delay_seconds.max(1)) }
+    RunOptions {
+        plan,
+        retries: settings.max_retry_attempts,
+        retry_delay: Duration::from_secs(settings.retry_base_delay_seconds.max(1)),
+        verify_content: settings.verify_content,
+    }
 }
 
 fn describe_plan(hw: &storage::Hardware, plan: &storage::Plan) -> String {
@@ -391,12 +429,31 @@ fn describe_plan(hw: &storage::Hardware, plan: &storage::Plan) -> String {
         storage::StorageKind::Hdd => "disque dur",
         storage::StorageKind::Unknown => "stockage non identifié",
     };
-    let net = if hw.involves_network {
-        format!(", réseau {} Mb/s", hw.link_speed / 1_000_000)
-    } else {
-        String::new()
-    };
+    let net = if hw.involves_network { format!(", réseau {} Mb/s", hw.link_speed / 1_000_000) } else { String::new() };
     format!("{} dossier(s) en parallèle, {} threads de copie ({kind}{net}, {} cœurs)", plan.parallel_sources, plan.threads, hw.cpus)
+}
+
+/// Copie + mesure du volume total en parallèle (parcours des métadonnées seulement) : donne à l'interface
+/// une progression et un temps restant, et permet d'alerter tôt si la destination est trop petite.
+fn copy_with_estimate(tasks: Vec<Task>, opts: &RunOptions, shared: &Arc<Shared>, on_total: &(dyn Fn(u64) + Sync)) -> Vec<TaskResult> {
+    shared.expected_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+    let specs: Vec<(PathBuf, Arc<Filter>)> = tasks.iter().map(|t| (t.src.clone(), t.filter.clone())).collect();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut total = 0;
+            for (src, filter) in &specs {
+                if shared.cancelled() {
+                    return;
+                }
+                total += copy::measure(src, filter, &shared.cancel).0;
+            }
+            if !shared.cancelled() {
+                shared.expected_bytes.store(total.max(1), std::sync::atomic::Ordering::Relaxed);
+                on_total(total);
+            }
+        });
+        copy::run(tasks, Mode::Copy, opts, shared)
+    })
 }
 
 // ───────────────────────── Sauvegarde ─────────────────────────
@@ -413,6 +470,8 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         out.summary = format!("Destination invalide : {e}");
         return out;
     }
+    // Sauvegarde neuve : tout sera copié, on peut comparer le volume à l'espace libre
+    let fresh = !req.dest.join(MANIFEST_FILE).exists();
     if let Err(e) = std::fs::create_dir_all(crate::util::long_path(&req.dest)) {
         log(Level::Error, format!("Création de la destination impossible : {e}"));
         out.errors = 1;
@@ -474,12 +533,7 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         })
         .collect();
     for p in &usable_profiles {
-        tasks.push(Task {
-            label: format!("Profil {}", p.display),
-            src: p.path.clone(),
-            dst: profiles_root.join(p.name),
-            filter: Arc::new(Filter::profile()),
-        });
+        tasks.push(Task { label: format!("Profil {}", p.display), src: p.path.clone(), dst: profiles_root.join(p.name), filter: Arc::new(Filter::profile()) });
     }
 
     // 3. Plan matériel + copie
@@ -492,11 +546,35 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
     let verify_specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>)> =
         tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone())).collect();
     let copy_start = Instant::now();
+    let space_note: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let check_space = |total: u64| {
+        if total == 0 {
+            return;
+        }
+        let msg = match crate::util::free_space(&req.dest) {
+            Some(free) if fresh && total > free => {
+                format!("Espace insuffisant à destination : {} à copier, {} libres", format_size(total), format_size(free))
+            }
+            Some(free) => {
+                log(Level::Info, format!("Volume à sauvegarder : {} ({} libres à destination)", format_size(total), format_size(free)));
+                return;
+            }
+            None => {
+                log(Level::Info, format!("Volume à sauvegarder : {}", format_size(total)));
+                return;
+            }
+        };
+        log(Level::Error, msg.clone());
+        *space_note.lock().unwrap() = Some(msg);
+    };
     let results = timings.measure("Copie", || {
         shared.set_current("Copie en cours…");
-        copy::run(tasks, Mode::Copy, &run_options(settings, plan), shared)
+        copy_with_estimate(tasks, &run_options(settings, plan), shared, &check_space)
     });
     let copy_elapsed = copy_start.elapsed();
+    if let Some(m) = space_note.into_inner().unwrap() {
+        notes.push((Level::Error, m));
+    }
 
     // 4. Fichiers de configuration Firefox / Thunderbird
     for p in usable_profiles.iter().filter(|p| p.is_mozilla()) {
@@ -533,6 +611,17 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
                 Ok(n) => log(Level::Info, format!("{n} imprimante(s) exportée(s)")),
                 Err(e) => log(Level::Warn, format!("Export des imprimantes impossible : {e}")),
             }
+            match printers::backup(&req.dest, &say) {
+                Ok(0) => {}
+                Ok(n) => log(Level::Info, format!("{n} imprimante(s) réseau prête(s) à être réinstallée(s)")),
+                Err(e) => log(Level::Warn, format!("Imprimantes réseau non sauvegardées : {e}")),
+            }
+        }
+        if o.wifi {
+            extras::backup_wifi(&req.dest, &say);
+        }
+        if o.taskbar {
+            extras::backup_taskbar(&req.dest, &say);
         }
         if o.programs {
             match extras::export_programs(&req.dest) {
@@ -664,12 +753,7 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     for p in &restore_profiles {
         // Chromium : « Local State » est fusionné à part (clé de chiffrement du poste conservée)
         let filter = if profiles::is_chromium(p.name) { Filter::profile().without_file("Local State") } else { Filter::profile() };
-        tasks.push(Task {
-            label: format!("Profil {}", p.display),
-            src: profiles_root.join(p.name),
-            dst: p.path.clone(),
-            filter: Arc::new(filter),
-        });
+        tasks.push(Task { label: format!("Profil {}", p.display), src: profiles_root.join(p.name), dst: p.path.clone(), filter: Arc::new(filter) });
     }
 
     let hw_paths: Vec<&Path> = tasks.iter().map(|t| t.dst.as_path()).chain(std::iter::once(root.as_path())).collect();
@@ -678,12 +762,11 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     let plan_text = describe_plan(&hw, &plan);
     log(Level::Info, format!("Plan de copie : {plan_text}"));
 
-    let specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>)> =
-        tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone())).collect();
+    let specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>)> = tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone())).collect();
     let copy_start = Instant::now();
     let results = timings.measure("Copie", || {
         shared.set_current("Restauration en cours…");
-        copy::run(tasks, Mode::Copy, &run_options(settings, plan), shared)
+        copy_with_estimate(tasks, &run_options(settings, plan), shared, &|_| {})
     });
     let copy_elapsed = copy_start.elapsed();
 
@@ -734,8 +817,24 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     let o = &req.options;
     timings.measure("Paramètres", || {
         let say = |m: String| log(Level::Info, m);
+        // Avant le bureau : le redémarrage de l'explorateur remettrait les icônes en place
+        if o.taskbar {
+            extras::restore_taskbar(root, &say);
+        }
         if o.wallpaper || o.icons || o.resolution {
             extras::restore_desktop_settings(root, o.wallpaper, o.icons, o.resolution, &say);
+        }
+        if o.wifi {
+            let failed = extras::restore_wifi(root, &say);
+            if !failed.is_empty() {
+                notes.push((Level::Warn, format!("{} réseau(x) Wi-Fi non restauré(s)", failed.len())));
+            }
+        }
+        if o.printers {
+            let failed = printers::restore(root, &say);
+            if !failed.is_empty() {
+                notes.push((Level::Warn, format!("Imprimante(s) à réinstaller manuellement : {}", failed.join(", "))));
+            }
         }
         if o.network_drives {
             let failed = extras::restore_network_drives(root, &say);
@@ -775,15 +874,7 @@ fn sanitize_or(c: String) -> String {
 
 // ───────────────────────── Bilan & rapport ─────────────────────────
 
-fn finish(
-    out: &mut Outcome,
-    _kind: &str,
-    _root: &Path,
-    results: &[TaskResult],
-    verify: &[TaskResult],
-    notes: &[(Level, String)],
-    cancelled: bool,
-) {
+fn finish(out: &mut Outcome, _kind: &str, _root: &Path, results: &[TaskResult], verify: &[TaskResult], notes: &[(Level, String)], cancelled: bool) {
     out.cancelled = cancelled;
     for r in results {
         out.copied_files += r.copied;
@@ -808,20 +899,11 @@ fn summary_text(o: &Outcome) -> String {
     if o.cancelled {
         return format!("{verb} annulée");
     }
-    let base = format!(
-        "{} copié(s) ({}), {} déjà à jour, en {}",
-        o.copied_files,
-        format_size(o.copied_bytes),
-        o.skipped_files,
-        format_duration(o.elapsed)
-    );
+    let base = format!("{} copié(s) ({}), {} déjà à jour, en {}", o.copied_files, format_size(o.copied_bytes), o.skipped_files, format_duration(o.elapsed));
     if o.complete() {
         format!("{verb} terminée : {base}")
     } else {
-        format!(
-            "{verb} incomplète ({} dossier(s) en échec, {} écart(s) à la vérification) : {base}",
-            o.failed_sources, o.mismatches
-        )
+        format!("{verb} incomplète ({} dossier(s) en échec, {} écart(s) à la vérification) : {base}", o.failed_sources, o.mismatches)
     }
 }
 
@@ -893,15 +975,7 @@ fn write_report(
     let _ = writeln!(r, "--- Détail par dossier ---");
     for t in results {
         let state = if t.ok() { "✅" } else { "❌" };
-        let _ = writeln!(
-            r,
-            "{state} {:<28} copiés {:>7} · à jour {:>7} · échecs {:>4} · {}",
-            t.label,
-            t.copied,
-            t.skipped,
-            t.failed,
-            format_size(t.bytes)
-        );
+        let _ = writeln!(r, "{state} {:<28} copiés {:>7} · à jour {:>7} · échecs {:>4} · {}", t.label, t.copied, t.skipped, t.failed, format_size(t.bytes));
     }
     let _ = writeln!(r, "\n{rule}");
 
@@ -929,7 +1003,8 @@ mod tests {
     #[test]
     fn custom_names_never_collide() {
         let folders = vec![sf("Documents", r"C:\Users\A\Documents", false)];
-        let custom = vec![PathBuf::from(r"D:\Documents"), PathBuf::from(r"E:\Profiles"), PathBuf::from(r"F:\Documents"), PathBuf::from(r"C:\Users\A\Documents")];
+        let custom =
+            vec![PathBuf::from(r"D:\Documents"), PathBuf::from(r"E:\Profiles"), PathBuf::from(r"F:\Documents"), PathBuf::from(r"C:\Users\A\Documents")];
         let m = build_mappings(&folders, &custom);
         let names: Vec<_> = m.iter().map(|x| x.backup_name.as_str()).collect();
         assert_eq!(names, ["Documents", "Documents (2)", "Profiles (2)", "Documents (3)"]);
@@ -971,13 +1046,7 @@ mod tests {
         let settings = Settings::default();
         let shared = Arc::new(Shared::default());
         let dest = base.join("sauv");
-        let req = BackupRequest {
-            dest: dest.clone(),
-            folders: vec![],
-            custom: custom.clone(),
-            profiles: vec![],
-            options: Options { wallpaper: false, icons: false, resolution: false, network_drives: false, printers: false, programs: false, verify: true, close_apps: false },
-        };
+        let req = BackupRequest { dest: dest.clone(), folders: vec![], custom: custom.clone(), profiles: vec![], options: Options::none() };
         let noop = |_: Level, _: String| {};
         let o = backup(&req, &settings, &shared, &noop);
         assert!(o.complete(), "{}", o.summary);
@@ -987,11 +1056,7 @@ mod tests {
         for c in &custom {
             std::fs::remove_dir_all(c).unwrap();
         }
-        let rreq = RestoreRequest {
-            source: dest,
-            options: Options { wallpaper: false, icons: false, resolution: false, network_drives: false, printers: false, programs: false, verify: true, close_apps: false },
-            restore_profiles: false,
-        };
+        let rreq = RestoreRequest { source: dest, options: Options::none(), restore_profiles: false };
         let o = restore(&rreq, &settings, &shared, &noop);
         assert!(o.complete(), "{}", o.summary);
         for (i, c) in custom.iter().enumerate() {
@@ -1030,7 +1095,9 @@ mod tests {
         let base = std::env::temp_dir().join(format!("winbackup_own_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let me = machine_name();
-        for (rel, date, machine) in [("Sauv_2026-05-01/AUTRE", "2026-05-01 10:00:00", "AUTRE".to_string()), ("Sauv_2026-02-01/MOI", "2026-02-01 10:00:00", me.clone())] {
+        for (rel, date, machine) in
+            [("Sauv_2026-05-01/AUTRE", "2026-05-01 10:00:00", "AUTRE".to_string()), ("Sauv_2026-02-01/MOI", "2026-02-01 10:00:00", me.clone())]
+        {
             let d = base.join(rel);
             std::fs::create_dir_all(&d).unwrap();
             let m = Manifest { date: date.into(), machine, user: "u".into(), folders: vec![] };

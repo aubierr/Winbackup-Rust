@@ -25,7 +25,7 @@ impl Report {
 }
 
 fn opts() -> Options {
-    Options { wallpaper: false, icons: false, resolution: false, network_drives: false, printers: false, programs: false, verify: true, close_apps: false }
+    Options::none()
 }
 
 fn write(p: &Path, content: impl AsRef<[u8]>) {
@@ -92,7 +92,7 @@ fn files(base: &Path, r: &mut Report) {
     r.check("fichiers : sauvegarde complète", out.complete());
     r.check("fichiers : 5 fichiers copiés (cachés/ini/cache exclus)", out.copied_files == 5);
     r.check("fichiers : rapport écrit", dest.join("backup_report.txt").is_file());
-    let name = ops::build_mappings(&[], &[src.clone()])[0].backup_name.clone();
+    let name = ops::build_mappings(&[], std::slice::from_ref(&src))[0].backup_name.clone();
     r.check("fichiers : élément caché non sauvegardé", !dest.join(&name).join("cache.hid").exists());
 
     // Nouveau poste : l'ancien contenu a disparu, un fichier propre au nouveau poste existe, un fichier en lecture seule diffère
@@ -117,7 +117,10 @@ const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 /// Chrome / Edge / Brave : profil, extensions conservées, caches et composants exclus, Local State fusionné.
 fn chromium(base: &Path, r: &mut Report) {
     let ud = base.join("Chrome/User Data");
-    write(&ud.join("Local State"), r#"{"os_crypt":{"encrypted_key":"ANCIEN_POSTE"},"profile":{"last_used":"Profile 1","info_cache":{"Profile 1":{"name":"Travail"}}}}"#);
+    write(
+        &ud.join("Local State"),
+        r#"{"os_crypt":{"encrypted_key":"ANCIEN_POSTE"},"profile":{"last_used":"Profile 1","info_cache":{"Profile 1":{"name":"Travail"}}}}"#,
+    );
     write(&ud.join("Default/Preferences"), "prefs-origine");
     write(&ud.join("Default/Bookmarks"), "favoris-origine");
     write(&ud.join("Default/History"), "historique");
@@ -174,8 +177,14 @@ fn firefox(base: &Path, r: &mut Report) {
     let dest = base.join("sauv");
     let out = run_backup(&dest, vec![], vec![p.clone()]);
     r.check("firefox : sauvegarde complète", out.complete());
-    r.check("firefox : mots de passe (key4.db, logins.json) sauvegardés", dest.join("Profiles/Firefox/abc123.default-release/key4.db").is_file() && dest.join("Profiles/Firefox/abc123.default-release/logins.json").is_file());
-    r.check("firefox : verrou et cache exclus", !dest.join("Profiles/Firefox/abc123.default-release/parent.lock").exists() && !dest.join("Profiles/Firefox/abc123.default-release/cache2").exists());
+    r.check(
+        "firefox : mots de passe (key4.db, logins.json) sauvegardés",
+        dest.join("Profiles/Firefox/abc123.default-release/key4.db").is_file() && dest.join("Profiles/Firefox/abc123.default-release/logins.json").is_file(),
+    );
+    r.check(
+        "firefox : verrou et cache exclus",
+        !dest.join("Profiles/Firefox/abc123.default-release/parent.lock").exists() && !dest.join("Profiles/Firefox/abc123.default-release/cache2").exists(),
+    );
     r.check("firefox : profiles.ini sauvegardé", dest.join("Profiles/Config/Firefox_profiles.ini").is_file());
 
     fs::remove_dir_all(&root).unwrap();
@@ -202,7 +211,11 @@ fn thunderbird(base: &Path, r: &mut Report) {
     let dest = base.join("sauv");
     let out = run_backup(&dest, vec![], vec![p.clone()]);
     r.check("thunderbird : sauvegarde complète", out.complete());
-    r.check("thunderbird : courriers locaux et IMAP sauvegardés", dest.join("Profiles/Thunderbird/qqq111.default-release/Mail/Local Folders/Archives").is_file() && dest.join("Profiles/Thunderbird/qqq111.default-release/ImapMail/serveur/INBOX").is_file());
+    r.check(
+        "thunderbird : courriers locaux et IMAP sauvegardés",
+        dest.join("Profiles/Thunderbird/qqq111.default-release/Mail/Local Folders/Archives").is_file()
+            && dest.join("Profiles/Thunderbird/qqq111.default-release/ImapMail/serveur/INBOX").is_file(),
+    );
     fs::remove_dir_all(&root).unwrap();
     let out = run_restore(&dest, vec![p]);
     r.check("thunderbird : restauration complète", out.complete());
@@ -224,7 +237,10 @@ fn office(base: &Path, r: &mut Report) {
     let dest = base.join("sauv");
     let out = run_backup(&dest, vec![], ps.clone());
     r.check("office : sauvegarde complète", out.complete());
-    r.check("office : .ost et carnets hors connexion exclus", !dest.join("Profiles/Outlook/compte@exemple.ost").exists() && !dest.join("Profiles/Outlook/Offline Address Books").exists());
+    r.check(
+        "office : .ost et carnets hors connexion exclus",
+        !dest.join("Profiles/Outlook/compte@exemple.ost").exists() && !dest.join("Profiles/Outlook/Offline Address Books").exists(),
+    );
     for d in [&sig, &outlook] {
         fs::remove_dir_all(d).unwrap();
     }

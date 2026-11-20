@@ -1,0 +1,3 @@
+# Lignes longues : style déjà en place dans le projet
+max_width = 160
+use_small_heuristics = "Max"

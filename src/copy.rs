@@ -52,11 +52,7 @@ fn is_component_id(name: &str) -> bool {
 impl Filter {
     /// Exclusions de base : fichiers cachés/système, desktop.ini, thumbs.db, *.tmp, *.cache.
     pub fn standard() -> Self {
-        Filter {
-            names: vec!["desktop.ini".into(), "thumbs.db".into(), ".ds_store".into()],
-            exts: vec![".tmp".into(), ".cache".into()],
-            ..Filter::default()
-        }
+        Filter { names: vec!["desktop.ini".into(), "thumbs.db".into(), ".ds_store".into()], exts: vec![".tmp".into(), ".cache".into()], ..Filter::default() }
     }
 
     /// Profils navigateurs / messagerie : sans caches ni composants régénérables, `.ost`, fichiers de verrou.
@@ -64,22 +60,62 @@ impl Filter {
     pub fn profile() -> Self {
         let mut f = Filter::standard();
         for d in [
-            "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache", "DawnCache",
-            "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache", "CacheStorage", "ScriptCache",
-            "Crashpad", "component_crx_cache", "optimization_guide_model_store", "Offline Address Books",
-            "extensions_crx_cache", "adblock_cache", "BrowserMetrics", "blob_storage",
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "ShaderCache",
+            "GrShaderCache",
+            "DawnCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "GraphiteDawnCache",
+            "CacheStorage",
+            "ScriptCache",
+            "Crashpad",
+            "component_crx_cache",
+            "optimization_guide_model_store",
+            "Offline Address Books",
+            "extensions_crx_cache",
+            "adblock_cache",
+            "BrowserMetrics",
+            "blob_storage",
             // Firefox / Thunderbird
-            "cache2", "startupCache", "shader-cache", "jumpListCache", "crashes", "minidumps",
+            "cache2",
+            "startupCache",
+            "shader-cache",
+            "jumpListCache",
+            "crashes",
+            "minidumps",
         ] {
             f.dirs.push(d.to_lowercase());
         }
         for d in [
-            "Safe Browsing", "Subresource Filter", "CertificateRevocation", "ProvenanceData", "WidevineCdm",
-            "MediaFoundationWidevineCdm", "Speech Recognition", "EdgeLanguageDetectionModel",
-            "Edge Entity Extraction", "Edge Shopping", "OptimizationHints", "OnDeviceHeadSuggestModel",
-            "PKIMetadata", "ZxcvbnData", "hyphen-data", "MEIPreload", "ThirdPartyModuleList64",
-            "FileTypePolicies", "TrustTokenKeyCommitments", "OriginTrials", "SSLErrorAssistant",
-            "crowd_deny", "FirstPartySetsPreloaded", "AutofillStates", "pnacl", "Floc",
+            "Safe Browsing",
+            "Subresource Filter",
+            "CertificateRevocation",
+            "ProvenanceData",
+            "WidevineCdm",
+            "MediaFoundationWidevineCdm",
+            "Speech Recognition",
+            "EdgeLanguageDetectionModel",
+            "Edge Entity Extraction",
+            "Edge Shopping",
+            "OptimizationHints",
+            "OnDeviceHeadSuggestModel",
+            "PKIMetadata",
+            "ZxcvbnData",
+            "hyphen-data",
+            "MEIPreload",
+            "ThirdPartyModuleList64",
+            "FileTypePolicies",
+            "TrustTokenKeyCommitments",
+            "OriginTrials",
+            "SSLErrorAssistant",
+            "crowd_deny",
+            "FirstPartySetsPreloaded",
+            "AutofillStates",
+            "pnacl",
+            "Floc",
         ] {
             f.root_dirs.push(d.to_lowercase());
         }
@@ -215,12 +251,7 @@ pub fn walk(
                 if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || filter.skip_file(&name_s, attrs) {
                     continue;
                 }
-                let fe = FileEntry {
-                    src: sdir.join(&name),
-                    dst: ddir.as_ref().map(|d| d.join(&name)),
-                    size: md.len(),
-                    mtime: md.last_write_time(),
-                };
+                let fe = FileEntry { src: sdir.join(&name), dst: ddir.as_ref().map(|d| d.join(&name)), size: md.len(), mtime: md.last_write_time() };
                 if !on_file(fe) {
                     return;
                 }
@@ -290,9 +321,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Res
     for attempt in 0..2 {
         ctx.last = 0;
         let mut cancel: i32 = 0;
-        let ok = unsafe {
-            CopyFileExW(s.as_ptr(), d.as_ptr(), Some(progress_cb), &mut ctx as *mut _ as *const c_void, &mut cancel, flags)
-        };
+        let ok = unsafe { CopyFileExW(s.as_ptr(), d.as_ptr(), Some(progress_cb), &mut ctx as *mut _ as *const c_void, &mut cancel, flags) };
         if ok != 0 {
             if ctx.last < size as i64 {
                 shared.done_bytes.fetch_add((size as i64 - ctx.last) as u64, Relaxed);
@@ -350,6 +379,45 @@ fn describe(e: &std::io::Error) -> String {
     }
 }
 
+/// Contenus identiques ? Une source illisible (verrouillée) n'est pas comptée comme un écart.
+fn same_content(src: &Path, dst: &Path, shared: &Shared) -> bool {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let open = |p: &Path| std::fs::OpenOptions::new().read(true).share_mode(7).open(long_path(p));
+    let Ok(mut a) = open(src) else { return true };
+    let Ok(mut b) = open(dst) else { return false };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        if shared.cancelled() {
+            return true;
+        }
+        let n = match read_full(&mut a, &mut ba) {
+            Ok(n) => n,
+            Err(_) => return true,
+        };
+        let m = match read_full(&mut b, &mut bb) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        if n != m || ba[..n] != bb[..m] {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+    }
+    fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match f.read(&mut buf[filled..])? {
+                0 => break,
+                k => filled += k,
+            }
+        }
+        Ok(filled)
+    }
+}
+
 /// Date + taille identiques à 2 s près ?
 fn same_file(dst: &Path, size: u64, mtime: u64) -> bool {
     match std::fs::metadata(long_path(dst)) {
@@ -369,6 +437,8 @@ pub struct Shared {
     pub done_files: AtomicU64,
     pub done_bytes: AtomicU64,
     pub failed_files: AtomicU64,
+    /// Volume total attendu (mesuré en parallèle de la copie), 0 = pas encore connu ; non remis à zéro par `reset`
+    pub expected_bytes: AtomicU64,
     pub current: Mutex<String>,
 }
 
@@ -456,18 +526,15 @@ pub struct RunOptions {
     pub plan: Plan,
     pub retries: u32,
     pub retry_delay: Duration,
+    /// Vérification : relit et compare aussi le contenu (plus lent, détecte une copie corrompue)
+    pub verify_content: bool,
 }
 
 /// Regroupe les tâches dont les destinations se chevauchent : elles s'exécutent l'une après l'autre.
 fn group_overlapping(tasks: &[Task]) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, t) in tasks.iter().enumerate() {
-        let hits: Vec<usize> = groups
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| g.iter().any(|&j| overlaps(&tasks[j].dst, &t.dst)))
-            .map(|(gi, _)| gi)
-            .collect();
+        let hits: Vec<usize> = groups.iter().enumerate().filter(|(_, g)| g.iter().any(|&j| overlaps(&tasks[j].dst, &t.dst))).map(|(gi, _)| gi).collect();
         if hits.is_empty() {
             groups.push(vec![i]);
             continue;
@@ -575,25 +642,17 @@ fn scan_task(task: &Task, st: &Arc<TaskState>, mode: Mode, tx: &std::sync::mpsc:
     }
     let create = mode == Mode::Copy;
     let mut errors: Vec<String> = Vec::new();
-    walk(
-        &task.src,
-        Some(&task.dst),
-        create,
-        &task.filter,
-        &shared.cancel,
-        &mut |e| errors.push(e),
-        &mut |f| {
-            st.files.fetch_add(1, Relaxed);
-            shared.scanned_files.fetch_add(1, Relaxed);
-            shared.scanned_bytes.fetch_add(f.size, Relaxed);
-            st.pending.fetch_add(1, Relaxed);
-            let job = Job { task: st.clone(), src: f.src, dst: f.dst.unwrap(), size: f.size, mtime: f.mtime };
-            if tx.send(job).is_err() {
-                return false;
-            }
-            !shared.cancelled()
-        },
-    );
+    walk(&task.src, Some(&task.dst), create, &task.filter, &shared.cancel, &mut |e| errors.push(e), &mut |f| {
+        st.files.fetch_add(1, Relaxed);
+        shared.scanned_files.fetch_add(1, Relaxed);
+        shared.scanned_bytes.fetch_add(f.size, Relaxed);
+        st.pending.fetch_add(1, Relaxed);
+        let job = Job { task: st.clone(), src: f.src, dst: f.dst.unwrap(), size: f.size, mtime: f.mtime };
+        if tx.send(job).is_err() {
+            return false;
+        }
+        !shared.cancelled()
+    });
     for e in errors {
         st.push_error(e);
     }
@@ -607,7 +666,7 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
     }
     match mode {
         Mode::Verify => {
-            if !same_file(&job.dst, job.size, job.mtime) {
+            if !same_file(&job.dst, job.size, job.mtime) || (opts.verify_content && !same_content(&job.src, &job.dst, shared)) {
                 st.mismatch_count.fetch_add(1, Relaxed);
                 let mut v = st.mismatches.lock().unwrap();
                 if v.len() < MAX_LISTED {
@@ -672,7 +731,7 @@ mod tests {
     }
 
     fn opts() -> RunOptions {
-        RunOptions { plan: Plan { parallel_sources: 2, threads: 4 }, retries: 0, retry_delay: Duration::from_millis(1) }
+        RunOptions { plan: Plan { parallel_sources: 2, threads: 4 }, retries: 0, retry_delay: Duration::from_millis(1), verify_content: false }
     }
 
     fn make_src(root: &Path) {
@@ -752,6 +811,28 @@ mod tests {
     }
 
     #[test]
+    fn content_verification_detects_silent_corruption() {
+        let base = tmp("content");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        make_src(&src);
+        let shared = Arc::new(Shared::default());
+        let f = Arc::new(Filter::standard());
+        let task = || vec![Task { label: "t".into(), src: src.clone(), dst: dst.clone(), filter: f.clone() }];
+        run(task(), Mode::Copy, &opts(), &shared);
+        // Même taille, même date, contenu différent : invisible sans relecture
+        let target = dst.join("a/y.bin");
+        let mtime = fs::metadata(&target).unwrap().modified().unwrap();
+        let mut data = fs::read(&target).unwrap();
+        data[50_000] ^= 0xFF;
+        fs::write(&target, &data).unwrap();
+        fs::File::options().write(true).open(&target).unwrap().set_modified(mtime).unwrap();
+        assert_eq!(run(task(), Mode::Verify, &opts(), &shared)[0].mismatch_count, 0);
+        let deep = RunOptions { verify_content: true, ..opts() };
+        assert_eq!(run(task(), Mode::Verify, &deep, &shared)[0].mismatch_count, 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn missing_source_is_reported() {
         let base = tmp("miss");
         let shared = Arc::new(Shared::default());
@@ -776,7 +857,8 @@ mod tests {
         let base = tmp("comp");
         let (src, dst) = (base.join("src"), base.join("dst"));
         let id = "a".repeat(32);
-        for d in [format!("{id}"), "Default/Extensions".to_string(), format!("Default/Extensions/{id}"), "Safe Browsing".into(), "Default/Safe Browsing".into()] {
+        for d in [id.to_string(), "Default/Extensions".to_string(), format!("Default/Extensions/{id}"), "Safe Browsing".into(), "Default/Safe Browsing".into()]
+        {
             fs::create_dir_all(src.join(&d)).unwrap();
             fs::write(src.join(&d).join("f.dat"), "x").unwrap();
         }

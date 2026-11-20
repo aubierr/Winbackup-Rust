@@ -2,8 +2,7 @@
 //! cartes, interrupteurs, boutons. Rien n'est embarqué dans l'exécutable.
 
 use eframe::egui::{
-    self, epaint::CornerRadius, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Response, RichText,
-    Sense, Stroke, TextStyle, Theme, Ui, Vec2,
+    self, epaint::CornerRadius, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Response, RichText, Sense, Stroke, TextStyle, Theme, Ui, Vec2,
 };
 use std::sync::Arc;
 
@@ -101,7 +100,7 @@ fn style_for(dark: bool, s: &mut egui::Style) {
         (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
     ]
     .into();
-    s.spacing.item_spacing = Vec2::new(8.0, 7.0);
+    s.spacing.item_spacing = Vec2::new(8.0, 5.0);
     s.spacing.button_padding = Vec2::new(14.0, 7.0);
     s.spacing.interact_size.y = 30.0;
     s.spacing.scroll.bar_width = 8.0;
@@ -159,17 +158,38 @@ pub fn card<R>(ui: &mut Ui, dark: bool, icon: Option<char>, title: &str, add: im
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.card_stroke))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if let Some(c) = icon {
-                    ui.label(icon_text(c, 16.0).color(ACCENT));
+                    ui.label(icon_text(c, 15.0).color(ACCENT));
                 }
-                ui.label(RichText::new(title).strong().size(15.0));
+                ui.label(RichText::new(title).strong().size(14.5));
             });
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             add(ui)
+        })
+        .inner
+}
+
+/// Carte sur une seule ligne : titre suivi du contenu (champ + bouton…), sans ligne d'en-tête séparée.
+pub fn card_row<R>(ui: &mut Ui, dark: bool, icon: char, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(dark);
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.card_stroke))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(icon_text(icon, 15.0).color(ACCENT));
+                ui.label(RichText::new(title).strong().size(14.5));
+                ui.add_space(6.0);
+                add(ui)
+            })
+            .inner
         })
         .inner
 }
@@ -177,7 +197,7 @@ pub fn card<R>(ui: &mut Ui, dark: bool, icon: Option<char>, title: &str, add: im
 /// Interrupteur avec libellé ; toute la ligne est cliquable. `right` : texte discret aligné à droite.
 pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool, label: &str, right: &str, enabled: bool) -> Response {
     let p = palette(dark);
-    let h = 26.0;
+    let h = 22.0;
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), if enabled { Sense::click() } else { Sense::hover() });
     if enabled && resp.clicked() {
         *on = !*on;
@@ -230,11 +250,7 @@ pub fn icon_button(ui: &mut Ui, ic: char, text: &str) -> Response {
 
 /// Pastille de statut colorée.
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.18))
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(10, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(color).size(12.5).strong());
-        });
+    egui::Frame::new().fill(color.gamma_multiply(0.18)).corner_radius(CornerRadius::same(20)).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
+        ui.label(RichText::new(text).color(color).size(12.5).strong());
+    });
 }

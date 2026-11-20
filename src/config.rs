@@ -14,6 +14,8 @@ pub struct Settings {
     pub max_retry_attempts: u32,
     pub retry_base_delay_seconds: u64,
     pub verify_after_copy: bool,
+    /// Vérification approfondie : relit le contenu des fichiers (plus lent, surtout sur le réseau)
+    pub verify_content: bool,
     pub default_network_path: String,
     pub default_local_path: String,
     /// "Dark" ou "Light"
@@ -28,6 +30,7 @@ impl Default for Settings {
             max_retry_attempts: 1,
             retry_base_delay_seconds: 1,
             verify_after_copy: true,
+            verify_content: false,
             default_network_path: r"\\192.168.0.210\Public".into(),
             default_local_path: format!(r"C:\{BACKUP_FOLDER}"),
             default_theme: "Dark".into(),
@@ -36,18 +39,30 @@ impl Default for Settings {
 }
 
 fn config_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("winbackup.json")))
-        .unwrap_or_else(|| PathBuf::from("winbackup.json"))
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("winbackup.json"))).unwrap_or_else(|| PathBuf::from("winbackup.json"))
 }
 
 impl Settings {
-    pub fn load() -> Self {
-        std::fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
+    /// Réglages + avertissement si `winbackup.json` est illisible (il est alors mis de côté, pas écrasé en silence).
+    pub fn load_checked() -> (Self, Option<String>) {
+        Self::load_from(&config_path())
+    }
+
+    fn load_from(path: &std::path::Path) -> (Self, Option<String>) {
+        let Ok(text) = std::fs::read_to_string(path) else { return (Settings::default(), None) };
+        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+            Ok(s) => (s, None),
+            Err(e) => {
+                let bad = path.with_extension("json.invalide");
+                let kept = std::fs::copy(path, &bad).is_ok();
+                let msg = format!(
+                    "{} illisible ({e}) : réglages par défaut utilisés{}",
+                    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                    if kept { format!(", fichier d'origine conservé dans {}", bad.display()) } else { String::new() }
+                );
+                (Settings::default(), Some(msg))
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -90,8 +105,12 @@ mod tests {
 
     #[test]
     fn default_root_has_no_date_and_one_folder_per_machine() {
-        let s = Settings { default_network_path: r"Z:\inexistant
-as".into(), ..Settings::default() };
+        let s = Settings {
+            default_network_path: r"Z:\inexistant
+as"
+            .into(),
+            ..Settings::default()
+        };
         assert_eq!(s.default_local_path, r"C:\Sauv_WinBackup");
         let local = default_backup_root(&s);
         assert_eq!(local, PathBuf::from(r"C:\Sauv_WinBackup").join(crate::util::machine_name()));
@@ -101,5 +120,22 @@ as".into(), ..Settings::default() };
         let s = Settings { default_network_path: base.display().to_string(), ..Settings::default() };
         assert_eq!(default_backup_root(&s), base.join("Sauv_WinBackup").join(crate::util::machine_name()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn invalid_settings_are_reported_and_kept() {
+        let dir = std::env::temp_dir().join(format!("wb_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("winbackup.json");
+        assert!(Settings::load_from(&p).1.is_none(), "fichier absent : pas d'alerte");
+        std::fs::write(&p, "{ \"CopyThreads\": 8, }").unwrap();
+        let (s, warn) = Settings::load_from(&p);
+        assert_eq!(s.copy_threads, 0);
+        assert!(warn.unwrap().contains("illisible"));
+        assert!(dir.join("winbackup.json.invalide").exists());
+        std::fs::write(&p, "{ \"CopyThreads\": 8 }").unwrap();
+        let (s, warn) = Settings::load_from(&p);
+        assert_eq!((s.copy_threads, s.verify_after_copy, warn), (8, true, None), "champs absents = valeurs par défaut");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
