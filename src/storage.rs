@@ -5,12 +5,9 @@ use crate::util::{is_network_path, wide};
 use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows_sys::Win32::System::Ioctl::{
-    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
-    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -44,11 +41,7 @@ pub fn storage_kind(path: &Path) -> StorageKind {
         if h == INVALID_HANDLE_VALUE {
             return StorageKind::Unknown;
         }
-        let query = STORAGE_PROPERTY_QUERY {
-            PropertyId: StorageDeviceSeekPenaltyProperty,
-            QueryType: PropertyStandardQuery,
-            AdditionalParameters: [0],
-        };
+        let query = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
         let mut out: DEVICE_SEEK_PENALTY_DESCRIPTOR = std::mem::zeroed();
         let mut returned = 0u32;
         let ok = DeviceIoControl(
@@ -109,11 +102,7 @@ pub struct Hardware {
 
 pub fn probe(paths: &[&Path]) -> Hardware {
     let involves_network = paths.iter().any(|p| is_network_path(p));
-    let kinds: Vec<StorageKind> = paths
-        .iter()
-        .filter(|p| !is_network_path(p))
-        .map(|p| storage_kind(p))
-        .collect();
+    let kinds: Vec<StorageKind> = paths.iter().filter(|p| !is_network_path(p)).map(|p| storage_kind(p)).collect();
     let local = if !kinds.is_empty() && kinds.iter().all(|k| *k == StorageKind::Ssd) {
         StorageKind::Ssd
     } else if kinds.contains(&StorageKind::Hdd) {
@@ -153,11 +142,7 @@ pub fn choose_parallel_sources(hw: &Hardware, source_count: usize) -> usize {
 }
 
 pub fn make_plan(hw: &Hardware, source_count: usize, forced_parallel: usize, forced_threads: usize) -> Plan {
-    let parallel = if forced_parallel > 0 {
-        forced_parallel.min(source_count.max(1))
-    } else {
-        choose_parallel_sources(hw, source_count)
-    };
+    let parallel = if forced_parallel > 0 { forced_parallel.min(source_count.max(1)) } else { choose_parallel_sources(hw, source_count) };
     let threads = if forced_threads > 0 { forced_threads } else { choose_threads(hw) };
     Plan { parallel_sources: parallel.max(1), threads: threads.max(1) }
 }

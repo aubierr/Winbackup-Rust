@@ -33,9 +33,7 @@ fn env(name: &str) -> Option<PathBuf> {
 }
 
 pub fn user_profile() -> PathBuf {
-    known(&FOLDERID_Profile)
-        .or_else(|| env("USERPROFILE"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default"))
+    known(&FOLDERID_Profile).or_else(|| env("USERPROFILE")).unwrap_or_else(|| PathBuf::from(r"C:\Users\Default"))
 }
 
 pub fn desktop() -> PathBuf {
@@ -84,18 +82,11 @@ pub fn one_drive() -> Option<PathBuf> {
 
 /// Dossiers publics existants (Bureau public, Documents publics…).
 pub fn public_folders() -> Vec<PathBuf> {
-    [
-        &FOLDERID_PublicDocuments,
-        &FOLDERID_PublicDesktop,
-        &FOLDERID_PublicPictures,
-        &FOLDERID_PublicMusic,
-        &FOLDERID_PublicVideos,
-        &FOLDERID_PublicDownloads,
-    ]
-    .iter()
-    .filter_map(|id| known(id))
-    .filter(|p| p.is_dir())
-    .collect()
+    [&FOLDERID_PublicDocuments, &FOLDERID_PublicDesktop, &FOLDERID_PublicPictures, &FOLDERID_PublicMusic, &FOLDERID_PublicVideos, &FOLDERID_PublicDownloads]
+        .iter()
+        .filter_map(|id| known(id))
+        .filter(|p| p.is_dir())
+        .collect()
 }
 
 /// Un dossier proposé à la sauvegarde.
@@ -119,13 +110,7 @@ impl SystemFolder {
 pub fn default_system_folders() -> Vec<SystemFolder> {
     let mut v = Vec::new();
     let mut add = |name: &str, display: &str, path: PathBuf, public: bool| {
-        v.push(SystemFolder {
-            name: name.into(),
-            display: display.into(),
-            path,
-            selected: true,
-            is_public: public,
-        });
+        v.push(SystemFolder { name: name.into(), display: display.into(), path, selected: true, is_public: public });
     };
     let cands: [(&str, &str, PathBuf); 8] = [
         ("Desktop", "Bureau", desktop()),
@@ -201,10 +186,7 @@ mod tests {
 
     #[test]
     fn rebase_changes_user() {
-        assert_eq!(
-            rebase_user_profile(r"C:\Users\Ancien\Documents\X", r"C:\Users\Nouveau"),
-            r"C:\Users\Nouveau\Documents\X"
-        );
+        assert_eq!(rebase_user_profile(r"C:\Users\Ancien\Documents\X", r"C:\Users\Nouveau"), r"C:\Users\Nouveau\Documents\X");
     }
 
     #[test]

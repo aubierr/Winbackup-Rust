@@ -44,10 +44,7 @@ pub fn save_network_drives(root: &Path, drives: &[NetworkDrive]) -> std::io::Res
 }
 
 pub fn load_network_drives(root: &Path) -> Vec<NetworkDrive> {
-    std::fs::read_to_string(root.join(NETWORK_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+    std::fs::read_to_string(root.join(NETWORK_FILE)).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
 fn used_letters() -> Vec<char> {
@@ -113,10 +110,7 @@ pub fn export_programs(root: &Path) -> std::io::Result<usize> {
     let _ = writeln!(out, "# Machine : {}\n# Date    : {}\n\n{}", crate::util::machine_name(), now_stamp(), "=".repeat(60));
     let mut entries: Vec<(String, String)> = Vec::new();
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-        for rel in [
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        ] {
+        for rel in [r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"] {
             let Ok(key) = RegKey::predef(hive).open_subkey(rel) else { continue };
             for sub in key.enum_keys().flatten() {
                 let Ok(sk) = key.open_subkey(&sub) else { continue };
@@ -127,7 +121,9 @@ pub fn export_programs(root: &Path) -> std::io::Result<usize> {
                 }
                 let mut e = String::new();
                 let _ = writeln!(e, "Name       : {name}\nVersion    : {}\nPublisher  : {}", g("DisplayVersion"), g("Publisher"));
-                for (label, key) in [("InstallDate", "InstallDate"), ("Location   ", "InstallLocation"), ("Uninstall  ", "UninstallString"), ("URL        ", "URLInfoAbout")] {
+                for (label, key) in
+                    [("InstallDate", "InstallDate"), ("Location   ", "InstallLocation"), ("Uninstall  ", "UninstallString"), ("URL        ", "URLInfoAbout")]
+                {
                     let v = g(key);
                     if !v.trim().is_empty() {
                         let _ = writeln!(e, "{label}: {v}");
@@ -151,9 +147,7 @@ pub fn export_programs(root: &Path) -> std::io::Result<usize> {
 // ───────────────────────── Imprimantes ─────────────────────────
 
 pub fn export_printers(root: &Path) -> std::io::Result<usize> {
-    use windows_sys::Win32::Graphics::Printing::{
-        EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_2W,
-    };
+    use windows_sys::Win32::Graphics::Printing::{EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_2W};
     let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
     let mut needed = 0u32;
     let mut returned = 0u32;
@@ -163,9 +157,7 @@ pub fn export_printers(root: &Path) -> std::io::Result<usize> {
     let mut count = 0;
     if needed > 0 {
         let mut buf = vec![0u8; needed as usize];
-        let ok = unsafe {
-            EnumPrintersW(flags, std::ptr::null(), 2, buf.as_mut_ptr(), needed, &mut needed, &mut returned)
-        };
+        let ok = unsafe { EnumPrintersW(flags, std::ptr::null(), 2, buf.as_mut_ptr(), needed, &mut needed, &mut returned) };
         if ok != 0 {
             let infos = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, returned as usize) };
             let s = |p: *mut u16| -> String {
@@ -272,9 +264,7 @@ pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resol
     let dir = if root.join(DESKTOP_SETTINGS_DIR).is_dir() { root.join(DESKTOP_SETTINGS_DIR) } else { root.to_path_buf() };
     if wallpaper {
         let found = std::fs::read_dir(&dir).ok().and_then(|rd| {
-            rd.flatten().map(|e| e.path()).find(|p| {
-                p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("wallpaper")) && p.extension().is_some()
-            })
+            rd.flatten().map(|e| e.path()).find(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("wallpaper")) && p.extension().is_some())
         });
         match found {
             Some(src) => {
@@ -434,9 +424,7 @@ fn icon_positions() -> Option<Vec<(String, i32, i32)>> {
             item.pszText = text_remote;
             item.cchTextMax = 260;
             let mut written = 0usize;
-            windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(
-                proc, remote, &item as *const _ as *const _, item_sz, &mut written,
-            );
+            windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(proc, remote, &item as *const _ as *const _, item_sz, &mut written);
             let n = SendMessageW(lv, LVM_GETITEMTEXTW, i as usize, remote as isize);
             if n <= 0 {
                 continue;
@@ -472,4 +460,187 @@ fn apply_icon_positions(list: &[(String, i32, i32)]) -> usize {
         }
     }
     n
+}
+
+// ───────────────────────── Wi-Fi ─────────────────────────
+
+pub const WIFI_DIR: &str = "_WiFi";
+
+fn xml_files(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml"))).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Mot de passe en clair dans le profil exporté ? (`<protected>true` = chiffré pour ce poste seulement)
+fn wifi_key_is_clear(xml: &str) -> bool {
+    !xml.contains("<keyMaterial>") || xml.contains("<protected>false</protected>")
+}
+
+/// Exporte les profils Wi-Fi (`netsh wlan export`). Les mots de passe ne sont lisibles qu'en administrateur.
+pub fn backup_wifi(root: &Path, log: &dyn Fn(String)) {
+    let tmp = crate::util::temp_dir("wifi");
+    let folder = tmp.display().to_string();
+    let res = crate::util::run_hidden("netsh", &["wlan", "export", "profile", &format!("folder={folder}"), "key=clear"]);
+    let files = xml_files(&tmp);
+    if files.is_empty() {
+        match res {
+            Ok((_, out)) if out.to_lowercase().contains("wlansvc") => log("Wi-Fi : aucun réseau sans fil sur ce poste".into()),
+            _ => log("Wi-Fi : aucun profil à sauvegarder".into()),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return;
+    }
+    let dir = root.join(WIFI_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let (mut saved, mut protected) = (0, 0);
+    for f in &files {
+        let Some(name) = f.file_name() else { continue };
+        if std::fs::copy(f, dir.join(name)).is_ok() {
+            saved += 1;
+            if !wifi_key_is_clear(&std::fs::read_to_string(f).unwrap_or_default()) {
+                protected += 1;
+            }
+        }
+    }
+    // Les fichiers temporaires contiennent les mots de passe : on ne les laisse pas traîner
+    let _ = std::fs::remove_dir_all(&tmp);
+    log(format!("{saved} profil(s) Wi-Fi sauvegardé(s)"));
+    if protected > 0 {
+        log(format!(
+            "Wi-Fi : mot de passe de {protected} réseau(x) non exportable sans droits administrateur (relancer WinBackup en administrateur pour l'inclure)"
+        ));
+    }
+}
+
+/// Réimporte les profils Wi-Fi pour l'utilisateur courant. Retourne les réseaux non importés.
+pub fn restore_wifi(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
+    let files = xml_files(&root.join(WIFI_DIR));
+    if files.is_empty() {
+        return vec![];
+    }
+    let tmp = crate::util::temp_dir("wifi_restore");
+    let (mut ok, mut failed) = (0, Vec::new());
+    for f in &files {
+        let ssid = f.file_stem().map(|s| s.to_string_lossy().trim_start_matches("Wi-Fi-").trim_start_matches("WLAN-").to_string()).unwrap_or_default();
+        let local = tmp.join(f.file_name().unwrap_or_default());
+        let done = std::fs::copy(f, &local).is_ok()
+            && matches!(crate::util::run_hidden("netsh", &["wlan", "add", "profile", &format!("filename={}", local.display()), "user=current"]), Ok((true, _)));
+        if done {
+            ok += 1;
+        } else {
+            failed.push(ssid);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if ok > 0 {
+        log(format!("{ok} profil(s) Wi-Fi restauré(s)"));
+    }
+    if !failed.is_empty() {
+        log(format!("Wi-Fi non restauré(s) (pas de carte Wi-Fi ?) : {}", failed.join(", ")));
+    }
+    failed
+}
+
+// ─────────────── Barre des tâches et menu Démarrer (épinglés) ───────────────
+
+pub const TASKBAR_DIR: &str = "_Taskbar";
+const TASKBAND_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband";
+
+fn pinned_dir() -> PathBuf {
+    crate::paths::app_data().join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
+}
+
+/// Menu Démarrer de Windows 11 (`start2.bin`) ; absent sous Windows 10.
+fn start_menu_dir() -> PathBuf {
+    crate::paths::local_app_data().join(r"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState")
+}
+
+fn copy_files(src: &Path, dst: &Path, keep: impl Fn(&str) -> bool) -> usize {
+    let Ok(rd) = std::fs::read_dir(src) else { return 0 };
+    let _ = std::fs::create_dir_all(dst);
+    rd.flatten()
+        .filter(|e| e.path().is_file() && keep(&e.file_name().to_string_lossy().to_lowercase()))
+        .filter(|e| std::fs::copy(e.path(), dst.join(e.file_name())).is_ok())
+        .count()
+}
+
+fn is_start_file(n: &str) -> bool {
+    n.starts_with("start") && n.ends_with(".bin")
+}
+
+pub fn backup_taskbar(root: &Path, log: &dyn Fn(String)) {
+    let dir = root.join(TASKBAR_DIR);
+    let n = copy_files(&pinned_dir(), &dir.join("TaskBar"), |n| n.ends_with(".lnk"));
+    // reg export écrit en local puis on copie (évite les soucis d'écriture directe sur le NAS)
+    let tmp = crate::util::temp_dir("taskband");
+    let reg = tmp.join("Taskband.reg");
+    let reg_ok = matches!(crate::util::run_hidden("reg", &["export", TASKBAND_KEY, &reg.display().to_string(), "/y"]), Ok((true, _)))
+        && std::fs::copy(&reg, dir.join("Taskband.reg")).is_ok();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let start = copy_files(&start_menu_dir(), &dir.join("Start"), is_start_file);
+    log(format!(
+        "Barre des tâches : {n} raccourci(s) épinglé(s){}{}",
+        if reg_ok { "" } else { " (ordre non sauvegardé)" },
+        if start > 0 { ", menu Démarrer sauvegardé" } else { "" }
+    ));
+}
+
+/// Remet les épinglés puis redémarre l'explorateur pour qu'il les prenne en compte.
+pub fn restore_taskbar(root: &Path, log: &dyn Fn(String)) {
+    let dir = root.join(TASKBAR_DIR);
+    if !dir.is_dir() {
+        return;
+    }
+    let n = copy_files(&dir.join("TaskBar"), &pinned_dir(), |n| n.ends_with(".lnk"));
+    let reg = dir.join("Taskband.reg");
+    let mut reg_ok = false;
+    if reg.is_file() {
+        let tmp = crate::util::temp_dir("taskband_restore");
+        let local = tmp.join("Taskband.reg");
+        reg_ok = std::fs::copy(&reg, &local).is_ok() && matches!(crate::util::run_hidden("reg", &["import", &local.display().to_string()]), Ok((true, _)));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    // Menu Démarrer : seulement si ce poste a la même version (dossier présent)
+    let start = if start_menu_dir().is_dir() { copy_files(&dir.join("Start"), &start_menu_dir(), is_start_file) } else { 0 };
+    if n == 0 && !reg_ok && start == 0 {
+        log("Barre des tâches : rien à restaurer".into());
+        return;
+    }
+    let _ = crate::util::run_hidden("taskkill", &["/f", "/im", "StartMenuExperienceHost.exe"]);
+    if reg_ok {
+        let _ = crate::util::run_hidden("taskkill", &["/f", "/im", "explorer.exe"]);
+        let _ = std::process::Command::new("explorer.exe").spawn();
+        // Attente du retour du bureau (la restauration des icônes en a besoin)
+        let t = std::time::Instant::now();
+        while desktop_listview().is_none() && t.elapsed().as_secs() < 15 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    log(format!(
+        "Barre des tâches : {n} raccourci(s) épinglé(s) restauré(s){}{}",
+        if reg_ok { ", explorateur redémarré" } else { " (prise en compte à la prochaine session)" },
+        if start > 0 { ", menu Démarrer restauré" } else { "" }
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_key_detection() {
+        assert!(wifi_key_is_clear("<WLANProfile><name>Libre</name></WLANProfile>"));
+        assert!(wifi_key_is_clear("<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>secret</keyMaterial></sharedKey>"));
+        assert!(!wifi_key_is_clear("<sharedKey><protected>true</protected><keyMaterial>01000000D08C9DDF</keyMaterial></sharedKey>"));
+    }
+
+    #[test]
+    fn start_menu_files() {
+        assert!(is_start_file("start2.bin") && is_start_file("start.bin"));
+        assert!(!is_start_file("settings.dat"));
+    }
 }

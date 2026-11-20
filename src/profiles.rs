@@ -130,8 +130,10 @@ pub fn password_reminder(selected: &[Profile]) -> Option<String> {
 Exportez-les avant de continuer (Paramètres > Gestionnaire de mots de passe > Exporter), ou activez la synchronisation du navigateur :
 
 {}",
-        lines.join("
-")
+        lines.join(
+            "
+"
+        )
     ))
 }
 
@@ -144,9 +146,8 @@ pub fn is_chromium(name: &str) -> bool {
 /// celle du poste actuel est conservée, sinon retirée (le navigateur en recrée une). Sans cela, le navigateur
 /// ne pourrait plus déchiffrer ses propres données sur le nouveau poste.
 pub fn merge_local_state(backup_file: &std::path::Path, dest_file: &std::path::Path) -> Result<(), String> {
-    let read = |p: &std::path::Path| -> Option<serde_json::Value> {
-        serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok()
-    };
+    let read =
+        |p: &std::path::Path| -> Option<serde_json::Value> { serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok() };
     let mut saved = read(backup_file).ok_or("Local State illisible dans la sauvegarde")?;
     let current_crypt = read(dest_file).and_then(|v| v.get("os_crypt").cloned());
     if let Some(obj) = saved.as_object_mut() {
@@ -236,11 +237,7 @@ fn same_path(a: &str, b: &str) -> bool {
 /// adopte le profil restauré, quel que soit son emplacement d'installation.
 pub fn sanitize_profiles_ini(content: &str) -> String {
     let mut sections = parse(content);
-    let install_default = sections
-        .iter()
-        .filter(|s| is_install(&s.name))
-        .filter_map(|s| s.get("Default"))
-        .find(|v| !v.trim().is_empty());
+    let install_default = sections.iter().filter(|s| is_install(&s.name)).filter_map(|s| s.get("Default")).find(|v| !v.trim().is_empty());
     sections.retain(|s| !is_install(&s.name));
 
     let default_idx = {

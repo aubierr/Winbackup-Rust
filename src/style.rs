@@ -2,8 +2,7 @@
 //! cartes, interrupteurs, boutons. Rien n'est embarqué dans l'exécutable.
 
 use eframe::egui::{
-    self, epaint::CornerRadius, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Response, RichText,
-    Sense, Stroke, TextStyle, Theme, Ui, Vec2,
+    self, epaint::CornerRadius, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Response, RichText, Sense, Stroke, TextStyle, Theme, Ui, Vec2,
 };
 use std::sync::Arc;
 
@@ -230,11 +229,7 @@ pub fn icon_button(ui: &mut Ui, ic: char, text: &str) -> Response {
 
 /// Pastille de statut colorée.
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.18))
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(10, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(color).size(12.5).strong());
-        });
+    egui::Frame::new().fill(color.gamma_multiply(0.18)).corner_radius(CornerRadius::same(20)).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
+        ui.label(RichText::new(text).color(color).size(12.5).strong());
+    });
 }

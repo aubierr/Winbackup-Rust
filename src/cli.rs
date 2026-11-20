@@ -14,7 +14,10 @@ Sans argument : interface graphique.
 Usage console :
   winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,...|all]
                     [--no-system] [--no-verify] [--no-close] [--network-drives] [--resolution]
+                    [--no-wifi] [--no-printers] [--taskbar]
   winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--network-drives] [--resolution]
+                    [--no-wifi] [--no-printers] [--taskbar]
+  (réinstallation des imprimantes IP : lancer la console en administrateur)
   winbackup analyze [--add DOSSIER]... [--profiles chrome,edge,...|all] [--no-system]
   (restore sans --from : la sauvegarde la plus récente des emplacements par défaut)
   winbackup list    (dossiers système et profils détectés)
@@ -53,7 +56,10 @@ impl Args {
 pub fn run(argv: &[String]) -> i32 {
     attach_console();
     let a = Args { v: argv[1..].to_vec() };
-    let settings = Settings::load();
+    let (settings, settings_warning) = Settings::load_checked();
+    if let Some(w) = settings_warning {
+        eprintln!("⚠  {w}");
+    }
     let shared = Arc::new(Shared::default());
     let log = |lvl: Level, m: String| {
         let tag = match lvl {
@@ -69,6 +75,9 @@ pub fn run(argv: &[String]) -> i32 {
         network_drives: a.flag("--network-drives"),
         verify: !a.flag("--no-verify") && settings.verify_after_copy,
         close_apps: !a.flag("--no-close"),
+        wifi: !a.flag("--no-wifi"),
+        printers: !a.flag("--no-printers"),
+        taskbar: a.flag("--taskbar"),
         ..Options::default()
     };
 
@@ -89,9 +98,17 @@ pub fn run(argv: &[String]) -> i32 {
                 println!("{} {name}", if *ok { "OK    " } else { "ÉCHEC " });
             }
             let bad = r.checks.iter().filter(|c| !c.1).count();
-            println!("
-{} contrôle(s), {} échec(s)", r.checks.len(), bad);
-            if r.ok() { 0 } else { 1 }
+            println!(
+                "
+{} contrôle(s), {} échec(s)",
+                r.checks.len(),
+                bad
+            );
+            if r.ok() {
+                0
+            } else {
+                1
+            }
         }
         "list" => {
             for f in paths::default_system_folders() {
@@ -130,21 +147,17 @@ pub fn run(argv: &[String]) -> i32 {
         }
         "backup" => {
             let dest = a.value("--dest").map(PathBuf::from).unwrap_or_else(|| default_backup_root(&settings));
-            let folders = if a.flag("--no-system") {
-                vec![]
-            } else {
-                paths::default_system_folders().into_iter().filter(|f| f.available()).collect()
-            };
+            let folders = if a.flag("--no-system") { vec![] } else { paths::default_system_folders().into_iter().filter(|f| f.available()).collect() };
             let wanted = a.value("--profiles").unwrap_or_default().to_lowercase();
-            let profs: Vec<_> = profiles::all_profiles()
-                .into_iter()
-                .filter(|p| wanted == "all" || wanted.split(',').any(|w| w.trim() == p.name.to_lowercase()))
-                .collect();
+            let profs: Vec<_> =
+                profiles::all_profiles().into_iter().filter(|p| wanted == "all" || wanted.split(',').any(|w| w.trim() == p.name.to_lowercase())).collect();
             println!("Destination : {}", dest.display());
             if let Some(msg) = profiles::password_reminder(&profs) {
-                println!("
+                println!(
+                    "
 ⚠  {msg}
-");
+"
+                );
             }
             let req = BackupRequest { dest, folders, custom: a.values("--add").into_iter().map(PathBuf::from).collect(), profiles: profs, options };
             report(&ops::backup(&req, &settings, &shared, &log))
