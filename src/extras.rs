@@ -1,6 +1,7 @@
 //! Exports et restaurations « hors fichiers » : lecteurs réseau, imprimantes, programmes installés,
 //! paramètres du bureau (fond d'écran, résolution, positions des icônes).
 
+use crate::desktop::{self, ComInit, DesktopView, Grid, Wallpaper, FWF_AUTOARRANGE, FWF_SNAPTOGRID};
 use crate::util::{now_stamp, wide};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -219,17 +220,9 @@ pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolu
         log("Impossible de créer le dossier des paramètres du bureau".into());
         return;
     }
+    let _com = ComInit::new();
     if wallpaper {
-        match current_wallpaper() {
-            Some(p) if p.is_file() => {
-                let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-                match std::fs::copy(&p, dir.join(format!("wallpaper{ext}"))) {
-                    Ok(_) => log(format!("Fond d'écran sauvegardé : {}", p.display())),
-                    Err(e) => log(format!("Fond d'écran non copié : {e}")),
-                }
-            }
-            _ => log("Aucun fond d'écran (image) à sauvegarder".into()),
-        }
+        backup_wallpaper(&dir, log);
     }
     let (w, h, multi) = screen_size();
     if resolution {
@@ -248,40 +241,36 @@ pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolu
                                 "NormalizedX": *x as f64 / w.max(1) as f64, "NormalizedY": *y as f64 / h.max(1) as f64 })
                     })
                     .collect();
-                let v = json!({ "Icons": list.iter().map(|(n, _, _)| n).collect::<Vec<_>>(),
+                let mut v = json!({ "Icons": list.iter().map(|(n, _, _)| n).collect::<Vec<_>>(),
                                 "IconsWithPositions": items, "IsMultiMonitor": multi,
                                 "Timestamp": now_stamp().replace(' ', "T"), "Version": "3.0" });
+                if let Some((cx, cy)) = icon_spacing() {
+                    v["SpacingX"] = json!(cx);
+                    v["SpacingY"] = json!(cy);
+                }
+                let view = DesktopView::open();
+                let size = view.as_ref().and_then(|d| d.size());
+                if let Some((mode, size)) = size {
+                    v["ViewMode"] = json!(mode);
+                    v["IconSize"] = json!(size);
+                }
+                if let Some(f) = view.as_ref().and_then(|d| d.flags()) {
+                    v["ArrangeFlags"] = json!(f & (FWF_AUTOARRANGE | FWF_SNAPTOGRID));
+                }
                 let _ = std::fs::write(dir.join("icon_positions.json"), serde_json::to_string_pretty(&v).unwrap());
-                log(format!("Positions de {} icônes sauvegardées", list.len()));
+                let size = size.map_or("taille non disponible".into(), |(_, s)| format!("taille {}", icon_size_name(s)));
+                log(format!("Positions de {} icônes sauvegardées ({size})", list.len()));
             }
             _ => log("Positions des icônes non disponibles".into()),
         }
     }
 }
 
-/// `apply` = false : ne modifie rien (utile pour les tests).
 pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolution: bool, log: &dyn Fn(String)) {
     let dir = if root.join(DESKTOP_SETTINGS_DIR).is_dir() { root.join(DESKTOP_SETTINGS_DIR) } else { root.to_path_buf() };
+    let _com = ComInit::new();
     if wallpaper {
-        let found = std::fs::read_dir(&dir).ok().and_then(|rd| {
-            rd.flatten().map(|e| e.path()).find(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("wallpaper")) && p.extension().is_some())
-        });
-        match found {
-            Some(src) => {
-                // Copie locale : le fond ne doit pas pointer vers le NAS
-                let local = local_wallpaper_dir();
-                let _ = std::fs::create_dir_all(&local);
-                let dest = local.join(src.file_name().unwrap());
-                match std::fs::copy(&src, &dest) {
-                    Ok(_) => {
-                        set_wallpaper(&dest);
-                        log(format!("Fond d'écran restauré : {}", dest.display()));
-                    }
-                    Err(e) => log(format!("Fond d'écran non restauré : {e}")),
-                }
-            }
-            None => log("Aucun fond d'écran dans la sauvegarde".into()),
-        }
+        restore_wallpaper(&dir, log);
     }
     if resolution {
         if let Some(v) = read_json(&dir.join("screen_resolution.json")) {
@@ -296,26 +285,7 @@ pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resol
     }
     if icons {
         if let Some(v) = read_json(&dir.join("icon_positions.json")) {
-            let (w, h, _) = screen_size();
-            let list: Vec<(String, i32, i32)> = v["IconsWithPositions"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|i| {
-                            let name = i["Name"].as_str()?.to_string();
-                            // Adaptation à la résolution de ce poste
-                            let nx = i["NormalizedX"].as_f64().unwrap_or(0.0);
-                            let ny = i["NormalizedY"].as_f64().unwrap_or(0.0);
-                            let (ox, oy) = (i["X"].as_i64().unwrap_or(0) as i32, i["Y"].as_i64().unwrap_or(0) as i32);
-                            let same = i["ScreenWidth"].as_i64() == Some(w as i64) && i["ScreenHeight"].as_i64() == Some(h as i64);
-                            let (x, y) = if same { (ox, oy) } else { ((nx * w as f64) as i32, (ny * h as f64) as i32) };
-                            Some((name, x, y))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let n = apply_icon_positions(&list);
-            log(format!("{n} position(s) d'icône restaurée(s) sur {}", list.len()));
+            restore_icons(&v, log);
         }
     }
 }
@@ -324,10 +294,153 @@ fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok()
 }
 
-fn set_wallpaper(p: &Path) {
+const BACKGROUND_FILE: &str = "desktop_background.json";
+const WALLPAPERS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers";
+
+/// Images `wallpaper` / `wallpaper.*` de la sauvegarde. Sans extension : sauvegardes 3.1 et antérieures.
+fn wallpaper_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("wallpaper"))).collect())
+        .unwrap_or_default()
+}
+
+fn image_head(p: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let n = std::fs::File::open(p).ok()?.read(&mut head).ok()?;
+    desktop::image_ext(&head[..n])
+}
+
+/// Extension réelle (contenu), sinon celle du nom, sinon jpg.
+fn wallpaper_ext(p: &Path) -> String {
+    image_head(p).map(str::to_string).or_else(|| p.extension().map(|e| e.to_string_lossy().to_lowercase())).unwrap_or_else(|| "jpg".into())
+}
+
+fn backup_wallpaper(dir: &Path, log: &dyn Fn(String)) {
+    let current = current_wallpaper();
+    let src = current.as_ref().map(|p| {
+        // Image d'origine supprimée ou inaccessible : copie conservée par Windows
+        if image_head(p).is_some() {
+            p.clone()
+        } else {
+            let cached = crate::paths::app_data().join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+            if cached.is_file() {
+                cached
+            } else {
+                p.clone()
+            }
+        }
+    });
+    let wp = Wallpaper::open();
+    let mut kind = "image";
+    match src {
+        Some(p) if p.is_file() => {
+            let dest = dir.join(format!("wallpaper.{}", wallpaper_ext(&p)));
+            match std::fs::copy(&p, &dest) {
+                Ok(_) => {
+                    // Image d'une sauvegarde précédente, éventuellement d'un autre type
+                    for old in wallpaper_files(dir) {
+                        if old.file_name() != dest.file_name() {
+                            let _ = std::fs::remove_file(old);
+                        }
+                    }
+                    log(format!("Fond d'écran sauvegardé : {}", p.display()));
+                }
+                Err(e) => {
+                    log(format!("Fond d'écran non copié : {e}"));
+                    return;
+                }
+            }
+        }
+        Some(p) => {
+            log(format!("Fond d'écran introuvable, non sauvegardé : {}", p.display()));
+            return;
+        }
+        None => {
+            kind = "color";
+            log("Fond d'écran : couleur unie (pas d'image)".into());
+        }
+    }
+    let v = json!({ "Kind": kind, "Position": wp.as_ref().and_then(|w| w.position()), "Color": wp.as_ref().and_then(|w| w.color()) });
+    let _ = std::fs::write(dir.join(BACKGROUND_FILE), serde_json::to_string_pretty(&v).unwrap());
+}
+
+fn restore_wallpaper(dir: &Path, log: &dyn Fn(String)) {
+    let info = read_json(&dir.join(BACKGROUND_FILE)).unwrap_or(Value::Null);
+    let wp = Wallpaper::open();
+    let color = info["Color"].as_u64().map(|c| c as u32);
+    if info["Kind"] == "color" {
+        stop_dynamic_background();
+        let ok = spi_set_wallpaper(Path::new(""));
+        if let (Some(w), Some(c)) = (&wp, color) {
+            w.set_color(c);
+        }
+        log(if ok { "Fond d'écran restauré : couleur unie" } else { "Fond d'écran (couleur unie) refusé par Windows" }.into());
+        return;
+    }
+    // La plus récente, au cas où plusieurs types cohabitent (anciennes sauvegardes)
+    let Some(src) = wallpaper_files(dir).into_iter().max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok()) else {
+        log("Aucun fond d'écran dans la sauvegarde".into());
+        return;
+    };
+    // Copie locale : le fond ne doit pas pointer vers le NAS
+    let local = local_wallpaper_dir();
+    let _ = std::fs::create_dir_all(&local);
+    let dest = local.join(format!("wallpaper.{}", wallpaper_ext(&src)));
+    let _ = std::fs::remove_file(&dest);
+    if let Err(e) = std::fs::copy(&src, &dest) {
+        log(format!("Fond d'écran non restauré : {e}"));
+        return;
+    }
+    stop_dynamic_background();
+    // L'ajustement d'abord : il est pris en compte à la pose de l'image
+    if let Some(w) = &wp {
+        if let Some(c) = color {
+            w.set_color(c);
+        }
+        if let Some(p) = info["Position"].as_i64() {
+            w.set_position(p as i32);
+        }
+        w.set(&dest);
+    }
+    let applied = || current_wallpaper().is_some_and(|p| crate::util::norm_key(&p) == crate::util::norm_key(&dest));
+    if !applied() {
+        spi_set_wallpaper(&dest);
+    }
+    if applied() {
+        log(format!("Fond d'écran restauré : {}", dest.display()));
+    } else {
+        let why = if wallpaper_policy() { " (imposé par une stratégie de groupe)" } else { "" };
+        log(format!("Fond d'écran refusé par Windows{why} ; image disponible ici : {}", dest.display()));
+    }
+}
+
+/// « Windows à la une » ou diaporama actif : sinon Windows remet sa propre image.
+fn stop_dynamic_background() {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(k) = hkcu.open_subkey_with_flags(WALLPAPERS_KEY, KEY_READ | KEY_WRITE) {
+        if k.get_value::<u32, _>("BackgroundType").is_ok_and(|t| t >= 2) {
+            let _ = k.set_value("BackgroundType", &0u32);
+        }
+    }
+    let spotlight = r"Software\Microsoft\Windows\CurrentVersion\DesktopSpotlight\Settings";
+    if let Ok(k) = hkcu.open_subkey_with_flags(spotlight, KEY_READ | KEY_WRITE) {
+        if k.get_value::<u32, _>("EnabledState").is_ok_and(|t| t != 0) {
+            let _ = k.set_value("EnabledState", &0u32);
+        }
+    }
+}
+
+fn wallpaper_policy() -> bool {
+    let base = r"Software\Microsoft\Windows\CurrentVersion\Policies";
+    let has = |hive, sub: &str, val: &str| RegKey::predef(hive).open_subkey(format!(r"{base}\{sub}")).is_ok_and(|k| k.get_raw_value(val).is_ok());
+    has(HKEY_CURRENT_USER, "System", "Wallpaper") || has(HKEY_CURRENT_USER, "ActiveDesktop", "NoChangingWallPaper")
+}
+
+fn spi_set_wallpaper(p: &Path) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let w = wide(p.as_os_str());
-    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, w.as_ptr() as *mut _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, w.as_ptr() as *mut _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != 0 }
 }
 
 fn set_resolution(w: i32, h: i32) -> bool {
@@ -353,6 +466,7 @@ fn set_resolution(w: i32, h: i32) -> bool {
 const LVM_GETITEMCOUNT: u32 = 0x1004;
 const LVM_GETITEMPOSITION: u32 = 0x1010;
 const LVM_SETITEMPOSITION: u32 = 0x100F;
+const LVM_GETITEMSPACING: u32 = 0x1033;
 const LVM_GETITEMTEXTW: u32 = 0x1073;
 
 fn desktop_listview() -> Option<windows_sys::Win32::Foundation::HWND> {
@@ -447,19 +561,116 @@ fn icon_positions() -> Option<Vec<(String, i32, i32)>> {
     }
 }
 
-fn apply_icon_positions(list: &[(String, i32, i32)]) -> usize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
-    let Some(current) = icon_positions() else { return 0 };
-    let Some(lv) = desktop_listview() else { return 0 };
-    let mut n = 0;
-    for (idx, (name, _, _)) in current.iter().enumerate() {
-        if let Some((_, x, y)) = list.iter().find(|(n2, _, _)| n2.eq_ignore_ascii_case(name)) {
-            let lparam = ((*y as u32 as isize & 0xFFFF) << 16) | (*x as u32 as isize & 0xFFFF);
-            unsafe { SendMessageW(lv, LVM_SETITEMPOSITION, idx, lparam) };
-            n += 1;
-        }
+fn icon_size_name(size: i32) -> String {
+    match size {
+        32 => "petite".into(),
+        48 => "moyenne".into(),
+        96 => "grande".into(),
+        n => format!("{n} px"),
     }
-    n
+}
+
+/// Pas de la grille du bureau.
+fn icon_spacing() -> Option<(i32, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let r = unsafe { SendMessageW(desktop_listview()?, LVM_GETITEMSPACING, 0, 0) } as u32;
+    let (cx, cy) = ((r & 0xFFFF) as i32, (r >> 16) as i32);
+    (cx > 0 && cy > 0).then_some((cx, cy))
+}
+
+/// Zone de travail de l'écran principal, dans le repère de la liste d'icônes.
+fn icon_grid() -> Option<Grid> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let (cx, cy) = icon_spacing()?;
+    let lv = desktop_listview()?;
+    unsafe {
+        let mut area: RECT = std::mem::zeroed();
+        let mut win: RECT = std::mem::zeroed();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut _ as *mut _, 0) == 0 || GetWindowRect(lv, &mut win) == 0 {
+            return None;
+        }
+        Some(Grid { left: area.left - win.left, top: area.top - win.top, right: area.right - win.left, bottom: area.bottom - win.top, cx, cy })
+    }
+}
+
+/// Attend que l'explorateur ait affiché les icônes attendues (fichiers tout juste copiés) et fini de les disposer.
+fn wait_icons_settled(list: &[(String, i32, i32)]) -> Option<Vec<(String, i32, i32)>> {
+    let t = std::time::Instant::now();
+    let (mut prev, mut same_since) = (None, t);
+    loop {
+        let cur = icon_positions();
+        if cur != prev {
+            same_since = std::time::Instant::now();
+            prev = cur;
+        }
+        let complete = prev.as_ref().is_some_and(|c| list.iter().all(|s| c.iter().any(|i| i.0.to_lowercase() == s.0.to_lowercase())));
+        let calm = same_since.elapsed().as_millis();
+        if (complete && calm >= 600) || (prev.as_ref().is_some_and(|c| !c.is_empty()) && calm >= 2500) || t.elapsed().as_secs() >= 10 {
+            return prev;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn restore_icons(v: &Value, log: &dyn Fn(String)) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let (w, h, _) = screen_size();
+    let int = |x: &Value| x.as_i64().unwrap_or(0) as i32;
+    let items = v["IconsWithPositions"].as_array().cloned().unwrap_or_default();
+    let same_screen = items.iter().all(|i| int(&i["ScreenWidth"]) == w && int(&i["ScreenHeight"]) == h);
+
+    let view = DesktopView::open();
+    // La taille d'abord : elle change la grille
+    if let Some(size) = v["IconSize"].as_i64().filter(|s| (16..=256).contains(s)) {
+        let mode = v["ViewMode"].as_i64().unwrap_or(1) as i32;
+        let ok = view.as_ref().is_some_and(|d| d.size() == Some((mode, size as i32)) || d.set_size(mode, size as i32));
+        let name = icon_size_name(size as i32);
+        log(if ok { format!("Taille des icônes restaurée : {name}") } else { format!("Taille des icônes ({name}) non restaurée") });
+    }
+    let arrange = v["ArrangeFlags"].as_u64().map(|f| f as u32).or_else(|| view.as_ref().and_then(|d| d.flags()));
+    // L'organisation automatique déplacerait les icônes au fur et à mesure
+    if let Some(d) = &view {
+        d.set_arrange(0);
+    }
+
+    let list: Vec<(String, i32, i32)> = items
+        .iter()
+        .filter_map(|i| {
+            let name = i["Name"].as_str()?.to_string();
+            let (x, y) = if same_screen {
+                (int(&i["X"]), int(&i["Y"]))
+            } else {
+                // Adaptation à la résolution de ce poste
+                let n = |k: &str| i[k].as_f64().unwrap_or(0.0);
+                ((n("NormalizedX") * w as f64) as i32, (n("NormalizedY") * h as f64) as i32)
+            };
+            Some((name, x, y))
+        })
+        .collect();
+    let current = wait_icons_settled(&list).unwrap_or_default();
+    match (desktop_listview(), icon_grid()) {
+        (Some(lv), Some(grid)) if !current.is_empty() => {
+            // Ancienne sauvegarde sans pas de grille : supposé identique
+            let same_grid = v["SpacingX"].is_null() || (int(&v["SpacingX"]) == grid.cx && int(&v["SpacingY"]) == grid.cy);
+            let (pos, n) = desktop::layout(&current, &list, grid, same_screen && same_grid);
+            for (idx, p) in pos.iter().enumerate() {
+                if let Some((x, y)) = p {
+                    let lparam = ((*y as u32 as isize & 0xFFFF) << 16) | (*x as u32 as isize & 0xFFFF);
+                    unsafe { SendMessageW(lv, LVM_SETITEMPOSITION, idx, lparam) };
+                }
+            }
+            log(format!("{n} position(s) d'icône restaurée(s) sur {}", list.len()));
+            let moved = pos.iter().flatten().count() - n;
+            if moved > 0 {
+                log(format!("{moved} icône(s) absente(s) de la sauvegarde placée(s) à la fin"));
+            }
+        }
+        _ => log("Positions des icônes non restaurées (bureau inaccessible)".into()),
+    }
+    if let (Some(d), Some(f)) = (&view, arrange) {
+        d.set_arrange(f);
+    }
 }
 
 // ───────────────────────── Wi-Fi ─────────────────────────
@@ -477,6 +688,21 @@ fn xml_files(dir: &Path) -> Vec<PathBuf> {
 /// Mot de passe en clair dans le profil exporté ? (`<protected>true` = chiffré pour ce poste seulement)
 fn wifi_key_is_clear(xml: &str) -> bool {
     !xml.contains("<keyMaterial>") || xml.contains("<protected>false</protected>")
+}
+
+/// Au moins un réseau Wi-Fi enregistré sur ce poste ?
+pub fn has_wifi_profiles() -> bool {
+    crate::util::run_hidden("netsh", &["wlan", "show", "profiles"]).is_ok_and(|(ok, out)| ok && lists_wifi_profile(&out))
+}
+
+/// Les profils sont les lignes en retrait « libellé : nom » (libellé traduit selon la langue de Windows).
+fn lists_wifi_profile(out: &str) -> bool {
+    out.lines().any(|l| l.starts_with(' ') && l.split_once(':').is_some_and(|(_, name)| !name.trim().is_empty()))
+}
+
+/// La sauvegarde contient-elle des réseaux Wi-Fi ?
+pub fn backup_has_wifi(root: &Path) -> bool {
+    !xml_files(&root.join(WIFI_DIR)).is_empty()
 }
 
 /// Exporte les profils Wi-Fi (`netsh wlan export`). Les mots de passe ne sont lisibles qu'en administrateur.
@@ -630,6 +856,21 @@ pub fn restore_taskbar(root: &Path, log: &dyn Fn(String)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_profile_listing() {
+        assert!(lists_wifi_profile(
+            "Profils utilisateurs
+-------------
+    Profil Tous les utilisateurs     : Maison
+"
+        ));
+        assert!(!lists_wifi_profile(
+            "Profils sur l'interface Wi-Fi : 
+    <Aucun>
+"
+        ));
+    }
 
     #[test]
     fn wifi_key_detection() {

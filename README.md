@@ -1,9 +1,9 @@
-# WinBackup 3.1 (Rust)
+# WinBackup 3.2 (Rust)
 
 Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste Windows avant son remplacement
 (dossiers utilisateur, navigateurs, messagerie, bureau, lecteurs réseau, imprimantes, programmes).
 
-| | WinBackup 2.12 (.NET/WPF) | WinBackup 3.0 (Rust) |
+| | WinBackup 2.12 (.NET/WPF) | WinBackup 3.x (Rust) |
 |---|---|---|
 | Livraison | exe 77 Mo + 5 DLL | **1 seul exe ≈ 5 Mo**, aucun runtime à installer |
 | Copie | processus `robocopy` + lecture de sa sortie | **moteur natif** (threads + `CopyFileExW`), pas de processus externe |
@@ -12,10 +12,25 @@ Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste 
 Mesuré sur ce PC (SSD, 20 cœurs) : **133 000 fichiers / 4,7 Go sauvegardés en 20 s**, vérification complète en 0,5 s,
 seconde sauvegarde (incrémentale) en 1,7 s, analyse des tailles en 1,3 s.
 
+## Nouveautés de la 3.2
+
+- **Icônes du bureau** : taille (petite, moyenne, grande) et options d'organisation reprises ; les icônes absentes de la
+  sauvegarde vont à la fin au lieu de décaler les autres.
+- **Fond d'écran** : images sans extension reprises, ajustement et couleur unie restaurés, « Windows à la une » et diaporama
+  désactivés ; résultat vérifié (un refus de Windows est signalé).
+- **Favoris Chromium** : ceux chiffrés par l'ancien poste ne remplacent plus la version en clair.
+- **Versions des applications** : mise à jour par `winget` sur les deux postes et état affiché dans l'interface.
+- **Options** : réglages séparés pour la sauvegarde et la restauration, nouvelles valeurs par défaut.
+
 ## Utilisation
 
 Sans argument : interface graphique (Sauvegarde / Restauration / Réglages, thème clair/sombre `Ctrl+T`,
 `Ctrl+A` analyser · `Ctrl+S` sauvegarder · `Ctrl+R` restaurer · `Ctrl+X` annuler).
+
+Valeurs par défaut de l'interface : tout est activé, sauf le Wi-Fi et les lecteurs réseau, activés seulement s'il y en a
+(sur le poste pour la sauvegarde, dans la sauvegarde choisie pour la restauration). Les navigateurs et messageries à
+sauvegarder sont à cocher. Aucun choix n'est mémorisé d'un lancement à l'autre. En console, la résolution, les lecteurs
+réseau et les épinglés restent à demander (`--resolution`, `--network-drives`, `--taskbar`).
 
 Mode console (scripts, poste sans OpenGL) :
 
@@ -23,9 +38,9 @@ Mode console (scripts, poste sans OpenGL) :
 winbackup list
 winbackup analyze [--add DOSSIER]...
 winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,firefox|all] [--no-system] [--no-verify]
-                  [--no-wifi] [--no-printers] [--taskbar]
-winbackup restore --from DOSSIER [--no-profiles] [--no-verify] [--network-drives] [--resolution]
-                  [--no-wifi] [--no-printers] [--taskbar]
+                  [--no-close] [--network-drives] [--resolution] [--no-wifi] [--no-printers] [--taskbar] [--no-update]
+winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--no-close] [--network-drives] [--resolution]
+                  [--no-wifi] [--no-printers] [--taskbar] [--no-update]
 ```
 
 Destination par défaut : `\\192.168.0.210\Public\Sauv_WinBackup\<poste>` si le NAS répond, sinon `C:\Sauv_WinBackup\<poste>`
@@ -46,13 +61,16 @@ aussi les anciennes sauvegardes `Sauv_<date>\<poste>`.
 - Parallélisme adapté au matériel : 1 dossier à la fois sur lien 100 Mb/s, 2 sur HDD/NAS/petit CPU, 3 sur SSD ≥ 4 cœurs ;
   threads plafonnés à 4 par cœur.
 
-## Wi-Fi, imprimantes, épinglés
+## Bureau, Wi-Fi, imprimantes, épinglés
 
 | Élément | Sauvegarde | Restauration |
 |---|---|---|
+| Fond d'écran (`_DesktopSettings\`) | Image affichée (copie conservée par Windows si l'original manque), ajustement, couleur | Copié en local puis appliqué à tous les écrans. « Windows à la une » est repris comme image fixe |
+| Icônes du bureau (`_DesktopSettings\`) | Positions, taille, organisation automatique, alignement sur la grille | Mêmes positions si l'écran et la grille sont identiques, sinon calées sur la grille sans chevauchement. Icônes inconnues placées après les autres |
+| Résolution (`_DesktopSettings\`) | Écran principal | Appliquée si l'écran la prend en charge |
 | Wi-Fi (`_WiFi\`) | Profils exportés par `netsh`, **mot de passe en clair dans la sauvegarde** (dossier à protéger) | Réimportés pour l'utilisateur courant |
 | Imprimantes (`_Printers\`) | Imprimantes partagées (`\serveur\nom`) et IP ; les imprimantes WSD dont l'IPv4 est connue sont converties en IP (port 9100). Le paquet de pilote du fabricant est copié depuis le magasin de pilotes de Windows | Partagées : reconnectées (pilote fourni par le serveur). IP : pilote réinstallé (`pnputil`), port et imprimante recréés, **droits administrateur requis**. Imprimante par défaut reprise. USB : Windows les réinstalle au branchement |
-| Épinglés (`_Taskbar\`, option désactivée par défaut) | Raccourcis épinglés de la barre des tâches, ordre (registre `Taskband`), menu Démarrer de Windows 11 (`start2.bin`) | Remis en place, explorateur redémarré |
+| Épinglés (`_Taskbar\`, activés par défaut dans l'interface, `--taskbar` en console) | Raccourcis épinglés de la barre des tâches, ordre (registre `Taskband`), menu Démarrer de Windows 11 (`start2.bin`) | Remis en place, explorateur redémarré |
 
 Les imprimantes déjà présentes sur le poste (même nom) ne sont pas touchées. Celles qui n'ont pas pu être réinstallées
 sont listées dans le rapport.
@@ -84,11 +102,23 @@ d'identifiants de composants à la racine…), caches, `.ost`. Edge : 275 Mo →
 Fermeture des applications : demande de fermeture normale d'abord (le navigateur enregistre cookies, session et bases),
 arrêt forcé seulement après 6 s.
 
+Versions des applications (option « Mettre à jour les applications », activée) :
+- Sauvegarde : navigateurs et Thunderbird mis à jour par `winget`, versions notées (`app_versions.json`).
+- Restauration : une application plus ancienne que sur l'ancien poste est amenée à la même version si winget la propose,
+  sinon à la dernière disponible. Jamais de retour en arrière ni d'installation d'une application absente.
+- Outlook : écart signalé seulement (mise à jour par Office). Application ouverte : non mise à jour, signalée.
+- L'interface affiche l'état : à jour ou non (Sauvegarde), ancien poste / ce poste (Restauration). Les écarts importants
+  figurent dans le rapport.
+- winget peut demander les droits administrateur, est parfois en retard (Edge, Brave), et l'option accepte les licences des
+  logiciels mis à jour.
+
 Limites connues (propres à Windows et aux navigateurs, pas à WinBackup) :
 - Mots de passe et cookies Chromium : chiffrés avec le compte Windows, illisibles sur un autre poste. Exportez-les avant
   (`chrome://password-manager`), ou activez la synchronisation du navigateur.
-- Sur un autre poste, un navigateur Chromium peut réinitialiser certains réglages protégés ou désactiver des extensions
-  installées hors du store (signature des préférences liée au poste).
+- Favoris Chromium : les versions récentes les chiffrent avec la clé du poste. WinBackup reprend la version en clair tant
+  que le navigateur en garde une ; sinon il le signale (export HTML ou synchronisation à faire avant).
+- Sur un autre poste, un navigateur Chromium peut réinitialiser des réglages protégés et oublier les extensions, y compris
+  celles du store (signature des préférences liée au poste). La synchronisation les réinstalle.
 - Si une application n'a pas pu être fermée, ses fichiers verrouillés en exclusivité (cookies, sessions) sont signalés
   dans le rapport comme non copiés ; les autres fichiers ouverts sont lus en partage.
 
@@ -114,6 +144,6 @@ cargo build --release      # → target\release\winbackup.exe
 
 La CI (GitHub Actions) vérifie le formatage (`cargo fmt --check`), `cargo clippy -- -D warnings` et les tests.
 Publier une version : passer `version` de `Cargo.toml` à la nouvelle valeur, puis pousser le tag correspondant
-(`git tag v3.1.0`, `git push origin v3.1.0`) : la release GitHub est créée avec l'exe. Si les secrets `SIGN_CERT_PFX`
+(`git tag v3.2.0`, `git push origin v3.2.0`) : la release GitHub est créée avec l'exe. Si les secrets `SIGN_CERT_PFX`
 (certificat .pfx en base64) et `SIGN_CERT_PASSWORD` sont définis dans le dépôt, l'exe est signé (moins d'alertes
 SmartScreen / antivirus).

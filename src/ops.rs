@@ -1,5 +1,6 @@
 //! Orchestration des opérations : analyse, sauvegarde, restauration, rapport.
 
+use crate::appver;
 use crate::config::Settings;
 use crate::copy::{self, Filter, Mode, RunOptions, Shared, Task, TaskResult};
 use crate::extras;
@@ -323,6 +324,8 @@ pub struct Options {
     pub taskbar: bool,
     pub verify: bool,
     pub close_apps: bool,
+    /// Met à jour les applications dont les profils sont repris, pour avoir la même version des deux côtés
+    pub update_apps: bool,
 }
 
 impl Options {
@@ -340,6 +343,7 @@ impl Options {
             taskbar: false,
             verify: true,
             close_apps: false,
+            update_apps: false,
         }
     }
 }
@@ -357,6 +361,7 @@ impl Default for Options {
             taskbar: false,
             verify: true,
             close_apps: true,
+            update_apps: true,
         }
     }
 }
@@ -532,7 +537,25 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
             }
         })
         .collect();
+    if !usable_profiles.is_empty() {
+        shared.set_current("Versions des applications…");
+        let warnings =
+            timings.measure("Versions des applications", || appver::before_backup(&usable_profiles, &req.dest, req.options.update_apps, shared, log));
+        for m in warnings {
+            log(Level::Warn, m.clone());
+            notes.push((Level::Warn, m));
+        }
+        // Un installateur peut avoir relancé l'application
+        if req.options.close_apps && req.options.update_apps {
+            profiles::close_processes(&usable_profiles.iter().map(|p| p.process).collect::<Vec<_>>());
+        }
+    }
     for p in &usable_profiles {
+        if profiles::is_chromium(p.name) && profiles::has_only_encrypted_bookmarks(&p.path) {
+            let m = format!("Favoris de {} : certains n'existent que chiffrés pour ce poste ; les exporter en HTML (gestionnaire de favoris) ou synchroniser le compte avant de changer de poste", p.display);
+            log(Level::Warn, m.clone());
+            notes.push((Level::Warn, m));
+        }
         tasks.push(Task { label: format!("Profil {}", p.display), src: p.path.clone(), dst: profiles_root.join(p.name), filter: Arc::new(Filter::profile()) });
     }
 
@@ -738,6 +761,19 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
         timings.measure("Fermeture des applications", || profiles::close_processes(&names));
     }
 
+    if !restore_profiles.is_empty() {
+        shared.set_current("Versions des applications…");
+        let apps: Vec<&Profile> = restore_profiles.iter().collect();
+        let warnings = timings.measure("Versions des applications", || appver::before_restore(&apps, root, req.options.update_apps, shared, log));
+        for m in warnings {
+            log(Level::Warn, m.clone());
+            notes.push((Level::Warn, m));
+        }
+        if req.options.close_apps && req.options.update_apps {
+            profiles::close_processes(&restore_profiles.iter().map(|p| p.process).collect::<Vec<_>>());
+        }
+    }
+
     let mut tasks: Vec<Task> = Vec::new();
     for m in &mappings {
         let src = backup_subpath(root, &m.backup_name);
@@ -750,9 +786,26 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
         let dst = resolve_restore_path(m);
         tasks.push(Task { label: m.backup_name.clone(), src, dst, filter: filter_for(m) });
     }
+    let mut foreign_key: Vec<Profile> = Vec::new();
     for p in &restore_profiles {
         // Chromium : « Local State » est fusionné à part (clé de chiffrement du poste conservée)
-        let filter = if profiles::is_chromium(p.name) { Filter::profile().without_file("Local State") } else { Filter::profile() };
+        let saved = profiles_root.join(p.name);
+        let mut filter = Filter::profile();
+        if profiles::is_chromium(p.name) {
+            filter = filter.without_file("Local State");
+            // Favoris chiffrés par un autre poste : illisibles ici, et prioritaires sur la version en clair
+            if !profiles::same_crypt_key(&saved.join("Local State"), &p.path.join("Local State")) {
+                for f in profiles::ENCRYPTED_BOOKMARKS {
+                    filter = filter.without_file(f);
+                }
+                foreign_key.push(p.clone());
+                if profiles::has_only_encrypted_bookmarks(&saved) {
+                    let m = format!("Favoris de {} : certains sont chiffrés par l'ancien poste et ne peuvent pas être restaurés (importer un export HTML ou synchroniser le compte)", p.display);
+                    log(Level::Warn, m.clone());
+                    notes.push((Level::Warn, m));
+                }
+            }
+        }
         tasks.push(Task { label: format!("Profil {}", p.display), src: profiles_root.join(p.name), dst: p.path.clone(), filter: Arc::new(filter) });
     }
 
@@ -769,6 +822,18 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
         copy_with_estimate(tasks, &run_options(settings, plan), shared, &|_| {})
     });
     let copy_elapsed = copy_start.elapsed();
+
+    for p in &foreign_key {
+        match profiles::adopt_clear_bookmarks(&profiles_root.join(p.name), &p.path) {
+            Ok(0) => {}
+            Ok(_) => log(Level::Info, format!("Favoris de {} : version en clair reprise, rechiffrée par le navigateur au prochain lancement", p.display)),
+            Err(e) => {
+                let m = format!("Favoris chiffrés de {} non remplacés : {e}", p.display);
+                log(Level::Warn, m.clone());
+                notes.push((Level::Warn, m));
+            }
+        }
+    }
 
     // Chromium : fusion de « Local State » (profils, préférences) sans la clé de chiffrement de l'ancien poste
     for p in restore_profiles.iter().filter(|p| profiles::is_chromium(p.name)) {

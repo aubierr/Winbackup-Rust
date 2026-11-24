@@ -14,9 +14,9 @@ Sans argument : interface graphique.
 Usage console :
   winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,...|all]
                     [--no-system] [--no-verify] [--no-close] [--network-drives] [--resolution]
-                    [--no-wifi] [--no-printers] [--taskbar]
+                    [--no-wifi] [--no-printers] [--taskbar] [--no-update]
   winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--network-drives] [--resolution]
-                    [--no-wifi] [--no-printers] [--taskbar]
+                    [--no-wifi] [--no-printers] [--taskbar] [--no-update]
   (réinstallation des imprimantes IP : lancer la console en administrateur)
   winbackup analyze [--add DOSSIER]... [--profiles chrome,edge,...|all] [--no-system]
   (restore sans --from : la sauvegarde la plus récente des emplacements par défaut)
@@ -75,6 +75,7 @@ pub fn run(argv: &[String]) -> i32 {
         network_drives: a.flag("--network-drives"),
         verify: !a.flag("--no-verify") && settings.verify_after_copy,
         close_apps: !a.flag("--no-close"),
+        update_apps: !a.flag("--no-update"),
         wifi: !a.flag("--no-wifi"),
         printers: !a.flag("--no-printers"),
         taskbar: a.flag("--taskbar"),

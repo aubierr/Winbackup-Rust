@@ -123,6 +123,7 @@ fn chromium(base: &Path, r: &mut Report) {
     );
     write(&ud.join("Default/Preferences"), "prefs-origine");
     write(&ud.join("Default/Bookmarks"), "favoris-origine");
+    write(&ud.join("Default/EncryptedBookmarks2"), "favoris-chiffres-ancien-poste");
     write(&ud.join("Default/History"), "historique");
     write(&ud.join("Default/History-wal"), "journal-recent");
     write(&ud.join("Profile 1/Preferences"), "prefs-profil1");
@@ -147,10 +148,12 @@ fn chromium(base: &Path, r: &mut Report) {
     fs::remove_dir_all(&ud).unwrap();
     write(&ud.join("Local State"), r#"{"os_crypt":{"encrypted_key":"NOUVEAU_POSTE"}}"#);
     write(&ud.join("Default/Preferences"), "prefs-vierges-du-nouveau-poste");
+    write(&ud.join("Default/EncryptedBookmarks2"), "favoris-vides-du-nouveau-poste");
     let out = run_restore(&dest, vec![p]);
     r.check("chromium : restauration complète (vérification comprise)", out.complete());
     r.check("chromium : préférences restaurées", read(&ud.join("Default/Preferences")).as_deref() == Some("prefs-origine"));
     r.check("chromium : favoris restaurés", read(&ud.join("Default/Bookmarks")).as_deref() == Some("favoris-origine"));
+    r.check("chromium : favoris chiffrés d'un autre poste écartés", !ud.join("Default/EncryptedBookmarks2").exists());
     r.check("chromium : second profil restauré", read(&ud.join("Profile 1/Preferences")).as_deref() == Some("prefs-profil1"));
     let ls: serde_json::Value = serde_json::from_str(&read(&ud.join("Local State")).unwrap_or_default()).unwrap_or_default();
     r.check("chromium : clé de chiffrement du nouveau poste conservée", ls["os_crypt"]["encrypted_key"] == "NOUVEAU_POSTE");

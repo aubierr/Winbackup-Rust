@@ -1,8 +1,10 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod appver;
 mod cli;
 mod config;
 mod copy;
+mod desktop;
 mod extras;
 mod gui;
 mod ops;

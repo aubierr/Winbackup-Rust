@@ -29,6 +29,9 @@ pub mod icon {
     pub const SYSTEM: char = '\u{E770}';
     pub const REMOVE: char = '\u{E74D}';
     pub const SAVE: char = '\u{E74E}';
+    pub const SYNC: char = '\u{E895}';
+    pub const INFO: char = '\u{E946}';
+    pub const UPDATE: char = '\u{E896}';
 }
 
 pub fn icons() -> FontFamily {
@@ -196,6 +199,11 @@ pub fn card_row<R>(ui: &mut Ui, dark: bool, icon: char, title: &str, add: impl F
 
 /// Interrupteur avec libellé ; toute la ligne est cliquable. `right` : texte discret aligné à droite.
 pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool, label: &str, right: &str, enabled: bool) -> Response {
+    switch_marked(ui, dark, on, label, right, None, enabled)
+}
+
+/// Comme `switch`, avec une icône d'état colorée en bout de ligne.
+pub fn switch_marked(ui: &mut Ui, dark: bool, on: &mut bool, label: &str, right: &str, mark: Option<(char, Color32)>, enabled: bool) -> Response {
     let p = palette(dark);
     let h = 22.0;
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), if enabled { Sense::click() } else { Sense::hover() });
@@ -220,8 +228,13 @@ pub fn switch(ui: &mut Ui, dark: bool, on: &mut bool, label: &str, right: &str, 
     let tc = if enabled { p.text } else { p.weak };
     let galley_pos = egui::pos2(sw_rect.right() + 10.0, rect.center().y);
     ui.painter().text(galley_pos, egui::Align2::LEFT_CENTER, label, FontId::proportional(14.0), tc);
+    let mut right_x = rect.right();
+    if let Some((c, color)) = mark {
+        ui.painter().text(egui::pos2(right_x, rect.center().y), egui::Align2::RIGHT_CENTER, c, FontId::new(13.0, icons()), color);
+        right_x -= 20.0;
+    }
     if !right.is_empty() {
-        ui.painter().text(egui::pos2(rect.right(), rect.center().y), egui::Align2::RIGHT_CENTER, right, FontId::proportional(12.5), p.weak);
+        ui.painter().text(egui::pos2(right_x, rect.center().y), egui::Align2::RIGHT_CENTER, right, FontId::proportional(12.5), p.weak);
     }
     resp
 }

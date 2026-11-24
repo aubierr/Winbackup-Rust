@@ -1,5 +1,6 @@
 //! Interface egui : légère (aucun thread en attente, rafraîchissement seulement pendant une opération).
 
+use crate::appver::{self, AppState, Mark};
 use crate::config::{default_backup_root, Settings};
 use crate::copy::Shared;
 use crate::ops::{self, BackupRequest, Level, Options, Outcome, RestoreRequest, SourceStat};
@@ -8,6 +9,7 @@ use crate::profiles::{self, Profile};
 use crate::style;
 use crate::util::{format_duration, format_size};
 use eframe::egui::{self, Color32, RichText};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -21,6 +23,9 @@ enum Msg {
     FoundDone,
     Log(Level, String),
     Stats(Vec<SourceStat>),
+    AppState(&'static str, AppState),
+    AppsChecked,
+    WifiSaved,
     Done(Box<Outcome>),
 }
 
@@ -37,11 +42,18 @@ struct App {
     folders: Vec<SystemFolder>,
     profiles: Vec<Profile>,
     custom: Vec<PathBuf>,
+    /// Sauvegarde
     options: Options,
+    restore_options: Options,
     dest: String,
     source: String,
     source_info: String,
     source_checked: String,
+    /// Sauvegarde dont les valeurs par défaut sont appliquées
+    source_defaults: String,
+    apps: HashMap<&'static str, AppState>,
+    apps_checking: bool,
+    saved_apps: Vec<(&'static str, &'static str, Option<String>)>,
     found: Vec<ops::FoundBackup>,
     searching: bool,
     source_auto: bool,
@@ -183,7 +195,9 @@ impl App {
             )
         });
         let (tx, rx) = channel();
-        let options = Options { verify: settings.verify_after_copy, ..Options::default() };
+        let restore_options = Options { verify: settings.verify_after_copy, wifi: false, resolution: true, taskbar: true, ..Options::default() };
+        // Wi-Fi : activé plus tard si le poste en a d'enregistrés (netsh, en arrière-plan)
+        let options = Options { network_drives: !crate::extras::read_network_drives().is_empty(), ..restore_options.clone() };
         let default_dest = default_backup_root(&settings).display().to_string();
         let mut app = App {
             dest: default_dest.clone(),
@@ -193,9 +207,14 @@ impl App {
             profiles: profiles::all_profiles(),
             custom: Vec::new(),
             options,
+            restore_options,
             source: default_dest.clone(),
             source_info: String::new(),
             source_checked: String::new(),
+            source_defaults: String::new(),
+            apps: HashMap::new(),
+            apps_checking: false,
+            saved_apps: Vec::new(),
             found: Vec::new(),
             searching: false,
             source_auto: true,
@@ -215,6 +234,14 @@ impl App {
             logo,
         };
         app.search_backups(&cc.egui_ctx);
+        app.check_apps(&cc.egui_ctx);
+        let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || {
+            if crate::extras::has_wifi_profiles() {
+                let _ = tx.send(Msg::WifiSaved);
+                ctx.request_repaint();
+            }
+        });
         app.push_log(
             Level::Info,
             format!(
@@ -316,7 +343,9 @@ Continuer la sauvegarde ?"
     }
 
     fn start_restore(&mut self, ctx: &egui::Context) {
-        let req = RestoreRequest { source: PathBuf::from(self.source.trim()), options: self.options.clone(), restore_profiles: self.restore_profiles };
+        // Raccourci clavier depuis un autre onglet : valeurs par défaut de cette sauvegarde
+        self.check_source();
+        let req = RestoreRequest { source: PathBuf::from(self.source.trim()), options: self.restore_options.clone(), restore_profiles: self.restore_profiles };
         self.begin("Restauration");
         self.push_log(Level::Info, format!("Restauration depuis {}", req.source.display()));
         let (tx, ctx, shared, settings) = (self.tx.clone(), ctx.clone(), self.shared.clone(), self.settings.clone());
@@ -332,10 +361,43 @@ Continuer la sauvegarde ?"
         });
     }
 
-    fn drain(&mut self) {
+    /// Versions installées et disponibles, en arrière-plan (winget interroge Internet).
+    fn check_apps(&mut self, ctx: &egui::Context) {
+        if self.apps_checking {
+            return;
+        }
+        self.apps_checking = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let names: Vec<&'static str> = self.profiles.iter().filter(|p| !p.process.is_empty()).map(|p| p.name).collect();
+        std::thread::spawn(move || {
+            let send = |n, s| {
+                let _ = tx.send(Msg::AppState(n, s));
+                ctx.request_repaint();
+            };
+            let found: Vec<_> = names.iter().map(|n| (*n, appver::installed(n))).collect();
+            let id = |i: &Option<appver::Installed>| i.as_ref().and_then(|i| i.winget.clone());
+            for (n, i) in &found {
+                send(n, AppState { installed: i.clone(), latest: None, checking: id(i).is_some() });
+            }
+            for (n, i) in &found {
+                if let Some(w) = id(i) {
+                    send(n, AppState { installed: i.clone(), latest: appver::latest(&w), checking: false });
+                }
+            }
+            let _ = tx.send(Msg::AppsChecked);
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Log(l, s) => self.push_log(l, s),
+                Msg::AppState(n, s) => {
+                    self.apps.insert(n, s);
+                }
+                Msg::WifiSaved => self.options.wifi = true,
+                Msg::AppsChecked => self.apps_checking = false,
                 Msg::FoundPart(part) => {
                     self.found.extend(part);
                     ops::sort_found(&mut self.found);
@@ -387,6 +449,9 @@ Continuer la sauvegarde ?"
                     }
                     self.running = None;
                     self.last_outcome = Some(*o);
+                    // Les versions ont pu changer
+                    self.source_checked.clear();
+                    self.check_apps(ctx);
                 }
             }
         }
@@ -416,6 +481,14 @@ Continuer la sauvegarde ?"
         }
         self.source_checked = self.source.clone();
         let root = PathBuf::from(self.source.trim());
+        // Nouvelle sauvegarde choisie : Wi-Fi et lecteurs réseau actifs si elle en contient
+        if self.source_defaults != self.source {
+            self.source_defaults = self.source.clone();
+            let given = !self.source.trim().is_empty();
+            self.restore_options.wifi = given && crate::extras::backup_has_wifi(&root);
+            self.restore_options.network_drives = given && !crate::extras::load_network_drives(&root).is_empty();
+        }
+        self.saved_apps = if self.source.trim().is_empty() { Vec::new() } else { appver::saved_apps(&root) };
         self.source_info = if self.source.trim().is_empty() {
             String::new()
         } else if !root.is_dir() {
@@ -499,6 +572,18 @@ fn admin_hint(ui: &mut egui::Ui, dark: bool) {
         .on_hover_text("Clic droit sur winbackup.exe → Exécuter en tant qu'administrateur");
 }
 
+/// Icône et couleur d'un état de version.
+fn mark_icon(m: Mark, dark: bool) -> (char, Color32) {
+    match m {
+        Mark::Good => (style::icon::CHECK, style::OK),
+        Mark::Update => (style::icon::UPDATE, style::WARN),
+        Mark::Newer => (style::icon::WARNING, style::WARN),
+        Mark::Missing => (style::icon::WARNING, style::ERR),
+        Mark::Unknown => (style::icon::INFO, style::palette(dark).weak),
+        Mark::Checking => (style::icon::SYNC, style::palette(dark).weak),
+    }
+}
+
 fn level_color(l: Level, dark: bool) -> Color32 {
     match (l, dark) {
         (Level::Info, true) => Color32::from_rgb(190, 197, 210),
@@ -511,7 +596,7 @@ fn level_color(l: Level, dark: bool) -> Color32 {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain();
+        self.drain(&ctx);
 
         // Raccourcis clavier
         let (a, s, r, x, t) = ctx.input(|i| {
@@ -791,6 +876,7 @@ impl App {
 
     fn ui_backup(&mut self, ui: &mut egui::Ui) {
         let dark = self.dark;
+        let mut recheck = false;
         let pal = style::palette(dark);
 
         style::card_row(ui, dark, style::icon::SAVE, "Destination", |ui| {
@@ -841,11 +927,42 @@ impl App {
             let ui = &mut cols[1];
             style::card(ui, dark, Some(style::icon::APPS), "Navigateurs et messagerie", |ui| {
                 let stats = &self.stats;
+                let apps = &self.apps;
                 in_columns(ui, 2, &mut self.profiles, |ui, p| {
                     let avail = p.available();
                     let right =
                         if !avail { "absent".to_string() } else { stats.iter().find(|s| s.path == p.path).map(|s| format_size(s.size)).unwrap_or_default() };
-                    style::switch(ui, dark, &mut p.selected, p.display, &right, avail);
+                    // Version et état de mise à jour (la taille, une fois analysée, remplace la version)
+                    let state = apps.get(p.name).filter(|s| avail && s.installed.is_some());
+                    let (mut right, mut mark, mut tip) = (right, None, String::new());
+                    if let Some(s) = state {
+                        let (m, t) = appver::update_mark(s);
+                        if right.is_empty() {
+                            right = s.installed.as_ref().map(|i| i.version.clone()).unwrap_or_default();
+                        }
+                        mark = Some(mark_icon(m, dark));
+                        tip = t;
+                    }
+                    let r = style::switch_marked(ui, dark, &mut p.selected, p.display, &right, mark, avail);
+                    if !tip.is_empty() {
+                        r.on_hover_text(tip);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let n = apps.values().filter(|s| appver::update_mark(s).0 == Mark::Update).count();
+                    let unknown = apps.values().any(|s| s.installed.as_ref().is_some_and(|i| i.winget.is_some()) && s.latest.is_none());
+                    if self.apps_checking {
+                        ui.spinner();
+                        ui.label(RichText::new("Recherche des mises à jour…").size(12.5).color(pal.weak));
+                    } else {
+                        match n {
+                            0 if unknown => style::chip(ui, "Mises à jour : état inconnu", pal.weak),
+                            0 => style::chip(ui, "Applications à jour", style::OK),
+                            1 => style::chip(ui, "1 mise à jour disponible", style::WARN),
+                            n => style::chip(ui, &format!("{n} mises à jour disponibles"), style::WARN),
+                        }
+                        recheck = ui.small_button("Vérifier").clicked();
+                    }
                 });
             });
             ui.add_space(GAP);
@@ -857,7 +974,7 @@ impl App {
                     2,
                     &mut [
                         (&mut o.wallpaper, "Fond d'écran", ""),
-                        (&mut o.icons, "Positions des icônes", "Positions des icônes du bureau"),
+                        (&mut o.icons, "Icônes du bureau", "Positions et taille des icônes du bureau"),
                         (&mut o.resolution, "Résolution d'écran", ""),
                         (&mut o.network_drives, "Lecteurs réseau", "Lettres et chemins, sans identifiants"),
                         (&mut o.printers, "Imprimantes et pilotes", "Liste des imprimantes + ce qu'il faut pour réinstaller les imprimantes partagées et IP"),
@@ -880,6 +997,11 @@ impl App {
                     &mut [
                         (&mut o.verify, "Vérifier après copie", "Compare source et copie : plus sûr, un peu plus long"),
                         (&mut o.close_apps, "Fermer les applications", "Navigateurs, Outlook… (évite les fichiers verrouillés)"),
+                        (
+                            &mut o.update_apps,
+                            "Mettre à jour les applications",
+                            "Même version sur les deux postes (navigateurs, Thunderbird ; Outlook : écart signalé)",
+                        ),
                     ],
                 );
             });
@@ -894,6 +1016,10 @@ impl App {
             );
         });
         ui.add_space(8.0);
+        if recheck {
+            let ctx = ui.ctx().clone();
+            self.check_apps(&ctx);
+        }
     }
 
     fn ui_restore(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -954,7 +1080,35 @@ impl App {
             }
         });
         ui.add_space(GAP);
-        let o = &mut self.options;
+        if !self.saved_apps.is_empty() {
+            style::card(ui, dark, Some(style::icon::APPS), "Versions des applications", |ui| {
+                egui::Grid::new("versions").num_columns(4).spacing([28.0, 4.0]).show(ui, |ui| {
+                    for h in ["Application", "Ancien poste", "Ce poste", "État"] {
+                        ui.label(RichText::new(h).size(12.5).color(pal.weak));
+                    }
+                    ui.end_row();
+                    for (name, display, old) in &self.saved_apps {
+                        let state = self.apps.get(name);
+                        let now = state.and_then(|s| s.installed.as_ref()).map(|i| i.version.as_str());
+                        let (mark, text) = match state {
+                            None => (Mark::Checking, "…"),
+                            Some(_) => appver::match_mark(old.as_deref(), now),
+                        };
+                        ui.label(*display);
+                        ui.label(old.as_deref().unwrap_or("inconnue"));
+                        ui.label(now.unwrap_or("—"));
+                        ui.horizontal(|ui| {
+                            let (c, color) = mark_icon(mark, dark);
+                            ui.label(style::icon_text(c, 13.0).color(color));
+                            ui.label(RichText::new(text).color(color));
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(GAP);
+        }
+        let o = &mut self.restore_options;
         style::card(ui, dark, Some(style::icon::SETTINGS), "Éléments à restaurer", |ui| {
             switches(
                 ui,
@@ -963,7 +1117,7 @@ impl App {
                 &mut [
                     (&mut self.restore_profiles, "Profils (navigateurs, messagerie)", ""),
                     (&mut o.wallpaper, "Fond d'écran", ""),
-                    (&mut o.icons, "Positions des icônes", "Positions des icônes du bureau"),
+                    (&mut o.icons, "Icônes du bureau", "Positions et taille des icônes du bureau"),
                     (&mut o.resolution, "Résolution d'écran", ""),
                     (&mut o.network_drives, "Remapper les lecteurs réseau", ""),
                     (&mut o.printers, "Réinstaller les imprimantes", "Imprimantes partagées et IP, avec leurs pilotes"),
@@ -971,6 +1125,11 @@ impl App {
                     (&mut o.taskbar, "Épinglés (barre, Démarrer)", "Redémarre l'explorateur (la barre des tâches clignote quelques secondes)"),
                     (&mut o.verify, "Vérifier après copie", ""),
                     (&mut o.close_apps, "Fermer les applications", "Navigateurs, Outlook… (évite les fichiers verrouillés)"),
+                    (
+                        &mut o.update_apps,
+                        "Mettre à jour les applications",
+                        "Même version sur les deux postes (navigateurs, Thunderbird ; Outlook : écart signalé)",
+                    ),
                 ],
             );
             admin_hint(ui, dark);

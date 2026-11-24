@@ -64,6 +64,10 @@ fn running_processes() -> std::collections::HashSet<String> {
     set
 }
 
+pub fn is_running(process: &str) -> bool {
+    !process.is_empty() && running_processes().contains(&process.to_lowercase())
+}
+
 fn taskkill(names: &[String], force: bool) {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("taskkill");
@@ -162,6 +166,53 @@ pub fn merge_local_state(backup_file: &std::path::Path, dest_file: &std::path::P
     }
     let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
     std::fs::write(dest_file, json).map_err(|e| e.to_string())
+}
+
+/// Favoris chiffrés avec la clé du poste (Chromium récent) : illisibles ailleurs. Le navigateur ne revient au fichier
+/// en clair que si le fichier chiffré est absent, jamais s'il est illisible.
+pub const ENCRYPTED_BOOKMARKS: [&str; 4] = ["EncryptedBookmarks", "EncryptedBookmarks2", "EncryptedAccountBookmarks", "EncryptedAccountBookmarks2"];
+
+/// Même clé de chiffrement des deux côtés (restauration sur le poste d'origine) ?
+pub fn same_crypt_key(backup_file: &std::path::Path, dest_file: &std::path::Path) -> bool {
+    let key = |p: &std::path::Path| -> Option<(serde_json::Value, serde_json::Value)> {
+        let v: serde_json::Value = serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok()?;
+        let c = v.get("os_crypt")?;
+        Some((c.get("encrypted_key")?.clone(), c.get("app_bound_encrypted_key").cloned().unwrap_or_default()))
+    };
+    key(backup_file).is_some_and(|k| key(dest_file) == Some(k))
+}
+
+/// Dossiers de profil d'un navigateur : la racine (Opera) et ses sous-dossiers directs.
+fn chromium_profile_dirs(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut v = vec![root.to_path_buf()];
+    v.extend(std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+    v
+}
+
+fn clear_bookmarks_name(encrypted: &str) -> &str {
+    encrypted.trim_start_matches("Encrypted").trim_end_matches('2')
+}
+
+/// Favoris présents seulement sous forme chiffrée : ils ne pourront pas être repris sur un autre poste.
+pub fn has_only_encrypted_bookmarks(root: &std::path::Path) -> bool {
+    chromium_profile_dirs(root).iter().any(|d| ENCRYPTED_BOOKMARKS.iter().any(|e| d.join(e).is_file() && !d.join(clear_bookmarks_name(e)).is_file()))
+}
+
+/// Après copie depuis un autre poste : retire les favoris chiffrés de la destination lorsque la sauvegarde contient
+/// la version en clair ; le navigateur reprend celle-ci et la rechiffre avec sa propre clé.
+pub fn adopt_clear_bookmarks(backup: &std::path::Path, dest: &std::path::Path) -> Result<usize, String> {
+    let mut n = 0;
+    for dir in chromium_profile_dirs(backup) {
+        let Ok(rel) = dir.strip_prefix(backup) else { continue };
+        for e in ENCRYPTED_BOOKMARKS {
+            let file = dest.join(rel).join(e);
+            if dir.join(clear_bookmarks_name(e)).is_file() && file.is_file() {
+                std::fs::remove_file(&file).map_err(|err| format!("{} : {err}", file.display()))?;
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
 }
 
 // ───────────── profiles.ini (Firefox / Thunderbird) ─────────────
@@ -343,6 +394,31 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&t2).unwrap()).unwrap();
         assert!(v.get("os_crypt").is_none() && v["profile"].is_object());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bookmarks_follow_the_crypt_key() {
+        let base = std::env::temp_dir().join(format!("wb_bm_{}", std::process::id()));
+        let (b, d) = (base.join("b"), base.join("d"));
+        for p in [&b, &d] {
+            std::fs::create_dir_all(p.join("Default")).unwrap();
+            std::fs::write(p.join("Default/EncryptedBookmarks2"), "x").unwrap();
+            std::fs::write(p.join("Default/EncryptedAccountBookmarks"), "x").unwrap();
+        }
+        std::fs::write(b.join("Local State"), r#"{"os_crypt":{"encrypted_key":"A"}}"#).unwrap();
+        std::fs::write(d.join("Local State"), r#"{"os_crypt":{"encrypted_key":"B"}}"#).unwrap();
+        assert!(!same_crypt_key(&b.join("Local State"), &d.join("Local State")));
+        assert!(same_crypt_key(&b.join("Local State"), &b.join("Local State")));
+        assert!(!same_crypt_key(&b.join("absent"), &d.join("absent")));
+        assert!(has_only_encrypted_bookmarks(&b));
+        std::fs::write(b.join("Default/Bookmarks"), "{}").unwrap();
+        assert!(has_only_encrypted_bookmarks(&b), "favoris du compte encore chiffrés seulement");
+        assert_eq!(adopt_clear_bookmarks(&b, &d).unwrap(), 1);
+        // Sans version en clair dans la sauvegarde : ceux du poste ne sont pas touchés
+        assert!(!d.join("Default/EncryptedBookmarks2").exists() && d.join("Default/EncryptedAccountBookmarks").exists());
+        std::fs::write(b.join("Default/AccountBookmarks"), "{}").unwrap();
+        assert!(!has_only_encrypted_bookmarks(&b));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
