@@ -7,6 +7,7 @@ mod copy;
 mod desktop;
 mod extras;
 mod gui;
+mod official;
 mod ops;
 mod paths;
 mod printers;

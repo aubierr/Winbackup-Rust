@@ -104,8 +104,11 @@ arrêt forcé seulement après 6 s.
 
 Versions des applications (option « Mettre à jour les applications », activée) :
 - Sauvegarde : navigateurs et Thunderbird mis à jour par `winget`, versions notées (`app_versions.json`).
-- Restauration : une application plus ancienne que sur l'ancien poste est amenée à la même version si winget la propose,
-  sinon à la dernière disponible. Jamais de retour en arrière ni d'installation d'une application absente.
+- Dernière version connue par le site de l'éditeur (Mozilla, Google, Microsoft, GitHub de Brave, Vivaldi, Opera), winget
+  sinon. Si winget est absent, échoue ou reste en retard, Firefox, Thunderbird, Chrome, Edge et Brave sont installés
+  depuis le site de l'éditeur (`curl.exe` de Windows), après vérification de la signature Authenticode de l'éditeur.
+- Restauration : une application plus ancienne que sur l'ancien poste est amenée à la même version si winget (ou Mozilla)
+  la propose, sinon à la dernière disponible. Jamais de retour en arrière ni d'installation d'une application absente.
 - Outlook : écart signalé seulement (mise à jour par Office). Application ouverte : non mise à jour, signalée.
 - L'interface affiche l'état : à jour ou non (Sauvegarde), ancien poste / ce poste (Restauration). Les écarts importants
   figurent dans le rapport.

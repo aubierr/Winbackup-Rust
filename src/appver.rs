@@ -1,4 +1,5 @@
-//! Versions des applications dont les profils sont repris : relevé, mise à jour (winget) et comparaison entre postes.
+//! Versions des applications dont les profils sont repris : relevé, mise à jour (winget, ou site de l'éditeur en repli)
+//! et comparaison entre postes.
 
 use crate::copy::Shared;
 use crate::ops::Level;
@@ -155,40 +156,90 @@ fn winget_available() -> bool {
     crate::util::run_hidden("winget", &["--version"]).is_ok_and(|r| r.0)
 }
 
+/// Lance la commande sans fenêtre et attend son code de sortie (annulation et délai respectés).
+fn run_wait(cmd: &mut std::process::Command, shared: &Shared) -> Result<u32, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = cmd.creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Ok(s.code().unwrap_or(-1) as u32),
+            Ok(None) if shared.cancelled() || start.elapsed() > UPDATE_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(if shared.cancelled() { "annulée".into() } else { "délai de 10 min dépassé".into() });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(300)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 /// Met à jour vers `version`, ou vers la dernière publiée.
 fn winget_upgrade(id: &str, version: Option<&str>, shared: &Shared) -> Update {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new("winget");
+    let mut cmd = std::process::Command::new("winget");
     cmd.args(["upgrade", "--id", id, "--exact", "--source", "winget", "--silent", "--disable-interactivity"]);
     cmd.args(["--accept-source-agreements", "--accept-package-agreements"]);
     if let Some(v) = version {
         cmd.args(["--version", v]);
     }
-    let child = cmd.creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => return Update::Failed(e.to_string()),
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(s)) => {
-                return match s.code().unwrap_or(-1) as u32 {
-                    0 => Update::Done,
-                    0x8A15_002B => Update::AlreadyLatest, // aucune mise à jour applicable
-                    0x8A15_0014 => Update::Failed("application non reconnue par winget".into()),
-                    c => Update::Failed(format!("winget, code 0x{c:08X}")),
-                };
-            }
-            Ok(None) if shared.cancelled() || start.elapsed() > UPDATE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Update::Failed(if shared.cancelled() { "annulée".into() } else { "délai de 10 min dépassé".into() });
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(300)),
-            Err(e) => return Update::Failed(e.to_string()),
+    match run_wait(&mut cmd, shared) {
+        Ok(0) => Update::Done,
+        Ok(0x8A15_002B) => Update::AlreadyLatest, // aucune mise à jour applicable
+        Ok(0x8A15_0014) => Update::Failed("application non reconnue par winget".into()),
+        Ok(c) => Update::Failed(format!("winget, code 0x{c:08X}")),
+        Err(e) => Update::Failed(e),
+    }
+}
+
+/// Signature Authenticode valide et émise par `signer` ?
+fn signed_by(file: &Path, signer: &str) -> Result<(), String> {
+    let script = format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath {}; \"$($s.Status)|$($s.SignerCertificate.Subject)\"",
+        crate::util::ps_quote(&file.to_string_lossy())
+    );
+    let out = crate::util::run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).map_err(|e| e.to_string())?.1;
+    let (status, subject) = out.trim().split_once('|').unwrap_or((out.trim(), ""));
+    match status {
+        "Valid" if subject.contains(&format!("O={signer}")) || subject.contains(&format!("O=\"{signer}")) => Ok(()),
+        "Valid" => Err(format!("signé par un autre éditeur ({subject})")),
+        s => Err(format!("signature invalide ({s})")),
+    }
+}
+
+/// Télécharge l'installateur officiel, vérifie sa signature et l'exécute.
+fn direct_install(app: &str, inst: &Installed, version: Option<&str>, shared: &Shared) -> Update {
+    let Some(i) = crate::official::installer(app, inst, version) else { return Update::Failed("pas d'installateur officiel connu".into()) };
+    let dir = crate::util::temp_dir(&format!("maj_{}", app.to_lowercase()));
+    let file = dir.join(if i.msi { "setup.msi" } else { "setup.exe" });
+    let res = (|| {
+        let mut dl = crate::official::curl_command();
+        dl.args(["--max-time", "900", "--user-agent", "WinBackup", "--output"]).arg(&file).arg(&i.url);
+        match run_wait(&mut dl, shared)? {
+            0 => {}
+            c => return Err(format!("téléchargement impossible (curl, code {c})")),
         }
+        signed_by(&file, i.signer)?;
+        let mut cmd = if i.msi {
+            // /passive : barre de progression seule, mais l'élévation (UAC) reste possible
+            let mut c = std::process::Command::new("msiexec");
+            c.arg("/i").arg(&file).args(["/passive", "/norestart"]);
+            c
+        } else {
+            let mut c = std::process::Command::new(&file);
+            c.args(&i.args);
+            c
+        };
+        match run_wait(&mut cmd, shared)? {
+            0 | 3010 => Ok(()),
+            c => Err(format!("installateur, code {c}")),
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    match res {
+        Ok(()) => Update::Done,
+        Err(e) => Update::Failed(e),
     }
 }
 
@@ -224,30 +275,47 @@ fn update_all(apps: &[&Profile], wanted: &dyn Fn(&str) -> Option<String>, shared
         let todo = plan(&before.version, target.as_deref());
         // Sans identifiant (Outlook) : la comparaison des versions signalera l'écart
         let (Some(id), true) = (&before.winget, todo != Plan::Keep) else { continue };
-        if !*winget.get_or_insert_with(winget_available) {
-            warnings.push("Mise à jour des applications impossible : winget absent de ce poste".into());
-            break;
-        }
         if profiles::is_running(p.process) {
             warnings.push(format!("{} non mis à jour : application ouverte", p.display));
             continue;
         }
+        let has_winget = *winget.get_or_insert_with(|| {
+            let ok = winget_available();
+            if !ok {
+                log(Level::Info, "winget absent de ce poste : mises à jour depuis les sites des éditeurs".into());
+            }
+            ok
+        });
         shared.set_current(&format!("Mise à jour de {}…", p.display));
         log(Level::Info, format!("{} {} : recherche de mise à jour…", p.display, before.version));
-        let mut res = match &todo {
-            Plan::ToVersion(v) => winget_upgrade(id, Some(v), shared),
-            _ => winget_upgrade(id, None, shared),
+        let wanted_version = match &todo {
+            Plan::ToVersion(v) => Some(v.as_str()),
+            _ => None,
         };
+        let mut res = if has_winget { winget_upgrade(id, wanted_version, shared) } else { Update::Failed("winget absent".into()) };
         // Version exacte non publiée par winget : la dernière disponible
-        if matches!((&todo, &res), (Plan::ToVersion(_), Update::Failed(_))) && !shared.cancelled() {
+        if has_winget && wanted_version.is_some() && matches!(res, Update::Failed(_)) && !shared.cancelled() {
             res = winget_upgrade(id, None, shared);
         }
-        let after = installed(p.name).map(|i| i.version).unwrap_or_default();
+        let mut after = installed(p.name).map(|i| i.version).unwrap_or_default();
+        // Repli : site de l'éditeur quand winget est absent, échoue ou est en retard sur la version visée
+        let goal = wanted_version.map(str::to_string).or_else(|| crate::official::latest(p.name, &before));
+        if !shared.cancelled() && goal.as_deref().is_some_and(|g| compare(&after, g) == Ordering::Less) && crate::official::has_installer(p.name) {
+            log(Level::Info, format!("{} {after} : téléchargement depuis le site de l'éditeur…", p.display));
+            let direct = direct_install(p.name, &before, wanted_version, shared);
+            after = installed(p.name).map(|i| i.version).unwrap_or_default();
+            res = match (direct, res) {
+                (Update::Failed(d), Update::Failed(w)) if has_winget => Update::Failed(format!("{w} ; site de l'éditeur : {d}")),
+                (Update::Failed(d), Update::Failed(_)) => Update::Failed(format!("site de l'éditeur : {d}")),
+                (Update::Failed(d), _) => Update::Failed(format!("winget en retard ; site de l'éditeur : {d}")),
+                (ok, _) => ok,
+            };
+        }
         match res {
             _ if compare(&after, &before.version) == Ordering::Greater => log(Level::Info, format!("{} mis à jour : {} → {after}", p.display, before.version)),
             Update::Failed(e) => warnings.push(format!("{} {} non mis à jour : {e}", p.display, before.version)),
             Update::Done => warnings.push(format!("{} : mise à jour lancée mais version inchangée ({after})", p.display)),
-            Update::AlreadyLatest => log(Level::Info, format!("{} {after} : aucune mise à jour proposée par winget", p.display)),
+            Update::AlreadyLatest => log(Level::Info, format!("{} {after} : déjà à jour", p.display)),
         }
     }
     warnings
@@ -326,8 +394,12 @@ fn verdict(app: &str, old: Option<&str>, now: Option<&str>) -> (bool, String) {
 
 // ───────────────────────── État affiché ─────────────────────────
 
-/// Dernière version publiée par winget.
-pub fn latest(id: &str) -> Option<String> {
+/// Dernière version publiée : site de l'éditeur d'abord (winget est parfois en retard), winget sinon.
+pub fn latest(app: &str, inst: &Installed) -> Option<String> {
+    crate::official::latest(app, inst).or_else(|| inst.winget.as_deref().and_then(winget_latest))
+}
+
+fn winget_latest(id: &str) -> Option<String> {
     let args = ["show", "--id", id, "--exact", "--source", "winget", "--disable-interactivity", "--accept-source-agreements"];
     match crate::util::run_hidden("winget", &args) {
         Ok((true, out)) => parse_latest(&out),
@@ -370,10 +442,10 @@ pub fn update_mark(s: &AppState) -> (Mark, String) {
         Some(l) => match compare(&i.version, l) {
             Ordering::Less => (Mark::Update, format!("Mise à jour disponible : {} → {l}", i.version)),
             Ordering::Equal => (Mark::Good, format!("À jour ({l})")),
-            Ordering::Greater => (Mark::Good, format!("{} : plus récente que la version connue de winget ({l})", i.version)),
+            Ordering::Greater => (Mark::Good, format!("{} : plus récente que la dernière version publiée ({l})", i.version)),
         },
         None if i.winget.is_none() => (Mark::Unknown, "Mise à jour gérée par l'application (Office)".into()),
-        None => (Mark::Unknown, "Dernière version inconnue (winget absent ou hors ligne)".into()),
+        None => (Mark::Unknown, "Dernière version inconnue (hors ligne ?)".into()),
     }
 }
 
@@ -466,8 +538,9 @@ mod tests {
     fn live_versions() {
         for p in profiles::all_profiles() {
             let i = installed(p.name);
-            let l = i.as_ref().and_then(|i| i.winget.clone()).and_then(|id| latest(&id));
-            println!("{} {i:?} {l:?}", p.name);
+            let l = i.as_ref().and_then(|i| i.winget.as_deref().and_then(winget_latest));
+            let o = i.as_ref().and_then(|i| crate::official::latest(p.name, i));
+            println!("{} {i:?} winget {l:?} éditeur {o:?}", p.name);
         }
         println!("winget {}", winget_available());
     }

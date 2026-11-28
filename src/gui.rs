@@ -361,7 +361,7 @@ Continuer la sauvegarde ?"
         });
     }
 
-    /// Versions installées et disponibles, en arrière-plan (winget interroge Internet).
+    /// Versions installées et disponibles, en arrière-plan (sites des éditeurs, winget sinon).
     fn check_apps(&mut self, ctx: &egui::Context) {
         if self.apps_checking {
             return;
@@ -375,13 +375,14 @@ Continuer la sauvegarde ?"
                 ctx.request_repaint();
             };
             let found: Vec<_> = names.iter().map(|n| (*n, appver::installed(n))).collect();
-            let id = |i: &Option<appver::Installed>| i.as_ref().and_then(|i| i.winget.clone());
+            // Sans identifiant winget (Outlook) : mise à jour gérée par l'application
+            let checked = |i: &Option<appver::Installed>| i.as_ref().filter(|i| i.winget.is_some()).cloned();
             for (n, i) in &found {
-                send(n, AppState { installed: i.clone(), latest: None, checking: id(i).is_some() });
+                send(n, AppState { installed: i.clone(), latest: None, checking: checked(i).is_some() });
             }
             for (n, i) in &found {
-                if let Some(w) = id(i) {
-                    send(n, AppState { installed: i.clone(), latest: appver::latest(&w), checking: false });
+                if let Some(inst) = checked(i) {
+                    send(n, AppState { installed: i.clone(), latest: appver::latest(n, &inst), checking: false });
                 }
             }
             let _ = tx.send(Msg::AppsChecked);
