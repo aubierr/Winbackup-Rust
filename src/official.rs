@@ -201,7 +201,10 @@ mod tests {
             </sparkle:deltas><enclosure url="https://d/Vivaldi.8.3.4191.47.x64.exe" sparkle:version="8.3.4191.47" length="1"/>"#;
         assert_eq!(vivaldi(x), Some(("8.3.4191.47".into(), "https://d/Vivaldi.8.3.4191.47.x64.exe".into())));
 
-        assert_eq!(opera(r#"<a href="../">..</a><a href="99.0.4788.9/">x</a><a href="120.0.1.2/">x</a><a href="99.0.4788.88/">"#).as_deref(), Some("120.0.1.2"));
+        assert_eq!(
+            opera(r#"<a href="../">..</a><a href="99.0.4788.9/">x</a><a href="120.0.1.2/">x</a><a href="99.0.4788.88/">"#).as_deref(),
+            Some("120.0.1.2")
+        );
         assert_eq!(thunderbird("153.2.0", "161.0", "153.8.0esr"), "153.8.0esr");
         assert_eq!(thunderbird("160.0", "161.0", "153.8.0esr"), "161.0");
     }
@@ -221,9 +224,10 @@ mod tests {
     #[test]
     #[ignore]
     fn live_official() {
-        for (app, id, v) in [("Firefox", "Mozilla.Firefox.fr", "1.0"), ("Firefox", "Mozilla.Firefox.ESR.fr", "1.0"), ("Thunderbird", "Mozilla.Thunderbird.fr", "160.0")]
-            .into_iter()
-            .chain([("Chrome", "x", "1.0"), ("Edge", "x", "1.0"), ("Brave", "x", "1.0"), ("Vivaldi", "x", "1.0"), ("Opera", "x", "1.0")])
+        for (app, id, v) in
+            [("Firefox", "Mozilla.Firefox.fr", "1.0"), ("Firefox", "Mozilla.Firefox.ESR.fr", "1.0"), ("Thunderbird", "Mozilla.Thunderbird.fr", "160.0")]
+                .into_iter()
+                .chain([("Chrome", "x", "1.0"), ("Edge", "x", "1.0"), ("Brave", "x", "1.0"), ("Vivaldi", "x", "1.0"), ("Opera", "x", "1.0")])
         {
             let i = inst(v, id);
             let l = latest(app, &i);
