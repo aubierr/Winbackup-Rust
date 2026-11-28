@@ -147,6 +147,6 @@ cargo build --release      # → target\release\winbackup.exe
 
 La CI (GitHub Actions) vérifie le formatage (`cargo fmt --check`), `cargo clippy -- -D warnings` et les tests.
 Publier une version : passer `version` de `Cargo.toml` à la nouvelle valeur, puis pousser le tag correspondant
-(`git tag v3.2.0`, `git push origin v3.2.0`) : la release GitHub est créée avec l'exe. Si les secrets `SIGN_CERT_PFX`
+(`git tag v3.3.0`, `git push origin v3.3.0`) : la release GitHub est créée avec l'exe. Si les secrets `SIGN_CERT_PFX`
 (certificat .pfx en base64) et `SIGN_CERT_PASSWORD` sont définis dans le dépôt, l'exe est signé (moins d'alertes
 SmartScreen / antivirus).
