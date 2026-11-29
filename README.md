@@ -167,6 +167,28 @@ cargo build --release      # → target\release\winbackup.exe
 
 La CI (GitHub Actions) vérifie le formatage (`cargo fmt --check`), `cargo clippy -- -D warnings` et les tests.
 Publier une version : passer `version` de `Cargo.toml` à la nouvelle valeur, puis pousser le tag correspondant
-(`git tag v3.4.0`, `git push origin v3.4.0`) : la release GitHub est créée avec l'exe. Si les secrets `SIGN_CERT_PFX`
-(certificat .pfx en base64) et `SIGN_CERT_PASSWORD` sont définis dans le dépôt, l'exe est signé (moins d'alertes
-SmartScreen / antivirus).
+(`git tag v3.4.0`, `git push origin v3.4.0`) : la release GitHub est créée avec l'exe, signé si la signature est
+configurée (voir ci-dessous).
+
+## Signature du code (code signing policy)
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- **Ce qui est signé** : uniquement `winbackup.exe`, compilé par la CI GitHub Actions de ce dépôt à partir du tag de
+  version. Aucun binaire construit ailleurs n'est envoyé à la signature.
+- **Rôles** : auteur, relecteur et approbateur des signatures :
+  [aubierr](https://github.com/aubierr). Chaque signature d'une release est approuvée manuellement.
+- **Confidentialité** : WinBackup n'envoie aucune donnée personnelle ni télémétrie. Il ne se connecte qu'à ce que
+  l'utilisateur choisit (dossier de sauvegarde, NAS) et, si l'option « Mettre à jour les applications » est active, aux
+  sites des éditeurs (Mozilla, Google, Microsoft, GitHub pour Brave, Vivaldi, Opera) et à `winget` pour connaître et
+  installer la dernière version des navigateurs.
+
+Mise en place dans la CI : secret `SIGNPATH_API_TOKEN` et variables `SIGNPATH_ORGANIZATION_ID`,
+`SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG` (fournis par SignPath une fois le projet accepté). Sans
+eux, la CI publie l'exe non signé. Un certificat `.pfx` reste possible à la place (secrets `SIGN_CERT_PFX` en base64 et
+`SIGN_CERT_PASSWORD`).
+
+## Licence
+
+[MIT](LICENSE).

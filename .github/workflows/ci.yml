@@ -11,7 +11,10 @@ jobs:
     permissions:
       contents: write # création de la release sur un tag
     env:
-      # Certificat de signature (facultatif) : secrets SIGN_CERT_PFX (fichier .pfx en base64) et SIGN_CERT_PASSWORD
+      # Signature gratuite SignPath Foundation (projets open source) : secret SIGNPATH_API_TOKEN et variables
+      # SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG. Absents : exe non signé.
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+      # Ou certificat .pfx (facultatif) : secrets SIGN_CERT_PFX (fichier .pfx en base64) et SIGN_CERT_PASSWORD
       SIGN_CERT_PFX: ${{ secrets.SIGN_CERT_PFX }}
       SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
     steps:
@@ -50,13 +53,32 @@ jobs:
           if ($code -ne 0) { throw "Signature impossible" }
 
       - uses: actions/upload-artifact@v7
+        id: upload
         with:
           name: winbackup
           path: target/release/winbackup.exe
+
+      # Versions seulement : chaque demande de signature est approuvée dans SignPath, puis l'exe signé revient ici
+      - name: Signature SignPath
+        if: startsWith(github.ref, 'refs/tags/v') && env.SIGNPATH_API_TOKEN != ''
+        uses: SignPath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" target/release/winbackup.exe --title "WinBackup ${{ github.ref_name }}" --generate-notes
+        run: |
+          # Exe signé par SignPath s'il existe, sinon celui de la compilation (signé par .pfx ou non signé)
+          $exe = if (Test-Path signed/winbackup.exe) { "signed/winbackup.exe" } else { "target/release/winbackup.exe" }
+          Write-Output "Exe publié : $exe"
+          gh release create "${{ github.ref_name }}" $exe --title "WinBackup ${{ github.ref_name }}" --generate-notes
