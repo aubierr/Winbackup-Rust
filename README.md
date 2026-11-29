@@ -3,6 +3,9 @@
 Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste Windows avant son remplacement
 (dossiers utilisateur, navigateurs, messagerie, bureau, lecteurs réseau, imprimantes, programmes).
 
+**Télécharger** : [`winbackup.exe`, dernière version](https://github.com/aubierr/Winbackup-Rust/releases/latest)
+(un seul fichier, rien à installer).
+
 | | WinBackup 2.12 (.NET/WPF) | WinBackup 3.x (Rust) |
 |---|---|---|
 | Livraison | exe 77 Mo + 5 DLL | **1 seul exe ≈ 5 Mo**, aucun runtime à installer |
@@ -13,6 +16,8 @@ Mesuré sur ce PC (SSD, 20 cœurs) : **133 000 fichiers / 4,7 Go sauvegardés en
 seconde sauvegarde (incrémentale) en 1,7 s, analyse des tailles en 1,3 s.
 
 ## Nouveautés de la 3.4 (sécurité et fiabilité)
+
+Détail et changements de comportement : [notes de version 3.4.0](https://github.com/aubierr/Winbackup-Rust/releases/tag/v3.4.0).
 
 - **Sauvegarde non digne de confiance** : à la restauration, les chemins lus dans `backup_mappings.json` sont contrôlés
   (pas de `..`, ni dossier système, ni menu Démarrer / Démarrage), le `Taskband.reg` n'est importé que s'il ne touche que
