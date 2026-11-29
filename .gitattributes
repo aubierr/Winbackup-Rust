@@ -1,0 +1,4 @@
+# Fins de ligne LF partout (rustfmt, outils et Git d'accord : plus d'avertissement LF/CRLF)
+* text=auto eol=lf
+*.ico binary
+*.png binary

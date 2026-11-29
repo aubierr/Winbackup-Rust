@@ -1,4 +1,4 @@
-# WinBackup 3.3 (Rust)
+# WinBackup 3.4 (Rust)
 
 Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste Windows avant son remplacement
 (dossiers utilisateur, navigateurs, messagerie, bureau, lecteurs réseau, imprimantes, programmes).
@@ -12,7 +12,7 @@ Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste 
 Mesuré sur ce PC (SSD, 20 cœurs) : **133 000 fichiers / 4,7 Go sauvegardés en 20 s**, vérification complète en 0,5 s,
 seconde sauvegarde (incrémentale) en 1,7 s, analyse des tailles en 1,3 s.
 
-## Sécurité et fiabilité (revue de code)
+## Nouveautés de la 3.4 (sécurité et fiabilité)
 
 - **Sauvegarde non digne de confiance** : à la restauration, les chemins lus dans `backup_mappings.json` sont contrôlés
   (pas de `..`, ni dossier système, ni menu Démarrer / Démarrage), le `Taskband.reg` n'est importé que s'il ne touche que
@@ -162,6 +162,6 @@ cargo build --release      # → target\release\winbackup.exe
 
 La CI (GitHub Actions) vérifie le formatage (`cargo fmt --check`), `cargo clippy -- -D warnings` et les tests.
 Publier une version : passer `version` de `Cargo.toml` à la nouvelle valeur, puis pousser le tag correspondant
-(`git tag v3.3.0`, `git push origin v3.3.0`) : la release GitHub est créée avec l'exe. Si les secrets `SIGN_CERT_PFX`
+(`git tag v3.4.0`, `git push origin v3.4.0`) : la release GitHub est créée avec l'exe. Si les secrets `SIGN_CERT_PFX`
 (certificat .pfx en base64) et `SIGN_CERT_PASSWORD` sont définis dans le dépôt, l'exe est signé (moins d'alertes
 SmartScreen / antivirus).
