@@ -1,7 +1,7 @@
 //! Détection du type de stockage (HDD/SSD) et de la vitesse réseau pour dimensionner la copie.
 //! Sans WMI : un IOCTL direct sur le volume (instantané, pas besoin de droits administrateur).
 
-use crate::util::{is_network_path, wide};
+use crate::util::{is_remote, wide};
 use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
@@ -19,7 +19,7 @@ pub enum StorageKind {
 }
 
 pub fn storage_kind(path: &Path) -> StorageKind {
-    if is_network_path(path) {
+    if is_remote(path) {
         return StorageKind::Unknown;
     }
     let s = path.to_string_lossy();
@@ -101,8 +101,9 @@ pub struct Hardware {
 }
 
 pub fn probe(paths: &[&Path]) -> Hardware {
-    let involves_network = paths.iter().any(|p| is_network_path(p));
-    let kinds: Vec<StorageKind> = paths.iter().filter(|p| !is_network_path(p)).map(|p| storage_kind(p)).collect();
+    // Lecteur réseau mappé (Z:) compris : c'est le réseau qui limite, pas un disque local
+    let involves_network = paths.iter().any(|p| is_remote(p));
+    let kinds: Vec<StorageKind> = paths.iter().filter(|p| !is_remote(p)).map(|p| storage_kind(p)).collect();
     let local = if !kinds.is_empty() && kinds.iter().all(|k| *k == StorageKind::Ssd) {
         StorageKind::Ssd
     } else if kinds.contains(&StorageKind::Hdd) {

@@ -54,20 +54,35 @@ fn used_letters() -> Vec<char> {
 }
 
 /// Remappe les lecteurs (`net use`, sans identifiants). Retourne ceux à remapper à la main.
+/// Lettre et chemin lus dans la sauvegarde : `X` et `\\serveur\partage` seulement (pas d'option `/…` glissée à `net use`).
+fn valid_drive(d: &NetworkDrive) -> Option<char> {
+    let mut chars = d.letter.trim().trim_end_matches(':').chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    let path = d.remote_path.trim();
+    let server_share = path.strip_prefix(r"\\")?;
+    let ok = chars.next().is_none()
+        && letter.is_ascii_uppercase()
+        && server_share.split('\\').filter(|p| !p.is_empty()).count() >= 2
+        && !path.chars().any(|c| matches!(c, '"' | '/' | '<' | '>' | '|' | '*' | '?') || (c as u32) < 32);
+    ok.then_some(letter)
+}
+
 pub fn restore_network_drives(root: &Path, log: &dyn Fn(String)) -> Vec<NetworkDrive> {
-    use std::os::windows::process::CommandExt;
     let mut failed = Vec::new();
     let used = used_letters();
     for d in load_network_drives(root) {
-        let letter = d.letter.chars().next().unwrap_or('?').to_ascii_uppercase();
+        let Some(letter) = valid_drive(&d) else {
+            log(format!("Lecteur réseau invalide dans la sauvegarde, ignoré : {} → {}", d.letter, d.remote_path));
+            failed.push(d);
+            continue;
+        };
         if used.contains(&letter) {
             log(format!("Lecteur {letter}: déjà utilisé sur ce poste, {} non remappé", d.remote_path));
             failed.push(d);
             continue;
         }
-        let child = std::process::Command::new("net")
-            .args(["use", &format!("{letter}:"), &d.remote_path, "/persistent:yes"])
-            .creation_flags(0x0800_0000)
+        let child = crate::util::command("net")
+            .args(["use", &format!("{letter}:"), d.remote_path.trim(), "/persistent:yes"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
@@ -150,45 +165,24 @@ pub fn export_programs(root: &Path) -> std::io::Result<usize> {
 pub fn export_printers(root: &Path) -> std::io::Result<usize> {
     use windows_sys::Win32::Graphics::Printing::{EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_2W};
     let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
-    let mut needed = 0u32;
-    let mut returned = 0u32;
-    unsafe { EnumPrintersW(flags, std::ptr::null(), 2, std::ptr::null_mut(), 0, &mut needed, &mut returned) };
     let mut out = String::new();
     let _ = writeln!(out, "=== PRINTERS ===\n# Machine : {}\n# Date    : {}\n", crate::util::machine_name(), now_stamp());
-    let mut count = 0;
-    if needed > 0 {
-        let mut buf = vec![0u8; needed as usize];
-        let ok = unsafe { EnumPrintersW(flags, std::ptr::null(), 2, buf.as_mut_ptr(), needed, &mut needed, &mut returned) };
-        if ok != 0 {
-            let infos = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, returned as usize) };
-            let s = |p: *mut u16| -> String {
-                if p.is_null() {
-                    return String::new();
-                }
-                let mut n = 0;
-                unsafe {
-                    while *p.add(n) != 0 {
-                        n += 1;
-                    }
-                    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
-                }
-            };
-            for i in infos {
-                let _ = writeln!(out, "Name   : {}", s(i.pPrinterName));
-                let _ = writeln!(out, "Driver : {}", s(i.pDriverName));
-                let _ = writeln!(out, "Port   : {}", s(i.pPortName));
-                let share = s(i.pShareName);
-                if !share.is_empty() {
-                    let _ = writeln!(out, "Share  : {share}");
-                }
-                let _ = writeln!(out, "{}", "-".repeat(60));
-                count += 1;
-            }
+    let (buf, n) = crate::printers::enum_buffer(|b, cb, need, ret| unsafe { EnumPrintersW(flags, std::ptr::null(), 2, b, cb, need, ret) });
+    let infos: &[PRINTER_INFO_2W] = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, n) } };
+    let s = crate::printers::pwstr;
+    for i in infos {
+        let _ = writeln!(out, "Name   : {}", s(i.pPrinterName));
+        let _ = writeln!(out, "Driver : {}", s(i.pDriverName));
+        let _ = writeln!(out, "Port   : {}", s(i.pPortName));
+        let share = s(i.pShareName);
+        if !share.is_empty() {
+            let _ = writeln!(out, "Share  : {share}");
         }
+        let _ = writeln!(out, "{}", "-".repeat(60));
     }
     out.push_str("=== END OF LIST ===\n");
     std::fs::write(root.join("printers.txt"), out)?;
-    Ok(count)
+    Ok(infos.len())
 }
 
 // ───────────────────────── Bureau ─────────────────────────
@@ -469,6 +463,14 @@ const LVM_SETITEMPOSITION: u32 = 0x100F;
 const LVM_GETITEMSPACING: u32 = 0x1033;
 const LVM_GETITEMTEXTW: u32 = 0x1073;
 
+/// Message à la liste d'icônes de l'explorateur, abandonné après 2 s si l'explorateur ne répond pas.
+fn send(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK};
+    let mut result = 0usize;
+    let ok = unsafe { SendMessageTimeoutW(hwnd, msg, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &mut result) };
+    (ok != 0).then_some(result as isize)
+}
+
 fn desktop_listview() -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     unsafe {
@@ -511,7 +513,7 @@ fn icon_positions() -> Option<Vec<(String, i32, i32)>> {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     unsafe {
         let lv = desktop_listview()?;
-        let count = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0) as i32;
+        let count = send(lv, LVM_GETITEMCOUNT, 0, 0)? as i32;
         if count <= 0 {
             return Some(vec![]);
         }
@@ -539,7 +541,7 @@ fn icon_positions() -> Option<Vec<(String, i32, i32)>> {
             item.cchTextMax = 260;
             let mut written = 0usize;
             windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(proc, remote, &item as *const _ as *const _, item_sz, &mut written);
-            let n = SendMessageW(lv, LVM_GETITEMTEXTW, i as usize, remote as isize);
+            let n = send(lv, LVM_GETITEMTEXTW, i as usize, remote as isize).unwrap_or(0);
             if n <= 0 {
                 continue;
             }
@@ -548,7 +550,7 @@ fn icon_positions() -> Option<Vec<(String, i32, i32)>> {
             ReadProcessMemory(proc, text_remote as *const _, name.as_mut_ptr() as *mut _, 520, &mut read);
             let len = name.iter().position(|&c| c == 0).unwrap_or(0);
             let name = String::from_utf16_lossy(&name[..len]);
-            if SendMessageW(lv, LVM_GETITEMPOSITION, i as usize, pt_remote as isize) == 0 {
+            if send(lv, LVM_GETITEMPOSITION, i as usize, pt_remote as isize).unwrap_or(0) == 0 {
                 continue;
             }
             let mut pt = POINT { x: 0, y: 0 };
@@ -572,8 +574,7 @@ fn icon_size_name(size: i32) -> String {
 
 /// Pas de la grille du bureau.
 fn icon_spacing() -> Option<(i32, i32)> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
-    let r = unsafe { SendMessageW(desktop_listview()?, LVM_GETITEMSPACING, 0, 0) } as u32;
+    let r = send(desktop_listview()?, LVM_GETITEMSPACING, 0, 0)? as u32;
     let (cx, cy) = ((r & 0xFFFF) as i32, (r >> 16) as i32);
     (cx > 0 && cy > 0).then_some((cx, cy))
 }
@@ -614,7 +615,6 @@ fn wait_icons_settled(list: &[(String, i32, i32)]) -> Option<Vec<(String, i32, i
 }
 
 fn restore_icons(v: &Value, log: &dyn Fn(String)) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
     let (w, h, _) = screen_size();
     let int = |x: &Value| x.as_i64().unwrap_or(0) as i32;
     let items = v["IconsWithPositions"].as_array().cloned().unwrap_or_default();
@@ -648,16 +648,26 @@ fn restore_icons(v: &Value, log: &dyn Fn(String)) {
             Some((name, x, y))
         })
         .collect();
-    let current = wait_icons_settled(&list).unwrap_or_default();
+    let mut current = wait_icons_settled(&list).unwrap_or_default();
     match (desktop_listview(), icon_grid()) {
         (Some(lv), Some(grid)) if !current.is_empty() => {
             // Ancienne sauvegarde sans pas de grille : supposé identique
             let same_grid = v["SpacingX"].is_null() || (int(&v["SpacingX"]) == grid.cx && int(&v["SpacingY"]) == grid.cy);
-            let (pos, n) = desktop::layout(&current, &list, grid, same_screen && same_grid);
+            let names = |l: &[(String, i32, i32)]| l.iter().map(|i| i.0.to_lowercase()).collect::<Vec<_>>();
+            // Les positions sont envoyées par numéro d'icône : on recalcule si l'explorateur a changé la liste entre-temps
+            let mut tries = 0;
+            let (pos, n) = loop {
+                let r = desktop::layout(&current, &list, grid, same_screen && same_grid);
+                tries += 1;
+                match icon_positions() {
+                    Some(now) if tries < 4 && names(&now) != names(&current) && !now.is_empty() => current = now,
+                    _ => break r,
+                }
+            };
             for (idx, p) in pos.iter().enumerate() {
                 if let Some((x, y)) = p {
                     let lparam = ((*y as u32 as isize & 0xFFFF) << 16) | (*x as u32 as isize & 0xFFFF);
-                    unsafe { SendMessageW(lv, LVM_SETITEMPOSITION, idx, lparam) };
+                    send(lv, LVM_SETITEMPOSITION, idx, lparam);
                 }
             }
             log(format!("{n} position(s) d'icône restaurée(s) sur {}", list.len()));
@@ -793,6 +803,32 @@ fn copy_files(src: &Path, dst: &Path, keep: impl Fn(&str) -> bool) -> usize {
         .count()
 }
 
+/// Contenu d'un .reg (`reg export` écrit en UTF-16 avec BOM).
+fn decode_reg(bytes: &[u8]) -> String {
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(&rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Le .reg de la sauvegarde ne touche-t-il que la clé Taskband ? Sinon il pourrait écrire n'importe où dans le registre
+/// (démarrage automatique, HKLM si WinBackup tourne en administrateur).
+fn taskband_reg_is_safe(bytes: &[u8]) -> bool {
+    let key = TASKBAND_KEY.replacen("HKCU", "HKEY_CURRENT_USER", 1).to_lowercase();
+    let mut keys = 0;
+    for line in decode_reg(bytes).lines() {
+        let Some(k) = line.trim().strip_prefix('[') else { continue };
+        let Some(k) = k.strip_suffix(']') else { return false };
+        let k = k.trim().to_lowercase();
+        if k != key && !k.starts_with(&format!("{key}\\")) {
+            return false;
+        }
+        keys += 1;
+    }
+    keys > 0
+}
+
 fn is_start_file(n: &str) -> bool {
     n.starts_with("start") && n.ends_with(".bin")
 }
@@ -826,7 +862,13 @@ pub fn restore_taskbar(root: &Path, log: &dyn Fn(String)) {
     if reg.is_file() {
         let tmp = crate::util::temp_dir("taskband_restore");
         let local = tmp.join("Taskband.reg");
-        reg_ok = std::fs::copy(&reg, &local).is_ok() && matches!(crate::util::run_hidden("reg", &["import", &local.display().to_string()]), Ok((true, _)));
+        // Contrôlé sur la copie locale, celle qui est importée
+        let copied = std::fs::copy(&reg, &local).is_ok();
+        if copied && !std::fs::read(&local).is_ok_and(|b| taskband_reg_is_safe(&b)) {
+            log("Barre des tâches : Taskband.reg de la sauvegarde modifie d'autres clés du registre, non importé".into());
+        } else {
+            reg_ok = copied && matches!(crate::util::run_hidden("reg", &["import", &local.display().to_string()]), Ok((true, _)));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
     // Menu Démarrer : seulement si ce poste a la même version (dossier présent)
@@ -835,10 +877,14 @@ pub fn restore_taskbar(root: &Path, log: &dyn Fn(String)) {
         log("Barre des tâches : rien à restaurer".into());
         return;
     }
+    // Relancé par Windows lui-même, avec les droits de l'utilisateur
     let _ = crate::util::run_hidden("taskkill", &["/f", "/im", "StartMenuExperienceHost.exe"]);
-    if reg_ok {
+    // En administrateur, l'explorateur relancé par WinBackup hériterait de ses droits : tout le bureau, et chaque
+    // programme ouvert ensuite, tournerait en administrateur. Il n'est donc relancé que sans élévation.
+    let restart = reg_ok && !crate::util::is_admin();
+    if restart {
         let _ = crate::util::run_hidden("taskkill", &["/f", "/im", "explorer.exe"]);
-        let _ = std::process::Command::new("explorer.exe").spawn();
+        let _ = std::process::Command::new(crate::util::program_path("explorer")).spawn();
         // Attente du retour du bureau (la restauration des icônes en a besoin)
         let t = std::time::Instant::now();
         while desktop_listview().is_none() && t.elapsed().as_secs() < 15 {
@@ -848,7 +894,7 @@ pub fn restore_taskbar(root: &Path, log: &dyn Fn(String)) {
     }
     log(format!(
         "Barre des tâches : {n} raccourci(s) épinglé(s) restauré(s){}{}",
-        if reg_ok { ", explorateur redémarré" } else { " (prise en compte à la prochaine session)" },
+        if restart { ", explorateur redémarré" } else { " (prise en compte à la prochaine ouverture de session)" },
         if start > 0 { ", menu Démarrer restauré" } else { "" }
     ));
 }
@@ -877,6 +923,29 @@ mod tests {
         assert!(wifi_key_is_clear("<WLANProfile><name>Libre</name></WLANProfile>"));
         assert!(wifi_key_is_clear("<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>secret</keyMaterial></sharedKey>"));
         assert!(!wifi_key_is_clear("<sharedKey><protected>true</protected><keyMaterial>01000000D08C9DDF</keyMaterial></sharedKey>"));
+    }
+
+    #[test]
+    fn taskband_reg_must_stay_in_its_key() {
+        let utf16 = |s: &str| [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(|u| u.to_le_bytes())).collect::<Vec<u8>>();
+        let good = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband]\r\n\"Favorites\"=hex:00,\\\r\n  ff\r\n";
+        assert!(taskband_reg_is_safe(&utf16(good)));
+        let evil = format!("{good}[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n\"x\"=\"calc.exe\"\r\n");
+        assert!(!taskband_reg_is_safe(&utf16(&evil)));
+        assert!(!taskband_reg_is_safe(&utf16("[-HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband]")));
+        assert!(!taskband_reg_is_safe(&utf16("[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TaskbandX]")));
+        assert!(!taskband_reg_is_safe(b""));
+    }
+
+    #[test]
+    fn network_drives_from_backup_are_checked() {
+        let d = |l: &str, p: &str| valid_drive(&NetworkDrive { letter: l.into(), remote_path: p.into() });
+        assert_eq!(d("z", r"\\nas\Public"), Some('Z'));
+        assert_eq!(d("Z:", r"\\nas\Public\Sous"), Some('Z'));
+        assert_eq!(d("Z", "/delete"), None);
+        assert_eq!(d("1", r"\\nas\x"), None);
+        assert_eq!(d("Z", r"\\nas"), None);
+        assert_eq!(d("Z", r"\\nas\x /user:moi"), None);
     }
 
     #[test]

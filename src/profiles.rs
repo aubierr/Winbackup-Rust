@@ -40,15 +40,16 @@ pub fn all_profiles() -> Vec<Profile> {
     ]
 }
 
-/// Processus (noms d'exécutable en minuscules, sans `.exe`) actuellement en cours.
-fn running_processes() -> std::collections::HashSet<String> {
+/// Processus en cours : (nom d'exécutable en minuscules sans `.exe`, identifiant, session Windows).
+fn processes() -> Vec<(String, u32, u32)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let mut set = std::collections::HashSet::new();
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut v = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return set;
+            return v;
         }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -56,24 +57,38 @@ fn running_processes() -> std::collections::HashSet<String> {
         while ok != 0 {
             let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
             let name = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
-            set.insert(name.strip_suffix(".exe").unwrap_or(&name).to_string());
+            let mut session = u32::MAX;
+            ProcessIdToSessionId(e.th32ProcessID, &mut session);
+            v.push((name.strip_suffix(".exe").unwrap_or(&name).to_string(), e.th32ProcessID, session));
             ok = Process32NextW(snap, &mut e);
         }
         CloseHandle(snap);
     }
-    set
+    v
 }
 
+fn current_session() -> u32 {
+    let mut s = u32::MAX;
+    unsafe { windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut s) };
+    s
+}
+
+/// Application ouverte, par n'importe quel utilisateur du poste (une mise à jour échouerait).
 pub fn is_running(process: &str) -> bool {
-    !process.is_empty() && running_processes().contains(&process.to_lowercase())
+    let p = process.to_lowercase();
+    !process.is_empty() && processes().iter().any(|(n, _, _)| *n == p)
 }
 
-fn taskkill(names: &[String], force: bool) {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new("taskkill");
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    for n in names {
-        cmd.arg("/IM").arg(format!("{n}.exe"));
+/// Processus de la session de l'utilisateur (sur un serveur à plusieurs sessions, ceux des autres ne sont pas touchés).
+fn own_processes(wanted: &[String]) -> Vec<(String, u32)> {
+    let me = current_session();
+    processes().into_iter().filter(|(n, _, s)| *s == me && wanted.contains(n)).map(|(n, pid, _)| (n, pid)).collect()
+}
+
+fn taskkill(pids: &[u32], force: bool) {
+    let mut cmd = crate::util::command("taskkill");
+    for p in pids {
+        cmd.arg("/PID").arg(p.to_string());
     }
     if force {
         cmd.arg("/F");
@@ -81,22 +96,24 @@ fn taskkill(names: &[String], force: bool) {
     let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
-/// Ferme les applications : d'abord proprement (le navigateur enregistre cookies, session, bases),
+/// Ferme les applications de cette session : d'abord proprement (le navigateur enregistre cookies, session, bases),
 /// puis de force celles qui restent après 6 s. Retourne les applications qui tournaient.
 pub fn close_processes(names: &[&str]) -> Vec<String> {
     let wanted: Vec<String> = names.iter().filter(|n| !n.is_empty()).map(|n| n.to_lowercase()).collect();
-    let running = running_processes();
-    let open: Vec<String> = wanted.iter().filter(|n| running.contains(*n)).cloned().collect();
-    if open.is_empty() {
+    let found = own_processes(&wanted);
+    if found.is_empty() {
         return Vec::new();
     }
-    taskkill(&open, false);
+    let mut open: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
+    open.sort();
+    open.dedup();
+    taskkill(&found.iter().map(|(_, p)| *p).collect::<Vec<_>>(), false);
     let start = std::time::Instant::now();
-    let mut left = open.clone();
+    let mut left: Vec<u32> = found.iter().map(|(_, p)| *p).collect();
     while start.elapsed() < std::time::Duration::from_secs(6) {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let now = running_processes();
-        left.retain(|n| now.contains(n));
+        let now: Vec<u32> = own_processes(&wanted).into_iter().map(|(_, p)| p).collect();
+        left.retain(|p| now.contains(p));
         if left.is_empty() {
             break;
         }
@@ -129,15 +146,9 @@ pub fn password_reminder(selected: &[Profile]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Les mots de passe enregistrés dans ces navigateurs ne seront PAS repris sur le nouveau poste (ils sont chiffrés avec votre compte Windows).
-
-Exportez-les avant de continuer (Paramètres > Gestionnaire de mots de passe > Exporter), ou activez la synchronisation du navigateur :
-
-{}",
-        lines.join(
-            "
-"
-        )
+        "Les mots de passe enregistrés dans ces navigateurs ne seront PAS repris sur le nouveau poste (ils sont chiffrés avec votre compte Windows).\n\n\
+         Exportez-les avant de continuer (Paramètres > Gestionnaire de mots de passe > Exporter), ou activez la synchronisation du navigateur :\n\n{}",
+        lines.join("\n")
     ))
 }
 
@@ -165,6 +176,8 @@ pub fn merge_local_state(backup_file: &std::path::Path, dest_file: &std::path::P
         }
     }
     let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+    // Le Local State de ce poste est conservé à côté avant d'être remplacé
+    crate::util::copy_aside(dest_file).map_err(|e| format!("copie de côté impossible : {e}"))?;
     std::fs::write(dest_file, json).map_err(|e| e.to_string())
 }
 
@@ -198,8 +211,8 @@ pub fn has_only_encrypted_bookmarks(root: &std::path::Path) -> bool {
     chromium_profile_dirs(root).iter().any(|d| ENCRYPTED_BOOKMARKS.iter().any(|e| d.join(e).is_file() && !d.join(clear_bookmarks_name(e)).is_file()))
 }
 
-/// Après copie depuis un autre poste : retire les favoris chiffrés de la destination lorsque la sauvegarde contient
-/// la version en clair ; le navigateur reprend celle-ci et la rechiffre avec sa propre clé.
+/// Après copie depuis un autre poste : met de côté (renomme, sans supprimer) les favoris chiffrés de la destination
+/// lorsque la sauvegarde contient la version en clair ; le navigateur reprend celle-ci et la rechiffre avec sa clé.
 pub fn adopt_clear_bookmarks(backup: &std::path::Path, dest: &std::path::Path) -> Result<usize, String> {
     let mut n = 0;
     for dir in chromium_profile_dirs(backup) {
@@ -207,7 +220,7 @@ pub fn adopt_clear_bookmarks(backup: &std::path::Path, dest: &std::path::Path) -
         for e in ENCRYPTED_BOOKMARKS {
             let file = dest.join(rel).join(e);
             if dir.join(clear_bookmarks_name(e)).is_file() && file.is_file() {
-                std::fs::remove_file(&file).map_err(|err| format!("{} : {err}", file.display()))?;
+                crate::util::keep_aside(&file).map_err(|err| format!("{} : {err}", file.display()))?;
                 n += 1;
             }
         }
@@ -288,6 +301,23 @@ fn same_path(a: &str, b: &str) -> bool {
 /// adopte le profil restauré, quel que soit son emplacement d'installation.
 pub fn sanitize_profiles_ini(content: &str) -> String {
     let mut sections = parse(content);
+    // Profils à chemin absolu (`IsRelative=0`) : seuls les dossiers de `Profiles\` sont sauvegardés, ce chemin de
+    // l'ancien poste n'existe pas ici. Ramené dans `Profiles/` s'il y pointait, sinon retiré.
+    sections.retain_mut(|sec| {
+        if !is_profile(&sec.name) || sec.get("IsRelative").as_deref() != Some("0") {
+            return true;
+        }
+        let path = sec.get("Path").unwrap_or_default().replace('/', "\\");
+        let mut parts = path.rsplit('\\');
+        match (parts.next(), parts.next()) {
+            (Some(leaf), Some(dir)) if !leaf.is_empty() && dir.eq_ignore_ascii_case("Profiles") => {
+                sec.set("IsRelative", "1");
+                sec.set("Path", &format!("Profiles/{leaf}"));
+                true
+            }
+            _ => false,
+        }
+    });
     let install_default = sections.iter().filter(|s| is_install(&s.name)).filter_map(|s| s.get("Default")).find(|v| !v.trim().is_empty());
     sections.retain(|s| !is_install(&s.name));
 
@@ -369,6 +399,17 @@ mod tests {
     }
 
     #[test]
+    fn absolute_profile_paths_are_rebased_or_dropped() {
+        let ini = "[Profile0]\r\nName=a\r\nIsRelative=0\r\nPath=C:\\Users\\Ancien\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\abc.default\r\n\r\n\
+                   [Profile1]\r\nName=b\r\nIsRelative=0\r\nPath=D:\\Ailleurs\\xyz\r\n";
+        let s = parse(&sanitize_profiles_ini(ini));
+        let p0 = s.iter().find(|x| x.name == "Profile0").unwrap();
+        assert_eq!((p0.get("IsRelative").as_deref(), p0.get("Path").as_deref()), (Some("1"), Some("Profiles/abc.default")));
+        assert!(s.iter().all(|x| x.name != "Profile1"), "profil hors sauvegarde retiré");
+        assert_eq!(p0.get("Default").as_deref(), Some("1"));
+    }
+
+    #[test]
     fn build_from_folders_prefers_default_release() {
         let out = build_profiles_ini(&["aaa.default".into(), "bbb.default-release".into()]).unwrap();
         let s = parse(&out);
@@ -387,6 +428,7 @@ mod tests {
         merge_local_state(&b, &t).unwrap();
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&t).unwrap()).unwrap();
         assert_eq!(v["os_crypt"]["encrypted_key"], "NOUVEAU");
+        assert!(d.join("dest.json.avant_winbackup").exists(), "Local State du poste conservé à côté");
         assert_eq!(v["profile"]["info_cache"]["Default"]["name"], "Moi");
         // destination sans Local State : la clé de l'ancien poste est retirée
         let t2 = d.join("none.json");
@@ -416,6 +458,7 @@ mod tests {
         assert_eq!(adopt_clear_bookmarks(&b, &d).unwrap(), 1);
         // Sans version en clair dans la sauvegarde : ceux du poste ne sont pas touchés
         assert!(!d.join("Default/EncryptedBookmarks2").exists() && d.join("Default/EncryptedAccountBookmarks").exists());
+        assert!(d.join("Default/EncryptedBookmarks2.avant_winbackup").exists(), "mis de côté, pas supprimé");
         std::fs::write(b.join("Default/AccountBookmarks"), "{}").unwrap();
         assert!(!has_only_encrypted_bookmarks(&b));
         let _ = std::fs::remove_dir_all(&base);

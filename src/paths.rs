@@ -156,6 +156,12 @@ pub fn current_location_for(backup_name: &str) -> Option<PathBuf> {
     })
 }
 
+/// Dossier public de ce poste correspondant à un nom de sauvegarde `Public/<dossier>`.
+pub fn current_public_for(backup_name: &str) -> Option<PathBuf> {
+    let leaf = backup_name.strip_prefix("Public/")?;
+    public_folders().into_iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(leaf)))
+}
+
 /// Ramène un chemin `C:\Users\Ancien\...` dans le profil de l'utilisateur actuel.
 pub fn rebase_user_profile(path: &str, current_profile: &str) -> String {
     let norm = path.replace('/', "\\");

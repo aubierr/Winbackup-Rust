@@ -7,7 +7,7 @@ use crate::ops::{self, BackupRequest, Level, Options, Outcome, RestoreRequest, S
 use crate::paths::{self, SystemFolder};
 use crate::profiles::{self, Profile};
 use crate::style;
-use crate::util::{format_duration, format_size};
+use crate::util::{format_duration, format_size, machine_name};
 use eframe::egui::{self, Color32, RichText};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,7 +26,53 @@ enum Msg {
     AppState(&'static str, AppState),
     AppsChecked,
     WifiSaved,
+    /// Destination par défaut, une fois le NAS testé (jusqu'à 2 s, hors du fil de l'interface)
+    DefaultDest(String),
+    SourceChecked(Box<SourceCheck>),
     Done(Box<Outcome>),
+}
+
+/// Ce qu'on sait d'un dossier de sauvegarde (lu en arrière-plan : un NAS éteint ne doit pas figer l'interface).
+struct SourceCheck {
+    source: String,
+    info: String,
+    machine: Option<String>,
+    saved_apps: Vec<(&'static str, &'static str, Option<String>)>,
+    wifi: bool,
+    drives: bool,
+}
+
+fn inspect_source(source: &str) -> SourceCheck {
+    let root = PathBuf::from(source.trim());
+    let given = !source.trim().is_empty();
+    let manifest =
+        std::fs::read_to_string(root.join(ops::MANIFEST_FILE)).ok().and_then(|s| serde_json::from_str::<ops::Manifest>(s.trim_start_matches('\u{feff}')).ok());
+    let info = if !given {
+        String::new()
+    } else if !root.is_dir() {
+        "Dossier introuvable".into()
+    } else {
+        match &manifest {
+            Some(m) => format!(
+                "Sauvegarde du {} — poste {} — utilisateur {} — {} dossier(s){}",
+                m.date,
+                m.machine,
+                m.user,
+                m.folders.len(),
+                if m.incomplete { " — ⚠ incomplète (interrompue ou avec des erreurs)" } else { "" }
+            ),
+            None if root.join(ops::MAPPINGS_FILE).exists() => "Sauvegarde WinBackup (ancienne version, sans manifeste)".into(),
+            None => "⚠ Ce dossier ne ressemble pas à une sauvegarde WinBackup".into(),
+        }
+    };
+    SourceCheck {
+        source: source.to_string(),
+        info,
+        machine: manifest.map(|m| m.machine).filter(|m| !m.is_empty()),
+        saved_apps: if given { appver::saved_apps(&root) } else { Vec::new() },
+        wifi: given && crate::extras::backup_has_wifi(&root),
+        drives: given && !crate::extras::load_network_drives(&root).is_empty(),
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -46,9 +92,18 @@ struct App {
     options: Options,
     restore_options: Options,
     dest: String,
+    /// Destination pas encore modifiée par l'utilisateur : remplacée par celle du NAS s'il répond
+    dest_auto: bool,
+    /// Wi-Fi pas encore touché par l'utilisateur : activé si le poste a des réseaux enregistrés
+    wifi_auto: bool,
     source: String,
     source_info: String,
+    source_machine: Option<String>,
     source_checked: String,
+    /// Contrôle de la sauvegarde choisie en cours (arrière-plan)
+    source_pending: bool,
+    /// Dernière saisie du chemin : le contrôle attend la fin de la frappe
+    source_edited: Option<Instant>,
     /// Sauvegarde dont les valeurs par défaut sont appliquées
     source_defaults: String,
     apps: HashMap<&'static str, AppState>,
@@ -198,9 +253,15 @@ impl App {
         let restore_options = Options { verify: settings.verify_after_copy, wifi: false, resolution: true, taskbar: true, ..Options::default() };
         // Wi-Fi : activé plus tard si le poste en a d'enregistrés (netsh, en arrière-plan)
         let options = Options { network_drives: !crate::extras::read_network_drives().is_empty(), ..restore_options.clone() };
-        let default_dest = default_backup_root(&settings).display().to_string();
+        // Destination locale d'abord ; celle du NAS la remplace dès qu'il a répondu (test en arrière-plan)
+        let default_dest = PathBuf::from(&settings.default_local_path).join(machine_name()).display().to_string();
         let mut app = App {
             dest: default_dest.clone(),
+            dest_auto: true,
+            wifi_auto: true,
+            source_machine: None,
+            source_pending: false,
+            source_edited: None,
             settings,
             tab: Tab::Backup,
             folders: paths::default_system_folders(),
@@ -235,6 +296,11 @@ impl App {
         };
         app.search_backups(&cc.egui_ctx);
         app.check_apps(&cc.egui_ctx);
+        let (tx, ctx, settings) = (app.tx.clone(), cc.egui_ctx.clone(), app.settings.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::DefaultDest(default_backup_root(&settings).display().to_string()));
+            ctx.request_repaint();
+        });
         let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
         std::thread::spawn(move || {
             if crate::extras::has_wifi_profiles() {
@@ -299,7 +365,7 @@ impl App {
     }
 
     fn start_backup(&mut self, ctx: &egui::Context) {
-        let req = BackupRequest {
+        let mut req = BackupRequest {
             dest: PathBuf::from(self.dest.trim()),
             folders: self.folders.iter().filter(|f| f.selected && f.available()).cloned().collect(),
             custom: self.custom.clone(),
@@ -314,17 +380,39 @@ impl App {
         if let Some(msg) = profiles::password_reminder(&req.profiles) {
             let answer = rfd::MessageDialog::new()
                 .set_title("Mots de passe des navigateurs")
-                .set_description(format!(
-                    "{msg}
-
-Continuer la sauvegarde ?"
-                ))
+                .set_description(format!("{msg}\n\nContinuer la sauvegarde ?"))
                 .set_level(rfd::MessageLevel::Warning)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             if answer != rfd::MessageDialogResult::Yes {
                 self.push_log(Level::Warn, "Sauvegarde annulée : exportez d'abord les mots de passe des navigateurs".into());
                 return;
+            }
+        }
+        // Les mots de passe Wi-Fi sont écrits en clair : à confirmer, la destination est souvent un partage
+        if req.options.wifi {
+            let shared_dir = if crate::util::is_remote(&req.dest) { " (dossier réseau : vérifiez qui peut y accéder)" } else { "" };
+            let answer = rfd::MessageDialog::new()
+                .set_title("Réseaux Wi-Fi")
+                .set_description(format!(
+                    "Les mots de passe Wi-Fi seront enregistrés EN CLAIR dans :\n{}{shared_dir}\n\n\
+                     Toute personne qui a accès à ce dossier pourra les lire.\n\n\
+                     Oui : inclure les réseaux Wi-Fi\nNon : sauvegarder sans le Wi-Fi\nAnnuler : ne rien sauvegarder",
+                    req.dest.display()
+                ))
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::YesNoCancel)
+                .show();
+            match answer {
+                rfd::MessageDialogResult::Yes => {}
+                rfd::MessageDialogResult::No => {
+                    req.options.wifi = false;
+                    self.push_log(Level::Info, "Réseaux Wi-Fi exclus de cette sauvegarde".into());
+                }
+                _ => {
+                    self.push_log(Level::Warn, "Sauvegarde annulée".into());
+                    return;
+                }
             }
         }
         self.begin("Sauvegarde");
@@ -342,9 +430,36 @@ Continuer la sauvegarde ?"
         });
     }
 
+    /// Sauvegarde choisie contrôlée (valeurs par défaut appliquées) : la restauration peut être lancée.
+    fn restore_ready(&self) -> bool {
+        !self.source.trim().is_empty() && self.source_checked == self.source && !self.source_pending
+    }
+
     fn start_restore(&mut self, ctx: &egui::Context) {
-        // Raccourci clavier depuis un autre onglet : valeurs par défaut de cette sauvegarde
-        self.check_source();
+        if !self.restore_ready() {
+            self.push_log(Level::Warn, "Sauvegarde en cours de vérification : relancez la restauration dans un instant".into());
+            return;
+        }
+        // Restaurer remplace des fichiers de ce poste : toujours confirmé, avec la sauvegarde concernée
+        let me = machine_name();
+        let other = self.source_machine.as_ref().filter(|m| !m.eq_ignore_ascii_case(&me));
+        let answer = rfd::MessageDialog::new()
+            .set_title("Restauration")
+            .set_description(format!(
+                "Restaurer sur ce poste ({me}) :\n{}\n{}\n\n{}\
+                 Les fichiers modifiés sur ce poste depuis la sauvegarde sont conservés ; les autres sont remplacés \
+                 par ceux de la sauvegarde.\n\nContinuer ?",
+                self.source.trim(),
+                self.source_info,
+                other.map(|m| format!("⚠ Cette sauvegarde vient d'un autre poste ({m}).\n\n")).unwrap_or_default()
+            ))
+            .set_level(if other.is_some() { rfd::MessageLevel::Warning } else { rfd::MessageLevel::Info })
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            self.push_log(Level::Info, "Restauration annulée".into());
+            return;
+        }
         let req = RestoreRequest { source: PathBuf::from(self.source.trim()), options: self.restore_options.clone(), restore_profiles: self.restore_profiles };
         self.begin("Restauration");
         self.push_log(Level::Info, format!("Restauration depuis {}", req.source.display()));
@@ -397,13 +512,43 @@ Continuer la sauvegarde ?"
                 Msg::AppState(n, s) => {
                     self.apps.insert(n, s);
                 }
-                Msg::WifiSaved => self.options.wifi = true,
+                Msg::WifiSaved => {
+                    if self.wifi_auto {
+                        self.options.wifi = true;
+                    }
+                }
+                Msg::DefaultDest(d) => {
+                    if self.dest_auto {
+                        self.dest = d.clone();
+                    }
+                    if self.source_auto && self.found.is_empty() {
+                        self.source = d;
+                    }
+                }
+                Msg::SourceChecked(c) => {
+                    self.source_pending = false;
+                    // Résultat d'un chemin déjà modifié : ignoré, le nouveau sera contrôlé
+                    if c.source == self.source {
+                        if self.source_defaults != c.source {
+                            // Nouvelle sauvegarde choisie : Wi-Fi et lecteurs réseau actifs si elle en contient
+                            self.source_defaults = c.source.clone();
+                            self.restore_options.wifi = c.wifi;
+                            self.restore_options.network_drives = c.drives;
+                        }
+                        self.source_checked = c.source;
+                        self.source_info = c.info;
+                        self.source_machine = c.machine;
+                        self.saved_apps = c.saved_apps;
+                    }
+                }
                 Msg::AppsChecked => self.apps_checking = false,
                 Msg::FoundPart(part) => {
                     self.found.extend(part);
                     ops::sort_found(&mut self.found);
+                    // Choix automatique seulement pour une sauvegarde de ce poste (celle d'un autre se choisit à la main)
                     if self.source_auto {
-                        if let Some(first) = self.found.first() {
+                        let me = machine_name();
+                        if let Some(first) = self.found.first().filter(|b| b.machine.eq_ignore_ascii_case(&me)) {
                             self.source = first.path.display().to_string();
                         }
                     }
@@ -445,7 +590,7 @@ Continuer la sauvegarde ?"
                     if let Some(r) = &o.report {
                         self.push_log(Level::Info, format!("Rapport : {}", r.display()));
                         if o.has_problems() {
-                            let _ = std::process::Command::new("notepad.exe").arg(r).spawn();
+                            let _ = std::process::Command::new(crate::util::program_path("notepad")).arg(r).spawn();
                         }
                     }
                     self.running = None;
@@ -476,34 +621,29 @@ Continuer la sauvegarde ?"
         });
     }
 
-    fn check_source(&mut self) {
-        if self.source_checked == self.source {
+    /// Contrôle en arrière-plan la sauvegarde choisie, une fois la saisie terminée.
+    fn check_source(&mut self, ctx: &egui::Context) {
+        if self.source_checked == self.source || self.source_pending {
             return;
         }
-        self.source_checked = self.source.clone();
-        let root = PathBuf::from(self.source.trim());
-        // Nouvelle sauvegarde choisie : Wi-Fi et lecteurs réseau actifs si elle en contient
-        if self.source_defaults != self.source {
-            self.source_defaults = self.source.clone();
-            let given = !self.source.trim().is_empty();
-            self.restore_options.wifi = given && crate::extras::backup_has_wifi(&root);
-            self.restore_options.network_drives = given && !crate::extras::load_network_drives(&root).is_empty();
-        }
-        self.saved_apps = if self.source.trim().is_empty() { Vec::new() } else { appver::saved_apps(&root) };
-        self.source_info = if self.source.trim().is_empty() {
-            String::new()
-        } else if !root.is_dir() {
-            "Dossier introuvable".into()
-        } else {
-            match std::fs::read_to_string(root.join(ops::MANIFEST_FILE))
-                .ok()
-                .and_then(|s| serde_json::from_str::<ops::Manifest>(s.trim_start_matches('\u{feff}')).ok())
-            {
-                Some(m) => format!("Sauvegarde du {} — poste {} — utilisateur {} — {} dossier(s)", m.date, m.machine, m.user, m.folders.len()),
-                None if root.join(ops::MAPPINGS_FILE).exists() => "Sauvegarde WinBackup (ancienne version, sans manifeste)".into(),
-                None => "⚠ Ce dossier ne ressemble pas à une sauvegarde WinBackup".into(),
+        if let Some(t) = self.source_edited {
+            let wait = Duration::from_millis(400);
+            if t.elapsed() < wait {
+                ctx.request_repaint_after(wait - t.elapsed());
+                return;
             }
-        };
+        }
+        self.source_pending = true;
+        let (tx, ctx, source) = (self.tx.clone(), ctx.clone(), self.source.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::SourceChecked(Box::new(inspect_source(&source))));
+            ctx.request_repaint();
+        });
+    }
+
+    fn source_changed(&mut self, typed: bool) {
+        self.source_auto = false;
+        self.source_edited = typed.then(Instant::now);
     }
 
     fn pick_folder(title: &str) -> Option<PathBuf> {
@@ -513,8 +653,14 @@ Continuer la sauvegarde ?"
     fn set_theme(&mut self, ctx: &egui::Context, dark: bool) {
         self.dark = dark;
         crate::style::set_dark(ctx, dark);
-        self.settings.default_theme = if dark { "Dark" } else { "Light" }.into();
-        self.settings.save();
+        let theme = if dark { "Dark" } else { "Light" };
+        self.settings.default_theme = theme.into();
+        // Seul le thème est enregistré : les réglages modifiés mais pas encore validés ne le sont pas
+        let (mut saved, _) = Settings::load_checked();
+        saved.default_theme = theme.into();
+        if let Err(e) = saved.save() {
+            self.push_log(Level::Warn, format!("Thème non enregistré : {e}"));
+        }
     }
 }
 
@@ -599,17 +745,22 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
 
-        // Raccourcis clavier
-        let (a, s, r, x, t) = ctx.input(|i| {
-            let c = i.modifiers.command;
-            (
-                c && i.key_pressed(egui::Key::A),
-                c && i.key_pressed(egui::Key::S),
-                c && i.key_pressed(egui::Key::R),
-                c && i.key_pressed(egui::Key::X),
-                c && i.key_pressed(egui::Key::T),
-            )
-        });
+        // Raccourcis clavier (pas pendant la saisie : Ctrl+A sélectionne le texte d'un champ)
+        let typing = ctx.egui_wants_keyboard_input();
+        let (a, s, r, x, t) = if typing {
+            (false, false, false, false, false)
+        } else {
+            ctx.input(|i| {
+                let c = i.modifiers.command;
+                (
+                    c && i.key_pressed(egui::Key::A),
+                    c && i.key_pressed(egui::Key::S),
+                    c && i.key_pressed(egui::Key::R),
+                    c && i.key_pressed(egui::Key::X),
+                    c && i.key_pressed(egui::Key::T),
+                )
+            })
+        };
         if t {
             let d = !self.dark;
             self.set_theme(&ctx, d);
@@ -622,7 +773,7 @@ impl eframe::App for App {
                 self.start_analyze(&ctx);
             } else if s {
                 self.start_backup(&ctx);
-            } else if r && !self.source.trim().is_empty() {
+            } else if r && self.tab == Tab::Restore && self.restore_ready() {
                 self.start_restore(&ctx);
             }
         }
@@ -754,7 +905,7 @@ impl App {
                     }
                 }
                 Tab::Restore => {
-                    ui.add_enabled_ui(!self.source.trim().is_empty(), |ui| {
+                    ui.add_enabled_ui(self.restore_ready(), |ui| {
                         if style::primary_button(ui, style::icon::RESTORE, "Restaurer").clicked() {
                             self.start_restore(ctx);
                         }
@@ -772,7 +923,7 @@ impl App {
                 if let Some(o) = &self.last_outcome {
                     if let Some(r) = o.report.clone() {
                         if style::icon_button(ui, style::icon::REPORT, "Rapport").clicked() {
-                            let _ = std::process::Command::new("notepad.exe").arg(r).spawn();
+                            let _ = std::process::Command::new(crate::util::program_path("notepad")).arg(r).spawn();
                         }
                     }
                     if o.complete() {
@@ -882,15 +1033,19 @@ impl App {
 
         style::card_row(ui, dark, style::icon::SAVE, "Destination", |ui| {
             let w = ui.available_width() - 130.0;
-            ui.add(egui::TextEdit::singleline(&mut self.dest).desired_width(w).margin(egui::Margin::symmetric(10, 6)));
+            if ui.add(egui::TextEdit::singleline(&mut self.dest).desired_width(w).margin(egui::Margin::symmetric(10, 6))).changed() {
+                self.dest_auto = false;
+            }
             if style::icon_button(ui, style::icon::FOLDER, "Parcourir").clicked() {
                 if let Some(p) = Self::pick_folder("Dossier de destination") {
                     self.dest = p.display().to_string();
+                    self.dest_auto = false;
                 }
             }
         });
         ui.add_space(GAP);
 
+        let wifi_before = self.options.wifi;
         ui.columns(2, |cols| {
             // Colonne gauche : dossiers
             style::card(&mut cols[0], dark, Some(style::icon::FOLDER), "Dossiers", |ui| {
@@ -1007,6 +1162,9 @@ impl App {
                 );
             });
         });
+        if self.options.wifi != wifi_before {
+            self.wifi_auto = false;
+        }
         ui.add_space(GAP);
         ui.horizontal(|ui| {
             ui.label(style::icon_text(style::icon::WARNING, 13.0).color(style::WARN));
@@ -1030,12 +1188,12 @@ impl App {
             ui.horizontal(|ui| {
                 let w = ui.available_width() - 130.0;
                 if ui.add(egui::TextEdit::singleline(&mut self.source).desired_width(w).margin(egui::Margin::symmetric(10, 6))).changed() {
-                    self.source_auto = false;
+                    self.source_changed(true);
                 }
                 if style::icon_button(ui, style::icon::FOLDER, "Parcourir").clicked() {
                     if let Some(p) = Self::pick_folder("Dossier de la sauvegarde") {
                         self.source = p.display().to_string();
-                        self.source_auto = false;
+                        self.source_changed(false);
                     }
                 }
             });
@@ -1058,7 +1216,7 @@ impl App {
                     });
                     if let Some(c) = chosen {
                         self.source = c;
-                        self.source_auto = false;
+                        self.source_changed(false);
                     }
                 }
                 if self.searching {
@@ -1074,8 +1232,13 @@ impl App {
                     }
                 }
             });
-            self.check_source();
-            if !self.source_info.is_empty() {
+            self.check_source(ctx);
+            if self.source_pending || self.source_checked != self.source {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Vérification de la sauvegarde…").color(pal.weak));
+                });
+            } else if !self.source_info.is_empty() {
                 let warn = self.source_info.starts_with('⚠') || self.source_info.starts_with("Dossier introuvable");
                 ui.label(RichText::new(&self.source_info).color(if warn { style::WARN } else { pal.weak }));
             }
@@ -1138,7 +1301,14 @@ impl App {
         ui.add_space(GAP);
         ui.horizontal(|ui| {
             ui.label(style::icon_text(style::icon::CHECK, 13.0).color(style::OK));
-            ui.label(RichText::new("Aucune suppression sur ce poste : les fichiers existants sont conservés.").size(12.5).color(pal.weak));
+            ui.label(
+                RichText::new(
+                    "Rien n'est supprimé : un fichier modifié sur ce poste depuis la sauvegarde est conservé, \
+                     les fichiers de configuration remplacés sont gardés à côté (.avant_winbackup).",
+                )
+                .size(12.5)
+                .color(pal.weak),
+            );
         });
     }
 
@@ -1174,8 +1344,10 @@ impl App {
         });
         ui.add_space(12.0);
         if style::primary_button(ui, style::icon::SAVE, "Enregistrer les réglages").clicked() {
-            self.settings.save();
-            self.push_log(Level::Info, "Réglages enregistrés (winbackup.json)".into());
+            match self.settings.save() {
+                Ok(()) => self.push_log(Level::Info, "Réglages enregistrés (winbackup.json)".into()),
+                Err(e) => self.push_log(Level::Error, format!("Réglages non enregistrés : {e}")),
+            }
         }
     }
 }

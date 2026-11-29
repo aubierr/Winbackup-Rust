@@ -220,8 +220,21 @@ pub fn walk(
             }
         };
         for entry in rd {
-            let Ok(entry) = entry else { continue };
-            let Ok(ft) = entry.file_type() else { continue };
+            // Une entrée illisible n'est pas ignorée en silence : elle manquerait à la sauvegarde sans trace
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    on_err(format!("Lecture d'un élément de {} impossible : {e}", sdir.display()));
+                    continue;
+                }
+            };
+            let ft = match entry.file_type() {
+                Ok(t) => t,
+                Err(e) => {
+                    on_err(format!("{} : type illisible ({e})", entry.path().display()));
+                    continue;
+                }
+            };
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
             if ft.is_dir() {
@@ -246,7 +259,13 @@ pub fn walk(
                 }
                 stack.push((sub_s, sub_d, depth + 1));
             } else if ft.is_file() {
-                let Ok(md) = entry.metadata() else { continue };
+                let md = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        on_err(format!("{} : attributs illisibles ({e})", entry.path().display()));
+                        continue;
+                    }
+                };
                 let attrs = md.file_attributes();
                 if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || filter.skip_file(&name_s, attrs) {
                     continue;
@@ -329,6 +348,10 @@ fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Res
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
+        // Octets d'une copie partielle déjà comptés : retirés, sinon la progression dépasserait 100 %
+        if ctx.last > 0 {
+            shared.done_bytes.fetch_sub(ctx.last as u64, Relaxed);
+        }
         // 32/33 = fichier ouvert par une autre application : lecture en partage complet
         if matches!(err.raw_os_error(), Some(32) | Some(33)) {
             return copy_shared(src, dst, shared).or(Err(err));
@@ -345,12 +368,25 @@ fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Res
 
 /// Copie de secours pour un fichier ouvert par une autre application (cookies d'un navigateur ouvert…) :
 /// lecture avec partage lecture/écriture/suppression, ce que `CopyFileExW` n'autorise pas.
+/// Écrite dans un fichier temporaire puis renommée : une copie interrompue n'abîme pas la version précédente.
 fn copy_shared(src: &Path, dst: &Path, shared: &Shared) -> std::io::Result<()> {
+    let name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = dst.with_file_name(format!("{name}.winbackup.tmp"));
+    let mut written = 0u64;
+    let res = copy_shared_to(src, &tmp, shared, &mut written).and_then(|()| replace_file(&tmp, dst));
+    if res.is_err() {
+        shared.done_bytes.fetch_sub(written, Relaxed);
+        let _ = std::fs::remove_file(long_path(&tmp));
+    }
+    res
+}
+
+fn copy_shared_to(src: &Path, tmp: &Path, shared: &Shared, written: &mut u64) -> std::io::Result<()> {
     use std::io::{Read, Write};
     use std::os::windows::fs::OpenOptionsExt;
     let mut input = std::fs::OpenOptions::new().read(true).share_mode(7).open(long_path(src))?;
     let modified = input.metadata()?.modified().ok();
-    let mut out = std::fs::File::create(long_path(dst))?;
+    let mut out = std::fs::File::create(long_path(tmp))?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if shared.cancelled() {
@@ -362,11 +398,24 @@ fn copy_shared(src: &Path, dst: &Path, shared: &Shared) -> std::io::Result<()> {
         }
         out.write_all(&buf[..n])?;
         shared.done_bytes.fetch_add(n as u64, Relaxed);
+        *written += n as u64;
     }
     if let Some(m) = modified {
         let _ = out.set_times(std::fs::FileTimes::new().set_modified(m));
     }
     Ok(())
+}
+
+/// Remplace `dst` par `tmp` (destination en lecture seule : l'attribut est retiré).
+fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(long_path(tmp), long_path(dst)) {
+        Err(e) if e.raw_os_error() == Some(5) && dst.exists() => {
+            let d = wide(long_path(dst).as_os_str());
+            unsafe { SetFileAttributesW(d.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+            std::fs::rename(long_path(tmp), long_path(dst))
+        }
+        r => r,
+    }
 }
 
 fn describe(e: &std::io::Error) -> String {
@@ -418,11 +467,23 @@ fn same_content(src: &Path, dst: &Path, shared: &Shared) -> bool {
     }
 }
 
-/// Date + taille identiques à 2 s près ?
-fn same_file(dst: &Path, size: u64, mtime: u64) -> bool {
+/// État de la destination par rapport à la source.
+#[derive(PartialEq, Debug)]
+enum DstState {
+    Missing,
+    /// Date + taille identiques à 2 s près
+    Same,
+    /// Modifiée après la source (fichier changé sur ce poste depuis la sauvegarde)
+    Newer,
+    Different,
+}
+
+fn dst_state(dst: &Path, size: u64, mtime: u64) -> DstState {
     match std::fs::metadata(long_path(dst)) {
-        Ok(m) => m.len() == size && m.last_write_time().abs_diff(mtime) <= TIME_TOLERANCE,
-        Err(_) => false,
+        Ok(m) if m.len() == size && m.last_write_time().abs_diff(mtime) <= TIME_TOLERANCE => DstState::Same,
+        Ok(m) if m.last_write_time() > mtime.saturating_add(TIME_TOLERANCE) => DstState::Newer,
+        Ok(_) => DstState::Different,
+        Err(_) => DstState::Missing,
     }
 }
 
@@ -468,6 +529,14 @@ pub struct Task {
     pub src: PathBuf,
     pub dst: PathBuf,
     pub filter: Arc<Filter>,
+    /// Restauration de dossiers : un fichier modifié sur ce poste après la sauvegarde est conservé, pas écrasé
+    pub keep_newer: bool,
+}
+
+impl Task {
+    pub fn new(label: impl Into<String>, src: PathBuf, dst: PathBuf, filter: Arc<Filter>) -> Self {
+        Task { label: label.into(), src, dst, filter, keep_newer: false }
+    }
 }
 
 #[derive(Default, Clone, Debug)]
@@ -475,6 +544,8 @@ pub struct TaskResult {
     pub label: String,
     pub copied: u64,
     pub skipped: u64,
+    /// Fichiers plus récents à destination, conservés (restauration)
+    pub kept_newer: u64,
     pub failed: u64,
     pub bytes: u64,
     pub source_missing: bool,
@@ -493,10 +564,12 @@ impl TaskResult {
 
 struct TaskState {
     label: String,
+    keep_newer: bool,
     pending: AtomicU64,
     files: AtomicU64,
     copied: AtomicU64,
     skipped: AtomicU64,
+    kept_newer: AtomicU64,
     failed: AtomicU64,
     bytes: AtomicU64,
     missing: AtomicBool,
@@ -556,10 +629,12 @@ pub fn run(tasks: Vec<Task>, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>
         .map(|t| {
             Arc::new(TaskState {
                 label: t.label.clone(),
+                keep_newer: t.keep_newer,
                 pending: AtomicU64::new(0),
                 files: AtomicU64::new(0),
                 copied: AtomicU64::new(0),
                 skipped: AtomicU64::new(0),
+                kept_newer: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
                 missing: AtomicBool::new(false),
@@ -622,6 +697,7 @@ pub fn run(tasks: Vec<Task>, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>
             label: s.label.clone(),
             copied: s.copied.load(Relaxed),
             skipped: s.skipped.load(Relaxed),
+            kept_newer: s.kept_newer.load(Relaxed),
             failed: s.failed.load(Relaxed),
             bytes: s.bytes.load(Relaxed),
             source_missing: s.missing.load(Relaxed),
@@ -666,7 +742,10 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
     }
     match mode {
         Mode::Verify => {
-            if !same_file(&job.dst, job.size, job.mtime) || (opts.verify_content && !same_content(&job.src, &job.dst, shared)) {
+            let state = dst_state(&job.dst, job.size, job.mtime);
+            // Fichier plus récent conservé volontairement : pas un écart
+            let kept = st.keep_newer && state == DstState::Newer;
+            if !kept && (state != DstState::Same || (opts.verify_content && !same_content(&job.src, &job.dst, shared))) {
                 st.mismatch_count.fetch_add(1, Relaxed);
                 let mut v = st.mismatches.lock().unwrap();
                 if v.len() < MAX_LISTED {
@@ -677,8 +756,12 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
             shared.done_bytes.fetch_add(job.size, Relaxed);
         }
         Mode::Copy => {
-            if same_file(&job.dst, job.size, job.mtime) {
+            let state = dst_state(&job.dst, job.size, job.mtime);
+            if state == DstState::Same {
                 st.skipped.fetch_add(1, Relaxed);
+                shared.done_bytes.fetch_add(job.size, Relaxed);
+            } else if st.keep_newer && state == DstState::Newer {
+                st.kept_newer.fetch_add(1, Relaxed);
                 shared.done_bytes.fetch_add(job.size, Relaxed);
             } else {
                 let mut last_err = None;
@@ -754,7 +837,7 @@ mod tests {
         make_src(&src);
         let shared = Arc::new(Shared::default());
         let f = Arc::new(Filter::standard());
-        let mk = |s: &Path, d: &Path| Task { label: "t".into(), src: s.into(), dst: d.into(), filter: f.clone() };
+        let mk = |s: &Path, d: &Path| Task { label: "t".into(), src: s.into(), dst: d.into(), filter: f.clone(), keep_newer: false };
 
         let r = run(vec![mk(&src, &dst)], Mode::Copy, &opts(), &shared);
         assert!(r[0].ok(), "{:?}", r[0].errors);
@@ -784,7 +867,7 @@ mod tests {
         let (src, dst) = (base.join("src"), base.join("dst"));
         make_src(&src);
         let shared = Arc::new(Shared::default());
-        let t = Task { label: "p".into(), src: src.clone(), dst: dst.clone(), filter: Arc::new(Filter::profile()) };
+        let t = Task { label: "p".into(), src: src.clone(), dst: dst.clone(), filter: Arc::new(Filter::profile()), keep_newer: false };
         let r = run(vec![t], Mode::Copy, &opts(), &shared);
         assert_eq!(r[0].copied, 3);
         assert!(!dst.join("Cache").exists());
@@ -799,7 +882,7 @@ mod tests {
         make_src(&src);
         let shared = Arc::new(Shared::default());
         let f = Arc::new(Filter::standard());
-        let mk = |m| (vec![Task { label: "t".into(), src: src.clone(), dst: dst.clone(), filter: f.clone() }], m);
+        let mk = |m| (vec![Task { label: "t".into(), src: src.clone(), dst: dst.clone(), filter: f.clone(), keep_newer: false }], m);
         let (t, m) = mk(Mode::Copy);
         run(t, m, &opts(), &shared);
         fs::remove_file(dst.join("x.txt")).unwrap();
@@ -817,7 +900,7 @@ mod tests {
         make_src(&src);
         let shared = Arc::new(Shared::default());
         let f = Arc::new(Filter::standard());
-        let task = || vec![Task { label: "t".into(), src: src.clone(), dst: dst.clone(), filter: f.clone() }];
+        let task = || vec![Task { label: "t".into(), src: src.clone(), dst: dst.clone(), filter: f.clone(), keep_newer: false }];
         run(task(), Mode::Copy, &opts(), &shared);
         // Même taille, même date, contenu différent : invisible sans relecture
         let target = dst.join("a/y.bin");
@@ -833,10 +916,34 @@ mod tests {
     }
 
     #[test]
+    fn restore_keeps_files_changed_on_this_pc() {
+        let base = tmp("newer");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("doc.txt"), "sauvegarde").unwrap();
+        fs::write(src.join("vieux.txt"), "sauvegarde").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(src.join("doc.txt")).unwrap().set_modified(old).unwrap();
+        // Modifié sur ce poste après la sauvegarde : conservé ; plus ancien que la sauvegarde : remplacé
+        fs::write(dst.join("doc.txt"), "modifié ici").unwrap();
+        fs::write(dst.join("vieux.txt"), "ancien").unwrap();
+        fs::File::options().write(true).open(dst.join("vieux.txt")).unwrap().set_modified(old - Duration::from_secs(3600)).unwrap();
+        let shared = Arc::new(Shared::default());
+        let task = || vec![Task { keep_newer: true, ..Task::new("r", src.clone(), dst.clone(), Arc::new(Filter::standard())) }];
+        let r = run(task(), Mode::Copy, &opts(), &shared);
+        assert_eq!((r[0].copied, r[0].kept_newer), (1, 1));
+        assert_eq!(fs::read_to_string(dst.join("doc.txt")).unwrap(), "modifié ici");
+        assert_eq!(fs::read_to_string(dst.join("vieux.txt")).unwrap(), "sauvegarde");
+        assert_eq!(run(task(), Mode::Verify, &opts(), &shared)[0].mismatch_count, 0, "fichier conservé : pas un écart");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn missing_source_is_reported() {
         let base = tmp("miss");
         let shared = Arc::new(Shared::default());
-        let t = Task { label: "m".into(), src: base.join("nope"), dst: base.join("d"), filter: Arc::new(Filter::standard()) };
+        let t = Task { label: "m".into(), src: base.join("nope"), dst: base.join("d"), filter: Arc::new(Filter::standard()), keep_newer: false };
         let r = run(vec![t], Mode::Copy, &opts(), &shared);
         assert!(r[0].source_missing && !r[0].ok());
         let _ = fs::remove_dir_all(&base);
@@ -845,7 +952,7 @@ mod tests {
     #[test]
     fn overlapping_destinations_are_grouped() {
         let f = Arc::new(Filter::standard());
-        let mk = |d: &str| Task { label: d.into(), src: "C:\\s".into(), dst: d.into(), filter: f.clone() };
+        let mk = |d: &str| Task { label: d.into(), src: "C:\\s".into(), dst: d.into(), filter: f.clone(), keep_newer: false };
         let tasks = vec![mk(r"C:\a"), mk(r"C:\b"), mk(r"C:\a\sub"), mk(r"C:\c")];
         let g = group_overlapping(&tasks);
         assert_eq!(g.len(), 3);
@@ -867,7 +974,7 @@ mod tests {
         fs::write(src.join("Default/History.sqlite-shm"), "x").unwrap();
         fs::write(src.join("Default/lockfile"), "x").unwrap();
         let shared = Arc::new(Shared::default());
-        let t = Task { label: "c".into(), src: src.clone(), dst: dst.clone(), filter: Arc::new(Filter::profile()) };
+        let t = Task { label: "c".into(), src: src.clone(), dst: dst.clone(), filter: Arc::new(Filter::profile()), keep_newer: false };
         let r = run(vec![t], Mode::Copy, &opts(), &shared);
         assert!(r[0].ok());
         assert!(!dst.join(&id).exists(), "composant à la racine exclu");
@@ -892,6 +999,8 @@ mod tests {
         let shared = Shared::default();
         copy_file(&s, &d, 3000, &shared).expect("copie de secours");
         assert_eq!(fs::read(&d).unwrap().len(), 3000);
+        assert_eq!(shared.done_bytes.load(Relaxed), 3000, "octets comptés une seule fois");
+        assert!(!base.join("out.winbackup.tmp").exists());
         drop(holder);
         let _ = fs::remove_dir_all(&base);
     }

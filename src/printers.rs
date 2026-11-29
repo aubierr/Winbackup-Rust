@@ -8,7 +8,7 @@
 //! * USB : Windows les réinstalle tout seul au branchement ;
 //! * imprimantes virtuelles (PDF, XPS, OneNote, Fax) : présentes sur tous les postes, ignorées.
 
-use crate::util::{is_admin, ps_quote, run_hidden, wide};
+use crate::util::{is_admin, ps_quote, run_hidden, run_hidden_timeout, wide};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Graphics::Printing::*;
@@ -53,7 +53,7 @@ enum Kind {
     Other,
 }
 
-fn pwstr(p: *mut u16) -> String {
+pub(crate) fn pwstr(p: *mut u16) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -67,17 +67,26 @@ fn pwstr(p: *mut u16) -> String {
 }
 
 /// Appel en deux temps des API d'énumération du spouleur (taille puis données).
-fn enum_buffer(call: impl Fn(*mut u8, u32, &mut u32, &mut u32) -> i32) -> (Vec<u8>, usize) {
+/// Tampon de `u64` : aligné pour les structures renvoyées (pointeurs). Si la liste grandit entre les deux appels
+/// (imprimante ajoutée), on recommence avec la nouvelle taille au lieu de renvoyer une liste vide.
+pub(crate) fn enum_buffer(call: impl Fn(*mut u8, u32, &mut u32, &mut u32) -> i32) -> (Vec<u64>, usize) {
     let (mut needed, mut returned) = (0u32, 0u32);
     call(std::ptr::null_mut(), 0, &mut needed, &mut returned);
-    if needed == 0 {
-        return (vec![], 0);
+    for _ in 0..4 {
+        if needed == 0 {
+            return (vec![], 0);
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let size = needed;
+        if call(buf.as_mut_ptr() as *mut u8, size, &mut needed, &mut returned) != 0 {
+            return (buf, returned as usize);
+        }
+        // ERROR_INSUFFICIENT_BUFFER : `needed` contient la nouvelle taille
+        if std::io::Error::last_os_error().raw_os_error() != Some(122) || needed <= size {
+            break;
+        }
     }
-    let mut buf = vec![0u8; needed as usize];
-    if call(buf.as_mut_ptr(), needed, &mut needed, &mut returned) == 0 {
-        return (vec![], 0);
-    }
-    (buf, returned as usize)
+    (vec![], 0)
 }
 
 fn default_printer() -> String {
@@ -290,7 +299,36 @@ fn base64(data: &[u8]) -> String {
 
 fn powershell(script: &str) -> std::io::Result<(bool, String)> {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &base64(&utf16)])
+    // L'installation des pilotes peut être longue, mais pas infinie
+    let args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &base64(&utf16)];
+    run_hidden_timeout("powershell", &args, std::time::Duration::from_secs(900))
+}
+
+/// Dossier de pilote lu dans `printers.json` : `Drivers\<paquet>` exactement (pas de `..`, de lecteur ni de sous-dossier).
+fn safe_driver_package(rel: &str) -> bool {
+    let mut parts = rel.split(['\\', '/']);
+    let (Some(first), Some(name), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    first.eq_ignore_ascii_case("Drivers") && !name.is_empty() && name != "." && name != ".." && !name.contains(':')
+}
+
+/// Prépare le paquet de pilote de la sauvegarde pour `pnputil` : copié en local (le fichier installé est celui
+/// qui a été contrôlé, même si le NAS change entre-temps) et catalogues signés valides exigés. Le pilote est
+/// installé avec les droits administrateur : un paquet modifié dans la sauvegarde ne doit pas passer.
+fn local_driver_package(pkg: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> {
+    copy_dir(pkg, tmp).map_err(|e| format!("copie impossible : {e}"))?;
+    let files: Vec<PathBuf> = std::fs::read_dir(tmp).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
+    let ext = |p: &PathBuf, e: &str| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
+    let cats: Vec<&PathBuf> = files.iter().filter(|f| ext(f, "cat")).collect();
+    if cats.is_empty() {
+        return Err("paquet sans catalogue signé".into());
+    }
+    for c in cats {
+        match crate::util::authenticode(c)? {
+            (status, _) if status == "Valid" => {}
+            (status, _) => return Err(format!("signature du catalogue {} invalide ({status})", c.file_name().unwrap_or_default().to_string_lossy())),
+        }
+    }
+    Ok(files.into_iter().filter(|f| ext(f, "inf")).collect())
 }
 
 /// Réinstalle les imprimantes de la sauvegarde. Retourne celles à réinstaller à la main.
@@ -330,19 +368,31 @@ pub fn restore(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
                 if have.contains(&p.driver) || p.driver_package.is_empty() || added.contains(&p.driver_package) {
                     continue;
                 }
-                let pkg = root.join(PRINTERS_DIR).join(&p.driver_package);
-                let infs: Vec<PathBuf> = std::fs::read_dir(&pkg)
-                    .map(|rd| rd.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("inf"))).collect())
-                    .unwrap_or_default();
-                for inf in infs {
-                    match run_hidden("pnputil", &["/add-driver", &inf.display().to_string()]) {
-                        Ok((true, _)) => log(format!("Pilote « {} » ajouté au magasin de pilotes", p.driver)),
-                        _ => log(format!("Pilote « {} » : ajout refusé par pnputil", p.driver)),
-                    }
-                }
                 added.push(p.driver_package.clone());
+                if !safe_driver_package(&p.driver_package) {
+                    log(format!("Pilote « {} » : emplacement invalide dans la sauvegarde ({}), ignoré", p.driver, p.driver_package));
+                    continue;
+                }
+                let pkg = root.join(PRINTERS_DIR).join(&p.driver_package);
+                let tmp = crate::util::temp_dir("pilote");
+                match local_driver_package(&pkg, &tmp) {
+                    Ok(infs) => {
+                        for inf in infs {
+                            match run_hidden("pnputil", &["/add-driver", &inf.display().to_string()]) {
+                                Ok((true, _)) => log(format!("Pilote « {} » ajouté au magasin de pilotes", p.driver)),
+                                _ => log(format!("Pilote « {} » : ajout refusé par pnputil", p.driver)),
+                            }
+                        }
+                    }
+                    Err(e) => log(format!("Pilote « {} » non installé : {e}", p.driver)),
+                }
+                let _ = std::fs::remove_dir_all(&tmp);
             }
             match powershell(&ip_script(&ip)) {
+                Ok((_, out)) if out.is_empty() => {
+                    log("Imprimantes IP non recréées : PowerShell n'a rien renvoyé".into());
+                    failed.extend(ip.iter().map(|p| p.name.clone()));
+                }
                 Ok((_, out)) => {
                     for (i, p) in ip.iter().enumerate() {
                         let id = i.to_string();
@@ -390,6 +440,21 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn driver_package_paths_are_checked() {
+        assert!(safe_driver_package(r"Drivers\hpcu270u.inf_amd64_3"));
+        assert!(!safe_driver_package(r"Drivers\..\..\x"));
+        assert!(!safe_driver_package(r"C:\Windows"));
+        assert!(!safe_driver_package(r"Drivers\a\b"));
+        assert!(!safe_driver_package("Drivers"));
+    }
+
+    #[test]
+    fn typographic_apostrophe_in_printer_name() {
+        let p = Printer { name: "Imprimante de l’accueil".into(), driver: "HP".into(), port: "IP_1".into(), host: "10.0.0.5".into(), ..Default::default() };
+        assert!(ip_script(&[&p]).contains("'Imprimante de l’’accueil'"));
     }
 
     #[test]

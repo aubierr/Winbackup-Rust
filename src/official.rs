@@ -16,7 +16,7 @@ pub fn curl_args() -> [&'static str; 6] {
 }
 
 pub fn curl_command() -> std::process::Command {
-    let mut c = std::process::Command::new(curl());
+    let mut c = crate::util::command(&curl());
     c.args(curl_args());
     c
 }

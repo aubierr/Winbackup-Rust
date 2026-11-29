@@ -183,9 +183,8 @@ fn winget_available() -> bool {
 
 /// Lance la commande sans fenêtre et attend son code de sortie (annulation et délai respectés).
 fn run_wait(cmd: &mut std::process::Command, shared: &Shared) -> Result<u32, String> {
-    use std::os::windows::process::CommandExt;
     use std::process::Stdio;
-    let mut child = cmd.creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -203,7 +202,7 @@ fn run_wait(cmd: &mut std::process::Command, shared: &Shared) -> Result<u32, Str
 
 /// Met à jour vers `version`, ou vers la dernière publiée.
 fn winget_upgrade(id: &str, version: Option<&str>, shared: &Shared) -> Update {
-    let mut cmd = std::process::Command::new("winget");
+    let mut cmd = crate::util::command("winget");
     cmd.args(["upgrade", "--id", id, "--exact", "--source", "winget", "--silent", "--disable-interactivity"]);
     cmd.args(["--accept-source-agreements", "--accept-package-agreements"]);
     if let Some(v) = version {
@@ -218,18 +217,18 @@ fn winget_upgrade(id: &str, version: Option<&str>, shared: &Shared) -> Update {
     }
 }
 
-/// Signature Authenticode valide et émise par `signer` ?
+/// Signature Authenticode valide et émise par `signer` ? L'organisation (`O=`) doit être exactement celle attendue
+/// (« Mozilla Corporation Fake » contient « Mozilla Corporation » mais n'est pas Mozilla).
 fn signed_by(file: &Path, signer: &str) -> Result<(), String> {
-    let script = format!(
-        "$s = Get-AuthenticodeSignature -LiteralPath {}; \"$($s.Status)|$($s.SignerCertificate.Subject)\"",
-        crate::util::ps_quote(&file.to_string_lossy())
-    );
-    let out = crate::util::run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).map_err(|e| e.to_string())?.1;
-    let (status, subject) = out.trim().split_once('|').unwrap_or((out.trim(), ""));
-    match status {
-        "Valid" if subject.contains(&format!("O={signer}")) || subject.contains(&format!("O=\"{signer}")) => Ok(()),
-        "Valid" => Err(format!("signé par un autre éditeur ({subject})")),
-        s => Err(format!("signature invalide ({s})")),
+    let (status, org) = crate::util::authenticode(file)?;
+    signer_matches(&status, org.as_deref(), signer)
+}
+
+fn signer_matches(status: &str, org: Option<&str>, signer: &str) -> Result<(), String> {
+    match (status, org) {
+        ("Valid", Some(o)) if o == signer => Ok(()),
+        ("Valid", o) => Err(format!("signé par un autre éditeur ({})", o.unwrap_or("inconnu"))),
+        (s, _) => Err(format!("signature invalide ({s})")),
     }
 }
 
@@ -312,10 +311,17 @@ fn direct_install(app: &str, inst: &Installed, version: Option<&str>, shared: &S
             0 => downloaded = true,
             c => return Err(format!("téléchargement impossible (curl, code {c})")),
         }
+        // Gardé ouvert en lecture seule partagée jusqu'à la fin de l'installation : le fichier contrôlé ne peut
+        // plus être modifié ni remplacé (%TEMP% est modifiable par tout programme de l'utilisateur) avant d'être
+        // lancé avec élévation.
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(1 /* FILE_SHARE_READ */).open(&file).map_err(|e| format!("installateur inaccessible : {e}"))?
+        };
         signed_by(&file, i.signer)?;
         let code = if i.msi {
             // /passive : barre de progression seule, mais l'élévation (UAC) reste possible
-            let mut c = std::process::Command::new("msiexec");
+            let mut c = crate::util::command("msiexec");
             c.arg("/i").arg(&file).args(["/passive", "/norestart"]);
             run_wait(&mut c, shared)?
         } else {
@@ -612,6 +618,14 @@ mod tests {
         assert_eq!(pe_machine_of(&b[..0x84]), None);
         assert_eq!(pe_machine_of(b"ZM"), None);
         assert_eq!(pe_machine(&std::env::current_exe().unwrap()), Some(0x8664));
+    }
+
+    #[test]
+    fn signer_must_match_exactly() {
+        assert!(signer_matches("Valid", Some("Mozilla Corporation"), "Mozilla Corporation").is_ok());
+        assert!(signer_matches("Valid", Some("Mozilla Corporation Fake"), "Mozilla Corporation").is_err());
+        assert!(signer_matches("Valid", None, "Mozilla Corporation").is_err());
+        assert!(signer_matches("HashMismatch", Some("Mozilla Corporation"), "Mozilla Corporation").is_err());
     }
 
     #[test]

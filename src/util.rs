@@ -1,7 +1,12 @@
-//! Petits utilitaires : formatage, chemins longs Windows, chaînes UTF-16.
+//! Petits utilitaires : formatage, chemins longs Windows, chaînes UTF-16, commandes externes.
 
-use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Délai par défaut d'une commande externe (netsh, reg, pnputil…) : au-delà, elle est arrêtée.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Taille lisible (même présentation que la version C# : « 1,5 Go »).
 pub fn format_size(bytes: u64) -> String {
@@ -40,12 +45,17 @@ pub fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 /// Chemin au format « verbatim » (`\\?\`) pour dépasser la limite de 260 caractères.
-/// Les chemins relatifs ou déjà préfixés sont laissés tels quels.
+/// Les chemins courts, relatifs, déjà préfixés ou contenant `.`/`..` sont laissés tels quels
+/// (le préfixe `\\?\` désactive la normalisation : `.` et `..` deviendraient des noms).
 pub fn long_path(p: &Path) -> PathBuf {
     let s = p.as_os_str().to_string_lossy();
-    if s.starts_with(r"\\?\") || s.len() < 240 {
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") || s.len() < 240 {
         return p.to_path_buf();
     }
+    if p.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
+        return p.to_path_buf();
+    }
+    let s = s.replace('/', "\\");
     if let Some(rest) = s.strip_prefix(r"\\") {
         return PathBuf::from(format!(r"\\?\UNC\{}", rest));
     }
@@ -61,6 +71,21 @@ pub fn is_network_path(p: &Path) -> bool {
     s.starts_with(r"\\") && !s.starts_with(r"\\?\")
 }
 
+/// Chemin réseau, y compris un lecteur réseau mappé (`Z:`).
+pub fn is_remote(p: &Path) -> bool {
+    if is_network_path(p) {
+        return true;
+    }
+    let s = p.as_os_str().to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        let root = wide(std::ffi::OsStr::new(&format!("{}:\\", b[0] as char)));
+        // DRIVE_REMOTE = 4
+        return unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } == 4;
+    }
+    false
+}
+
 /// Normalise pour comparer : sans `\` final, en minuscules.
 pub fn norm_key(p: &Path) -> String {
     p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
@@ -73,13 +98,41 @@ pub fn overlaps(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(&format!("{b}\\")) || b.starts_with(&format!("{a}\\"))
 }
 
+/// `p` est `dir` ou se trouve dedans.
+pub fn is_within(p: &Path, dir: &Path) -> bool {
+    let (p, d) = (norm_key(p), norm_key(dir));
+    !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
+}
+
+fn format_systemtime(st: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond)
+}
+
 pub fn now_stamp() -> String {
     // Horodatage local sans dépendance externe : on passe par GetLocalTime.
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut st) };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond)
+    format_systemtime(&st)
+}
+
+/// Date locale d'un horodatage, même présentation que `now_stamp`.
+pub fn format_local(t: std::time::SystemTime) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let ticks = d.as_secs() * 10_000_000 + d.subsec_nanos() as u64 / 100 + 116_444_736_000_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut local = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        if FileTimeToLocalFileTime(&ft, &mut local) == 0 || FileTimeToSystemTime(&local, &mut st) == 0 {
+            return None;
+        }
+    }
+    Some(format_systemtime(&st))
 }
 
 pub fn machine_name() -> String {
@@ -96,13 +149,86 @@ pub fn is_admin() -> bool {
     *ADMIN.get_or_init(|| unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 })
 }
 
-/// Lance une commande sans fenêtre et renvoie (réussite, sortie standard + erreur).
-pub fn run_hidden(program: &str, args: &[&str]) -> std::io::Result<(bool, String)> {
+fn system_root() -> PathBuf {
+    std::env::var_os("SystemRoot").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// Chemin complet des outils Windows : appelés par leur seul nom, Windows chercherait d'abord dans le dossier
+/// de winbackup.exe (un `powershell.exe` déposé à côté serait exécuté, éventuellement en administrateur).
+pub fn program_path(name: &str) -> PathBuf {
+    let p = Path::new(name);
+    if p.is_absolute() || p.components().count() > 1 {
+        return p.to_path_buf();
+    }
+    let lower = name.to_lowercase();
+    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let root = system_root();
+    match base {
+        "explorer" => root.join("explorer.exe"),
+        "powershell" => root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        // Alias d'exécution installé par le Programme d'installation d'application
+        "winget" => crate::paths::local_app_data().join(r"Microsoft\WindowsApps\winget.exe"),
+        "netsh" | "reg" | "taskkill" | "pnputil" | "net" | "msiexec" | "notepad" | "curl" | "ping" => root.join("System32").join(format!("{base}.exe")),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Commande sans fenêtre, outil Windows appelé par son chemin complet.
+pub fn command(program: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(program).args(args).creation_flags(0x0800_0000).stdin(std::process::Stdio::null()).output()?;
-    let mut text = decode_console(&out.stdout);
-    text.push_str(&decode_console(&out.stderr));
-    Ok((out.status.success(), text))
+    let mut c = std::process::Command::new(program_path(program));
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+/// Lance une commande sans fenêtre et renvoie (réussite, sortie standard + erreur) ; arrêtée après `COMMAND_TIMEOUT`.
+pub fn run_hidden(program: &str, args: &[&str]) -> std::io::Result<(bool, String)> {
+    run_hidden_timeout(program, args, COMMAND_TIMEOUT)
+}
+
+/// Comme `run_hidden`, avec un délai choisi : une commande bloquée ne fige pas la sauvegarde.
+pub fn run_hidden_timeout(program: &str, args: &[&str], timeout: Duration) -> std::io::Result<(bool, String)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = command(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pipes: [Option<Box<dyn Read + Send>>; 2] =
+        [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)];
+    for (i, pipe) in pipes.into_iter().enumerate() {
+        if let Some(mut pipe) = pipe {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut b = Vec::new();
+                let _ = pipe.read_to_end(&mut b);
+                let _ = tx.send((i, b));
+            });
+        }
+    }
+    drop(tx);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break Some(s);
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Un sous-processus peut garder les sorties ouvertes : on n'attend pas indéfiniment leur fermeture
+    let mut out = [Vec::new(), Vec::new()];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Ok((i, b)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        out[i] = b;
+    }
+    let Some(status) = status else {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{program} : délai de {} s dépassé", timeout.as_secs())));
+    };
+    let mut text = decode_console(&out[0]);
+    text.push_str(&decode_console(&out[1]));
+    Ok((status.success(), text))
 }
 
 /// Sortie console : UTF-8 si valide, sinon page de code OEM (850 en français) décodée au mieux.
@@ -149,9 +275,105 @@ pub fn free_space(p: &Path) -> Option<u64> {
     None
 }
 
-/// Chaîne entre apostrophes pour PowerShell.
+/// Chaîne entre apostrophes pour PowerShell. PowerShell reconnaît aussi les apostrophes typographiques
+/// (‘ ’ ‚ ‛) comme délimiteurs : chacune est doublée, sinon « l’accueil » terminerait la chaîne.
 pub fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// Valeur d'un attribut (`O`, `CN`…) d'un nom distinctif X.500 (`CN=X, O="A, B", C=FR`).
+pub fn dn_value(dn: &str, key: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let (mut cur, mut quoted) = (String::new(), false);
+    for c in dn.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            ',' | '+' if !quoted => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts.iter().find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case(key) {
+            return None;
+        }
+        let v = v.trim();
+        Some(match v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            Some(inner) => inner.replace("\"\"", "\""),
+            None => v.to_string(),
+        })
+    })
+}
+
+/// Signature Authenticode d'un fichier : (état, organisation `O=` du signataire).
+pub fn authenticode(file: &Path) -> Result<(String, Option<String>), String> {
+    let script = format!("$s = Get-AuthenticodeSignature -LiteralPath {}; \"$($s.Status)|$($s.SignerCertificate.Subject)\"", ps_quote(&file.to_string_lossy()));
+    let out = run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).map_err(|e| e.to_string())?.1;
+    let (status, subject) = out.trim().split_once('|').unwrap_or((out.trim(), ""));
+    Ok((status.trim().to_string(), dn_value(subject, "O")))
+}
+
+/// Premier nom libre pour mettre un fichier de côté : `nom.avant_winbackup`, puis `nom.avant_winbackup.2`…
+pub fn aside_path(p: &Path) -> PathBuf {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    (1..)
+        .map(|i| p.with_file_name(if i == 1 { format!("{name}.avant_winbackup") } else { format!("{name}.avant_winbackup.{i}") }))
+        .find(|c| !c.exists())
+        .unwrap()
+}
+
+/// Met un fichier existant de côté (renommé) au lieu de le supprimer ; rien si absent.
+pub fn keep_aside(p: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !p.exists() {
+        return Ok(None);
+    }
+    let to = aside_path(p);
+    std::fs::rename(p, &to)?;
+    Ok(Some(to))
+}
+
+/// Copie de côté d'un fichier existant avant de le réécrire ; rien si absent.
+pub fn copy_aside(p: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !p.is_file() {
+        return Ok(None);
+    }
+    let to = aside_path(p);
+    std::fs::copy(p, &to)?;
+    Ok(Some(to))
+}
+
+/// Noms longs (`PROGRA~1` → `Program Files`) pour la partie du chemin qui existe.
+pub fn expand_short_names(p: &Path) -> PathBuf {
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let mut existing = p;
+    let mut rest: Vec<OsString> = Vec::new();
+    while !existing.exists() {
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(n)) => {
+                rest.push(n.to_os_string());
+                existing = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+    let w = wide(existing.as_os_str());
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let base = if n == 0 || n >= buf.len() { existing.to_path_buf() } else { PathBuf::from(OsString::from_wide(&buf[..n])) };
+    rest.iter().rev().fold(base, |acc, n| acc.join(n))
 }
 
 /// Dossier temporaire propre à WinBackup (supprimé par l'appelant).
@@ -172,4 +394,87 @@ pub fn short_path(p: &Path) -> PathBuf {
         return p.to_path_buf();
     }
     PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_quotes_typographic_apostrophes() {
+        assert_eq!(ps_quote("L'accueil"), "'L''accueil'");
+        assert_eq!(ps_quote("de l’accueil"), "'de l’’accueil'");
+        assert_eq!(ps_quote("x‘y‚z‛"), "'x‘‘y‚‚z‛‛'");
+    }
+
+    #[test]
+    fn powershell_quoting_survives_injection() {
+        // Exécuté réellement : le texte doit ressortir tel quel, sans exécuter la commande glissée dedans
+        let evil = "a’; Write-Output PIRATE; ’b";
+        let (ok, out) = run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &format!("Write-Output {}", ps_quote(evil))]).unwrap();
+        assert!(ok, "{out}");
+        assert_eq!(out.lines().filter(|l| l.trim() == "PIRATE").count(), 0, "{out}");
+    }
+
+    #[test]
+    fn distinguished_names() {
+        let s = r#"CN=Mozilla Corporation, O=Mozilla Corporation, L=San Francisco, C=US"#;
+        assert_eq!(dn_value(s, "O").as_deref(), Some("Mozilla Corporation"));
+        assert_eq!(dn_value(r#"CN=x, O="Google, LLC", C=US"#, "o").as_deref(), Some("Google, LLC"));
+        assert_ne!(dn_value("CN=x, O=Mozilla Corporation Fake", "O").as_deref(), Some("Mozilla Corporation"));
+        assert_eq!(dn_value("CN=x", "O"), None);
+    }
+
+    #[test]
+    fn long_paths() {
+        let long = format!(r"C:\{}", "a\\".repeat(130));
+        assert!(long_path(Path::new(&long)).to_string_lossy().starts_with(r"\\?\C:\"));
+        let slashes = long.replace('\\', "/");
+        assert!(!long_path(Path::new(&slashes)).to_string_lossy().contains('/'));
+        let dotdot = format!(r"{long}..\b");
+        assert_eq!(long_path(Path::new(&dotdot)), PathBuf::from(&dotdot));
+        let device = format!(r"\\.\{}", "a".repeat(260));
+        assert_eq!(long_path(Path::new(&device)), PathBuf::from(&device));
+        assert_eq!(long_path(Path::new(r"C:\court")), PathBuf::from(r"C:\court"));
+    }
+
+    #[test]
+    fn commands_time_out() {
+        let t = Instant::now();
+        let r = run_hidden_timeout("ping", &["-n", "30", "127.0.0.1"], Duration::from_millis(500));
+        assert!(r.is_err() && t.elapsed() < Duration::from_secs(10));
+        assert!(run_hidden("ping", &["-n", "1", "127.0.0.1"]).unwrap().0);
+    }
+
+    #[test]
+    fn tools_by_full_path() {
+        assert!(program_path("netsh").is_absolute() && program_path("netsh").ends_with(r"System32\netsh.exe"));
+        assert!(program_path("powershell").is_file());
+        assert_eq!(program_path(r"C:\x\y.exe"), PathBuf::from(r"C:\x\y.exe"));
+    }
+
+    #[test]
+    fn set_aside_never_overwrites() {
+        let d = std::env::temp_dir().join(format!("wb_aside_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("profiles.ini");
+        std::fs::write(&f, "1").unwrap();
+        assert_eq!(keep_aside(&f).unwrap(), Some(d.join("profiles.ini.avant_winbackup")));
+        std::fs::write(&f, "2").unwrap();
+        assert_eq!(copy_aside(&f).unwrap(), Some(d.join("profiles.ini.avant_winbackup.2")));
+        assert_eq!(std::fs::read_to_string(d.join("profiles.ini.avant_winbackup")).unwrap(), "1");
+        assert!(f.exists() && keep_aside(&d.join("absent")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn short_names_are_expanded() {
+        // Noms 8.3 parfois désactivés (serveurs, CI) : rien à vérifier alors
+        if !Path::new(r"C:\PROGRA~1").exists() {
+            return;
+        }
+        let root = expand_short_names(Path::new(r"C:\PROGRA~1\inexistant"));
+        assert!(norm_key(&root).starts_with(r"c:\program files"), "{}", root.display());
+    }
 }

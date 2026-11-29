@@ -92,7 +92,7 @@ fn files(base: &Path, r: &mut Report) {
     r.check("fichiers : sauvegarde complète", out.complete());
     r.check("fichiers : 5 fichiers copiés (cachés/ini/cache exclus)", out.copied_files == 5);
     r.check("fichiers : rapport écrit", dest.join("backup_report.txt").is_file());
-    let name = ops::build_mappings(&[], std::slice::from_ref(&src))[0].backup_name.clone();
+    let name = ops::build_mappings(&[], std::slice::from_ref(&src), &[])[0].backup_name.clone();
     r.check("fichiers : élément caché non sauvegardé", !dest.join(&name).join("cache.hid").exists());
 
     // Nouveau poste : l'ancien contenu a disparu, un fichier propre au nouveau poste existe, un fichier en lecture seule diffère

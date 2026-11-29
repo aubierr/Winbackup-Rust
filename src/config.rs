@@ -65,10 +65,10 @@ impl Settings {
         }
     }
 
-    pub fn save(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(config_path(), json);
-        }
+    /// Erreur renvoyée (exe dans un dossier protégé, clé USB en lecture seule…) plutôt qu'ignorée.
+    pub fn save(&self) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(config_path(), json)
     }
 
     pub fn dark(&self) -> bool {
@@ -105,12 +105,7 @@ mod tests {
 
     #[test]
     fn default_root_has_no_date_and_one_folder_per_machine() {
-        let s = Settings {
-            default_network_path: r"Z:\inexistant
-as"
-            .into(),
-            ..Settings::default()
-        };
+        let s = Settings { default_network_path: r"Z:\inexistant\nas".into(), ..Settings::default() };
         assert_eq!(s.default_local_path, r"C:\Sauv_WinBackup");
         let local = default_backup_root(&s);
         assert_eq!(local, PathBuf::from(r"C:\Sauv_WinBackup").join(crate::util::machine_name()));

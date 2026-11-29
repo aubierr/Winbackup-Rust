@@ -1,4 +1,4 @@
-# WinBackup 3.2 (Rust)
+# WinBackup 3.3 (Rust)
 
 Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste Windows avant son remplacement
 (dossiers utilisateur, navigateurs, messagerie, bureau, lecteurs réseau, imprimantes, programmes).
@@ -11,6 +11,19 @@ Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste 
 
 Mesuré sur ce PC (SSD, 20 cœurs) : **133 000 fichiers / 4,7 Go sauvegardés en 20 s**, vérification complète en 0,5 s,
 seconde sauvegarde (incrémentale) en 1,7 s, analyse des tailles en 1,3 s.
+
+## Sécurité et fiabilité (revue de code)
+
+- **Sauvegarde non digne de confiance** : à la restauration, les chemins lus dans `backup_mappings.json` sont contrôlés
+  (pas de `..`, ni dossier système, ni menu Démarrer / Démarrage), le `Taskband.reg` n'est importé que s'il ne touche que
+  sa clé, les paquets de pilotes doivent avoir un catalogue signé valide, les lecteurs réseau sont vérifiés.
+- **Rien n'est écrasé sans raison** : un fichier modifié sur ce poste depuis la sauvegarde est conservé ; `profiles.ini`,
+  `installs.ini`, `Local State` et les favoris chiffrés remplacés sont gardés à côté (`.avant_winbackup`).
+- **Wi-Fi** : mots de passe en clair, donc confirmation dans l'interface et `--wifi` explicite en console.
+- **Droits administrateur** : l'explorateur n'est plus relancé par WinBackup élevé (le bureau aurait hérité des droits).
+- Sauvegarde interrompue marquée « incomplète » ; noms des dossiers stables d'une sauvegarde à l'autre ; commandes
+  externes arrêtées au bout d'un délai et appelées par leur chemin complet ; applications fermées dans la seule session
+  de l'utilisateur ; signature des installateurs vérifiée sur l'éditeur exact.
 
 ## Nouveautés de la 3.2
 
@@ -30,7 +43,8 @@ Sans argument : interface graphique (Sauvegarde / Restauration / Réglages, thè
 Valeurs par défaut de l'interface : tout est activé, sauf le Wi-Fi et les lecteurs réseau, activés seulement s'il y en a
 (sur le poste pour la sauvegarde, dans la sauvegarde choisie pour la restauration). Les navigateurs et messageries à
 sauvegarder sont à cocher. Aucun choix n'est mémorisé d'un lancement à l'autre. En console, la résolution, les lecteurs
-réseau et les épinglés restent à demander (`--resolution`, `--network-drives`, `--taskbar`).
+réseau, les épinglés et le Wi-Fi (sauvegarde) restent à demander (`--resolution`, `--network-drives`, `--taskbar`, `--wifi`).
+Une option inconnue arrête la commande au lieu d'être ignorée.
 
 Mode console (scripts, poste sans OpenGL) :
 
@@ -38,7 +52,7 @@ Mode console (scripts, poste sans OpenGL) :
 winbackup list
 winbackup analyze [--add DOSSIER]...
 winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,firefox|all] [--no-system] [--no-verify]
-                  [--no-close] [--network-drives] [--resolution] [--no-wifi] [--no-printers] [--taskbar] [--no-update]
+                  [--no-close] [--network-drives] [--resolution] [--wifi] [--no-printers] [--taskbar] [--no-update]
 winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--no-close] [--network-drives] [--resolution]
                   [--no-wifi] [--no-printers] [--taskbar] [--no-update]
 ```
@@ -54,7 +68,8 @@ aussi les anciennes sauvegardes `Sauv_<date>\<poste>`.
   `network_drives.json`, `programs.txt`, `printers.txt`) : **les anciennes sauvegardes se restaurent**.
 - Exclusions : fichiers cachés/système, `desktop.ini`, `thumbs.db`, `*.tmp`, `*.cache` ; pour les profils, caches
   navigateurs, `.ost` Outlook, fichiers de verrou. Jonctions ignorées. Chemins longs (> 260) gérés.
-- Jamais de suppression à la restauration ; un dossier en échec n'arrête pas les autres ; noms uniques dans la sauvegarde ;
+- Jamais de suppression à la restauration (un fichier plus récent sur ce poste est conservé, un fichier de configuration
+  remplacé est gardé en `.avant_winbackup`) ; un dossier en échec n'arrête pas les autres ; noms uniques dans la sauvegarde ;
   restauration dans les dossiers actuels (OneDrive, changement de nom d'utilisateur) ; `profiles.ini` Firefox/Thunderbird adapté.
 - Vérification après copie (source ↔ destination, tolérance 2 s sur les dates), rapport `backup_report.txt` ouvert
   automatiquement en cas de problème.
@@ -68,9 +83,9 @@ aussi les anciennes sauvegardes `Sauv_<date>\<poste>`.
 | Fond d'écran (`_DesktopSettings\`) | Image affichée (copie conservée par Windows si l'original manque), ajustement, couleur | Copié en local puis appliqué à tous les écrans. « Windows à la une » est repris comme image fixe |
 | Icônes du bureau (`_DesktopSettings\`) | Positions, taille, organisation automatique, alignement sur la grille | Mêmes positions si l'écran et la grille sont identiques, sinon calées sur la grille sans chevauchement. Icônes inconnues placées après les autres |
 | Résolution (`_DesktopSettings\`) | Écran principal | Appliquée si l'écran la prend en charge |
-| Wi-Fi (`_WiFi\`) | Profils exportés par `netsh`, **mot de passe en clair dans la sauvegarde** (dossier à protéger) | Réimportés pour l'utilisateur courant |
+| Wi-Fi (`_WiFi\`) | Profils exportés par `netsh`, **mot de passe en clair dans la sauvegarde** (dossier à protéger) : confirmation demandée dans l'interface, `--wifi` en console | Réimportés pour l'utilisateur courant |
 | Imprimantes (`_Printers\`) | Imprimantes partagées (`\serveur\nom`) et IP ; les imprimantes WSD dont l'IPv4 est connue sont converties en IP (port 9100). Le paquet de pilote du fabricant est copié depuis le magasin de pilotes de Windows | Partagées : reconnectées (pilote fourni par le serveur). IP : pilote réinstallé (`pnputil`), port et imprimante recréés, **droits administrateur requis**. Imprimante par défaut reprise. USB : Windows les réinstalle au branchement |
-| Épinglés (`_Taskbar\`, activés par défaut dans l'interface, `--taskbar` en console) | Raccourcis épinglés de la barre des tâches, ordre (registre `Taskband`), menu Démarrer de Windows 11 (`start2.bin`) | Remis en place, explorateur redémarré |
+| Épinglés (`_Taskbar\`, activés par défaut dans l'interface, `--taskbar` en console) | Raccourcis épinglés de la barre des tâches, ordre (registre `Taskband`), menu Démarrer de Windows 11 (`start2.bin`) | Remis en place, explorateur redémarré (WinBackup lancé en administrateur : pris en compte à la prochaine ouverture de session) |
 
 Les imprimantes déjà présentes sur le poste (même nom) ne sont pas touchées. Celles qui n'ont pas pu être réinstallées
 sont listées dans le rapport.

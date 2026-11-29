@@ -22,6 +22,9 @@ pub const REPORT_FILE: &str = "backup_report.txt";
 pub const PROFILES_DIR: &str = "Profiles";
 const RESERVED_NAMES: [&str; 6] = ["Profiles", "Public", extras::DESKTOP_SETTINGS_DIR, extras::WIFI_DIR, extras::TASKBAR_DIR, printers::PRINTERS_DIR];
 const MOZILLA_CONFIG_FILES: [&str; 4] = ["profiles.ini", "profiles.ini.lock", "profiles.ini.salt", "installs.ini"];
+/// Noms canoniques des dossiers système : jamais attribués à un dossier supplémentaire (la restauration
+/// les envoie vers le dossier système de ce poste).
+const SYSTEM_NAMES: [&str; 10] = ["Desktop", "Documents", "Pictures", "Music", "Downloads", "Videos", "Contacts", "Favorites", "OneDrive", "LocalBackup"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -53,13 +56,24 @@ pub struct Manifest {
     pub machine: String,
     pub user: String,
     pub folders: Vec<String>,
+    /// Sauvegarde interrompue ou avec des fichiers non copiés
+    pub incomplete: bool,
 }
 
+fn read_manifest(dir: &Path) -> Option<Manifest> {
+    std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok().and_then(|s| serde_json::from_str::<Manifest>(s.trim_start_matches('\u{feff}')).ok())
+}
+
+fn read_mappings(dir: &Path) -> Option<Result<Vec<PathMapping>, String>> {
+    let s = std::fs::read_to_string(dir.join(MAPPINGS_FILE)).ok()?;
+    Some(serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| e.to_string()))
+}
+
+/// `taken` : noms déjà pris, en minuscules.
 fn unique_name(base: &str, taken: &HashSet<String>) -> String {
-    let lower = |s: &str| s.to_lowercase();
     let mut name = base.to_string();
     let mut n = 2;
-    while taken.iter().any(|t| lower(t) == lower(&name)) {
+    while taken.contains(&name.to_lowercase()) {
         name = format!("{base} ({n})");
         n += 1;
     }
@@ -78,14 +92,19 @@ fn leaf_name(p: &Path) -> String {
 }
 
 /// Un nom unique par dossier dans la sauvegarde (deux « Documents » ne se mélangent pas).
-pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf]) -> Vec<PathMapping> {
+/// `previous` : mappings déjà présents dans le dossier de sauvegarde. Un dossier supplémentaire garde son nom
+/// d'une sauvegarde à l'autre, et un nom déjà utilisé n'est jamais réattribué à une autre source (la sauvegarde
+/// incrémentale ne supprime rien : les deux contenus se mélangeraient).
+pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[PathMapping]) -> Vec<PathMapping> {
+    let lower = |s: &str| s.to_lowercase();
     let mut maps: Vec<PathMapping> = Vec::new();
-    let mut taken: HashSet<String> = RESERVED_NAMES.iter().map(|s| s.to_string()).collect();
+    let mut taken: HashSet<String> = RESERVED_NAMES.iter().chain(SYSTEM_NAMES.iter()).map(|s| lower(s)).collect();
+    taken.extend(previous.iter().map(|m| lower(&m.backup_name)));
     let mut covered: HashSet<String> = HashSet::new();
     for f in folders {
         let p = f.path.to_string_lossy().to_string();
         covered.insert(crate::util::norm_key(&f.path));
-        taken.insert(f.name.split('/').next().unwrap_or(&f.name).to_string());
+        taken.insert(lower(f.name.split('/').next().unwrap_or(&f.name)));
         maps.push(PathMapping {
             source_path: p.clone(),
             backup_name: f.name.clone(),
@@ -95,20 +114,45 @@ pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf]) -> Vec<PathM
         });
     }
     for c in custom {
-        if !covered.insert(crate::util::norm_key(c)) {
+        let key = crate::util::norm_key(c);
+        if !covered.insert(key.clone()) {
             continue;
         }
-        let name = unique_name(&leaf_name(c), &taken);
-        taken.insert(name.clone());
+        let reused = previous
+            .iter()
+            .find(|m| {
+                !m.is_system_folder
+                    && !m.is_public_folder
+                    && crate::util::norm_key(Path::new(&m.source_path)) == key
+                    && safe_backup_name(&m.backup_name)
+                    && !SYSTEM_NAMES.iter().any(|n| n.eq_ignore_ascii_case(&m.backup_name))
+                    && !maps.iter().any(|x| x.backup_name.eq_ignore_ascii_case(&m.backup_name))
+            })
+            .map(|m| m.backup_name.clone());
+        let name = reused.unwrap_or_else(|| unique_name(&leaf_name(c), &taken));
+        taken.insert(lower(&name));
         let p = c.to_string_lossy().to_string();
         maps.push(PathMapping { source_path: p.clone(), backup_name: name, restore_path: p, is_system_folder: false, is_public_folder: false });
     }
     maps
 }
 
+/// Nom de dossier lu dans une sauvegarde : relatif, sans `..` ni lecteur (sinon la restauration lirait ailleurs).
+fn safe_backup_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split(['/', '\\']).all(|c| {
+            !c.trim().is_empty() && c != "." && c != ".." && !c.chars().any(|ch| matches!(ch, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (ch as u32) < 32)
+        })
+}
+
 fn resolve_restore_path(m: &PathMapping) -> PathBuf {
     if m.is_system_folder {
         if let Some(p) = paths::current_location_for(&m.backup_name) {
+            return p;
+        }
+    }
+    if m.is_public_folder {
+        if let Some(p) = paths::current_public_for(&m.backup_name) {
             return p;
         }
     }
@@ -126,28 +170,69 @@ fn filter_for(m: &PathMapping) -> Arc<Filter> {
 
 // ───────────────────────── Validation ─────────────────────────
 
-pub fn validate_destination(p: &Path) -> Result<(), String> {
+/// Dossiers de Windows et des programmes, sous leurs différentes écritures (variables d'environnement, autre lecteur).
+fn system_dirs() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = [r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)", r"C:\ProgramData"].map(PathBuf::from).to_vec();
+    v.extend(
+        ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+    );
+    v
+}
+
+/// Forme comparable d'un chemin : sans préfixe `\\?\`, noms courts (`PROGRA~1`) développés.
+fn comparable(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    crate::util::expand_short_names(Path::new(&s))
+}
+
+fn check_path(p: &Path, what: &str) -> Result<PathBuf, String> {
     let s = p.to_string_lossy();
     if s.trim().is_empty() {
-        return Err("Chemin de destination vide".into());
+        return Err(format!("Chemin {what} vide"));
     }
-    if s.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 32) {
+    if s.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 32) && !s.starts_with(r"\\?\") {
         return Err("Le chemin contient des caractères interdits".into());
     }
     if !p.is_absolute() {
-        return Err("Le chemin de destination doit être absolu".into());
+        return Err(format!("Le chemin {what} doit être absolu"));
     }
-    let k = crate::util::norm_key(p);
-    for bad in [r"c:\windows", r"c:\program files", r"c:\program files (x86)", r"c:\programdata"] {
-        if k == bad || k.starts_with(&format!("{bad}\\")) {
-            return Err(format!("Destination système refusée : {s}"));
-        }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!("Chemin {what} refusé (contient « .. ») : {s}"));
     }
-    if let Some(ext) = p.extension() {
-        let e = ext.to_string_lossy().to_lowercase();
-        if ["exe", "dll", "bat", "cmd", "com", "scr", "msi", "vbs", "ps1", "sys"].contains(&e.as_str()) {
-            return Err(format!("Extension dangereuse refusée : .{e}"));
-        }
+    let c = comparable(p);
+    if system_dirs().iter().any(|d| crate::util::is_within(&c, d)) {
+        return Err(format!("Dossier système refusé : {s}"));
+    }
+    Ok(c)
+}
+
+pub fn validate_destination(p: &Path) -> Result<(), String> {
+    check_path(p, "de destination")?;
+    if p.is_file() {
+        return Err(format!("La destination est un fichier : {}", p.display()));
+    }
+    Ok(())
+}
+
+/// Destination d'un dossier lue dans `backup_mappings.json`. La sauvegarde peut venir d'un partage accessible à
+/// d'autres : on refuse ce qui permettrait de lancer un programme sur ce poste (dossiers système, Démarrage) ou de
+/// recopier la sauvegarde sur elle-même.
+pub fn validate_restore_target(dst: &Path, src: &Path) -> Result<(), String> {
+    let c = check_path(dst, "de restauration")?;
+    let autostart = [paths::app_data().join(r"Microsoft\Windows\Start Menu"), paths::app_data().join(r"Microsoft\Internet Explorer\Quick Launch")];
+    if autostart.iter().any(|d| crate::util::is_within(&c, d)) {
+        return Err(format!("Restauration refusée dans le menu Démarrer / Démarrage : {}", dst.display()));
+    }
+    if crate::util::overlaps(&c, &comparable(src)) {
+        return Err(format!("Restauration refusée : {} contient la sauvegarde", dst.display()));
     }
     Ok(())
 }
@@ -160,38 +245,33 @@ pub struct FoundBackup {
     pub date: String,
     pub machine: String,
     pub user: String,
+    pub incomplete: bool,
 }
 
 impl FoundBackup {
     pub fn label(&self) -> String {
         let date = self.date.replace('T', " ");
         let date = date.get(..16).unwrap_or(&date);
-        format!("{date} · {} · {} — {}", self.machine, self.user, self.path.display())
+        let state = if self.incomplete { " (incomplète)" } else { "" };
+        format!("{date} · {} · {}{state} — {}", self.machine, self.user, self.path.display())
     }
 }
 
 fn read_backup(dir: &Path) -> Option<FoundBackup> {
     let has_mappings = dir.join(MAPPINGS_FILE).is_file();
-    let manifest = std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok().and_then(|s| serde_json::from_str::<Manifest>(s.trim_start_matches('\u{feff}')).ok());
+    let manifest = read_manifest(dir);
     if manifest.is_none() && !has_mappings {
         return None;
     }
     let m = manifest.unwrap_or_default();
     let date = if m.date.is_empty() {
         // Anciennes sauvegardes sans manifeste : date de modification du fichier de mappings
-        std::fs::metadata(dir.join(MAPPINGS_FILE))
-            .ok()
-            .and_then(|x| x.modified().ok())
-            .map(|t| {
-                let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                format!("{secs:012}") // ordre chronologique ; affichage approximatif
-            })
-            .unwrap_or_default()
+        std::fs::metadata(dir.join(MAPPINGS_FILE)).ok().and_then(|x| x.modified().ok()).and_then(crate::util::format_local).unwrap_or_default()
     } else {
         m.date
     };
     let machine = if m.machine.is_empty() { dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { m.machine };
-    Some(FoundBackup { path: dir.to_path_buf(), date, machine, user: m.user })
+    Some(FoundBackup { path: dir.to_path_buf(), date, machine, user: m.user, incomplete: m.incomplete })
 }
 
 /// Exécute `f` sur chaque élément avec au plus 8 threads (les accès réseau se chevauchent au lieu de s'additionner).
@@ -389,6 +469,8 @@ pub struct Outcome {
     pub errors: usize,
     pub copied_files: u64,
     pub skipped_files: u64,
+    /// Restauration : fichiers plus récents sur ce poste, conservés
+    pub kept_newer: u64,
     pub copied_bytes: u64,
     pub mismatches: u64,
     pub cancelled: bool,
@@ -475,8 +557,19 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         out.summary = format!("Destination invalide : {e}");
         return out;
     }
-    // Sauvegarde neuve : tout sera copié, on peut comparer le volume à l'espace libre
-    let fresh = !req.dest.join(MANIFEST_FILE).exists();
+    // Sauvegarde neuve : tout sera copié, on peut comparer le volume à l'espace libre.
+    // Après une sauvegarde interrompue, une partie est déjà là : simple avertissement.
+    let previous_manifest = read_manifest(&req.dest);
+    let fresh = previous_manifest.is_none();
+    let resumed = previous_manifest.as_ref().is_some_and(|m| m.incomplete);
+    let previous: Vec<PathMapping> = match read_mappings(&req.dest) {
+        Some(Ok(m)) => m,
+        Some(Err(e)) => {
+            log(Level::Warn, format!("{MAPPINGS_FILE} existant illisible ({e}) : noms des dossiers recalculés"));
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
     if let Err(e) = std::fs::create_dir_all(crate::util::long_path(&req.dest)) {
         log(Level::Error, format!("Création de la destination impossible : {e}"));
         out.errors = 1;
@@ -494,7 +587,7 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
     }
 
     // 2. Sources : mappings + filtrage des sources vides
-    let mut mappings = build_mappings(&req.folders, &req.custom);
+    let mut mappings = build_mappings(&req.folders, &req.custom, &previous);
     let mut notes: Vec<(Level, String)> = Vec::new();
     mappings.retain(|m| {
         let p = Path::new(&m.source_path);
@@ -502,6 +595,12 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
             let msg = format!("Source introuvable, ignorée : {}", m.source_path);
             log(Level::Warn, msg.clone());
             notes.push((Level::Warn, msg));
+            return false;
+        }
+        if crate::util::overlaps(&backup_subpath(&req.dest, &m.backup_name), p) {
+            let msg = format!("{} ignoré : la destination est dans la source (copie infinie)", m.backup_name);
+            log(Level::Error, msg.clone());
+            notes.push((Level::Error, msg));
             return false;
         }
         let filt = filter_for(m);
@@ -512,18 +611,26 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         true
     });
 
-    let mut tasks: Vec<Task> = Vec::new();
-    for m in &mappings {
-        let dst = backup_subpath(&req.dest, &m.backup_name);
-        if crate::util::overlaps(&dst, Path::new(&m.source_path)) {
-            let msg = format!("{} ignoré : la destination est dans la source (copie infinie)", m.backup_name);
-            log(Level::Error, msg.clone());
-            notes.push((Level::Error, msg));
-            continue;
-        }
-        tasks.push(Task { label: m.backup_name.clone(), src: PathBuf::from(&m.source_path), dst, filter: filter_for(m) });
-    }
+    let mut tasks: Vec<Task> = mappings
+        .iter()
+        .map(|m| Task::new(m.backup_name.clone(), PathBuf::from(&m.source_path), backup_subpath(&req.dest, &m.backup_name), filter_for(m)))
+        .collect();
     let folder_task_count = tasks.len();
+    // Dossiers des sauvegardes précédentes non repris cette fois : leurs données restent dans la sauvegarde,
+    // ils restent donc restaurables
+    let kept: Vec<PathMapping> = previous
+        .iter()
+        .filter(|p| {
+            let key = crate::util::norm_key(Path::new(&p.source_path));
+            safe_backup_name(&p.backup_name)
+                && !mappings.iter().any(|m| m.backup_name.eq_ignore_ascii_case(&p.backup_name) || crate::util::norm_key(Path::new(&m.source_path)) == key)
+                && backup_subpath(&req.dest, &p.backup_name).is_dir()
+        })
+        .cloned()
+        .collect();
+    for k in &kept {
+        log(Level::Info, format!("{} : copie d'une sauvegarde précédente conservée (restaurable)", k.backup_name));
+    }
     let profiles_root = req.dest.join(PROFILES_DIR);
     let usable_profiles: Vec<&Profile> = req
         .profiles
@@ -556,7 +663,7 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
             log(Level::Warn, m.clone());
             notes.push((Level::Warn, m));
         }
-        tasks.push(Task { label: format!("Profil {}", p.display), src: p.path.clone(), dst: profiles_root.join(p.name), filter: Arc::new(Filter::profile()) });
+        tasks.push(Task::new(format!("Profil {}", p.display), p.path.clone(), profiles_root.join(p.name), Arc::new(Filter::profile())));
     }
 
     // 3. Plan matériel + copie
@@ -566,8 +673,8 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
     let plan_text = describe_plan(&hw, &plan);
     log(Level::Info, format!("Plan de copie : {plan_text}"));
 
-    let verify_specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>)> =
-        tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone())).collect();
+    let verify_specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>, bool)> =
+        tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone(), t.keep_newer)).collect();
     let copy_start = Instant::now();
     let space_note: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let check_space = |total: u64| {
@@ -577,6 +684,17 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         let msg = match crate::util::free_space(&req.dest) {
             Some(free) if fresh && total > free => {
                 format!("Espace insuffisant à destination : {} à copier, {} libres", format_size(total), format_size(free))
+            }
+            Some(free) if resumed && total > free => {
+                log(
+                    Level::Warn,
+                    format!(
+                        "Espace peut-être insuffisant : {} à sauvegarder, {} libres (une partie est déjà copiée par la sauvegarde interrompue)",
+                        format_size(total),
+                        format_size(free)
+                    ),
+                );
+                return;
             }
             Some(free) => {
                 log(Level::Info, format!("Volume à sauvegarder : {} ({} libres à destination)", format_size(total), format_size(free)));
@@ -655,17 +773,30 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
     });
 
     // 6. Mappings + manifeste (avant la vérification : ils font partie de la sauvegarde)
-    if let Err(e) = std::fs::write(req.dest.join(MAPPINGS_FILE), serde_json::to_string_pretty(&mappings).unwrap()) {
+    let all_mappings: Vec<PathMapping> = mappings.iter().chain(kept.iter()).cloned().collect();
+    if let Err(e) = std::fs::write(req.dest.join(MAPPINGS_FILE), serde_json::to_string_pretty(&all_mappings).unwrap()) {
         log(Level::Error, format!("Écriture de {MAPPINGS_FILE} impossible : {e}"));
         out.errors += 1;
     }
+    // Interrompue ou avec des fichiers non copiés : signalée comme incomplète (liste des sauvegardes, restauration)
+    let incomplete = shared.cancelled() || results.iter().any(|r| !r.ok());
     let manifest = Manifest {
         date: now_stamp(),
         machine: machine_name(),
         user: user_name(),
-        folders: results.iter().take(folder_task_count).filter(|r| r.ok() || r.copied + r.skipped > 0).map(|r| r.label.clone()).collect(),
+        folders: results
+            .iter()
+            .take(folder_task_count)
+            .filter(|r| r.ok() || r.copied + r.skipped > 0)
+            .map(|r| r.label.clone())
+            .chain(kept.iter().map(|k| k.backup_name.clone()))
+            .collect(),
+        incomplete,
     };
-    let _ = std::fs::write(req.dest.join(MANIFEST_FILE), serde_json::to_string_pretty(&manifest).unwrap());
+    if let Err(e) = std::fs::write(req.dest.join(MANIFEST_FILE), serde_json::to_string_pretty(&manifest).unwrap()) {
+        log(Level::Error, format!("Écriture de {MANIFEST_FILE} impossible : {e}"));
+        out.errors += 1;
+    }
 
     // 7. Vérification
     let mut verify_results: Vec<TaskResult> = Vec::new();
@@ -674,7 +805,7 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
             .into_iter()
             .zip(results.iter())
             .filter(|(_, r)| !r.source_missing)
-            .map(|((label, src, dst, filter), _)| Task { label, src, dst, filter })
+            .map(|((label, src, dst, filter, keep_newer), _)| Task { label, src, dst, filter, keep_newer })
             .collect();
         shared.reset();
         shared.set_current("Vérification…");
@@ -715,26 +846,32 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     }
 
     // Mappings
-    let mappings: Vec<PathMapping> = match std::fs::read_to_string(root.join(MAPPINGS_FILE)) {
-        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}')).unwrap_or_else(|e| {
+    let mappings: Vec<PathMapping> = match read_mappings(root) {
+        Some(Ok(m)) => m,
+        Some(Err(e)) => {
             let m = format!("{MAPPINGS_FILE} illisible ({e}) : mappings par défaut");
             log(Level::Warn, m.clone());
             notes.push((Level::Warn, m));
-            build_mappings(&paths::default_system_folders(), &[])
-        }),
-        Err(_) => {
+            build_mappings(&paths::default_system_folders(), &[], &[])
+        }
+        None => {
             let m = format!("{MAPPINGS_FILE} absent : mappings par défaut");
             log(Level::Warn, m.clone());
             notes.push((Level::Warn, m));
-            build_mappings(&paths::default_system_folders(), &[])
+            build_mappings(&paths::default_system_folders(), &[], &[])
         }
     };
 
     // Contrôle du manifeste
-    if let Ok(s) = std::fs::read_to_string(root.join(MANIFEST_FILE)) {
-        if let Ok(man) = serde_json::from_str::<Manifest>(s.trim_start_matches('\u{feff}')) {
-            for f in &man.folders {
-                let name = mappings.iter().find(|m| &m.backup_name == f || f.ends_with(&m.backup_name)).map(|m| m.backup_name.clone());
+    if let Some(man) = read_manifest(root) {
+        if man.incomplete {
+            let m = "Sauvegarde incomplète (interrompue ou avec des fichiers non copiés) : certains fichiers peuvent manquer".to_string();
+            log(Level::Warn, m.clone());
+            notes.push((Level::Warn, m));
+        }
+        {
+            for f in man.folders.iter().filter(|f| safe_backup_name(f)) {
+                let name = mappings.iter().find(|m| &m.backup_name == f).map(|m| m.backup_name.clone());
                 let name = name.unwrap_or_else(|| f.clone());
                 if !backup_subpath(root, &name).exists() && !name.starts_with("Profil ") {
                     let m = format!("Dossier « {f} » listé dans le manifeste mais absent de la sauvegarde");
@@ -776,6 +913,13 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
 
     let mut tasks: Vec<Task> = Vec::new();
     for m in &mappings {
+        // Le contenu de la sauvegarde n'est pas digne de confiance (partage réseau accessible à d'autres)
+        if !safe_backup_name(&m.backup_name) {
+            let msg = format!("Nom de dossier invalide dans {MAPPINGS_FILE}, ignoré : {}", m.backup_name);
+            log(Level::Error, msg.clone());
+            notes.push((Level::Error, msg));
+            continue;
+        }
         let src = backup_subpath(root, &m.backup_name);
         if !src.exists() {
             let msg = format!("{} absent de la sauvegarde, ignoré", m.backup_name);
@@ -784,7 +928,14 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
             continue;
         }
         let dst = resolve_restore_path(m);
-        tasks.push(Task { label: m.backup_name.clone(), src, dst, filter: filter_for(m) });
+        if let Err(e) = validate_restore_target(&dst, &src) {
+            let msg = format!("{} non restauré : {e}", m.backup_name);
+            log(Level::Error, msg.clone());
+            notes.push((Level::Error, msg));
+            continue;
+        }
+        // Un fichier modifié sur ce poste depuis la sauvegarde est conservé
+        tasks.push(Task { keep_newer: true, ..Task::new(m.backup_name.clone(), src, dst, filter_for(m)) });
     }
     let mut foreign_key: Vec<Profile> = Vec::new();
     for p in &restore_profiles {
@@ -806,7 +957,7 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
                 }
             }
         }
-        tasks.push(Task { label: format!("Profil {}", p.display), src: profiles_root.join(p.name), dst: p.path.clone(), filter: Arc::new(filter) });
+        tasks.push(Task::new(format!("Profil {}", p.display), profiles_root.join(p.name), p.path.clone(), Arc::new(filter)));
     }
 
     let hw_paths: Vec<&Path> = tasks.iter().map(|t| t.dst.as_path()).chain(std::iter::once(root.as_path())).collect();
@@ -815,7 +966,8 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     let plan_text = describe_plan(&hw, &plan);
     log(Level::Info, format!("Plan de copie : {plan_text}"));
 
-    let specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>)> = tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone())).collect();
+    let specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>, bool)> =
+        tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone(), t.keep_newer)).collect();
     let copy_start = Instant::now();
     let results = timings.measure("Copie", || {
         shared.set_current("Restauration en cours…");
@@ -869,10 +1021,17 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
         };
         if let Some(c) = content {
             let _ = std::fs::create_dir_all(parent);
-            let _ = std::fs::remove_file(parent.join("installs.ini"));
-            let _ = std::fs::remove_file(parent.join("profiles.ini.lock"));
-            match std::fs::write(parent.join("profiles.ini"), c) {
-                Ok(()) => log(Level::Info, format!("profiles.ini restauré et adapté pour {}", p.display)),
+            let ini = parent.join("profiles.ini");
+            // Rien n'est supprimé : l'ancien profiles.ini et installs.ini de ce poste sont mis de côté
+            let written = crate::util::copy_aside(&ini).map_err(|e| e.to_string()).and_then(|_| std::fs::write(&ini, c).map_err(|e| e.to_string()));
+            match written {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(parent.join("profiles.ini.lock")); // verrou, recréé par l'application
+                    if let Err(e) = crate::util::keep_aside(&parent.join("installs.ini")) {
+                        log(Level::Warn, format!("installs.ini de {} non mis de côté : {e}", p.display));
+                    }
+                    log(Level::Info, format!("profiles.ini restauré et adapté pour {} (ancien fichier mis de côté)", p.display));
+                }
                 Err(e) => log(Level::Warn, format!("profiles.ini non restauré pour {} : {e}", p.display)),
             }
         }
@@ -915,7 +1074,7 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
             .into_iter()
             .zip(results.iter())
             .filter(|(_, r)| !r.source_missing)
-            .map(|((label, src, dst, filter), _)| Task { label, src, dst, filter })
+            .map(|((label, src, dst, filter, keep_newer), _)| Task { label, src, dst, filter, keep_newer })
             .collect();
         shared.reset();
         shared.set_current("Vérification…");
@@ -944,6 +1103,7 @@ fn finish(out: &mut Outcome, _kind: &str, _root: &Path, results: &[TaskResult], 
     for r in results {
         out.copied_files += r.copied;
         out.skipped_files += r.skipped;
+        out.kept_newer += r.kept_newer;
         out.copied_bytes += r.bytes;
         if !r.ok() && !cancelled {
             out.failed_sources += 1;
@@ -964,7 +1124,9 @@ fn summary_text(o: &Outcome) -> String {
     if o.cancelled {
         return format!("{verb} annulée");
     }
-    let base = format!("{} copié(s) ({}), {} déjà à jour, en {}", o.copied_files, format_size(o.copied_bytes), o.skipped_files, format_duration(o.elapsed));
+    let kept = if o.kept_newer > 0 { format!(", {} plus récent(s) sur ce poste conservé(s)", o.kept_newer) } else { String::new() };
+    let base =
+        format!("{} copié(s) ({}), {} déjà à jour{kept}, en {}", o.copied_files, format_size(o.copied_bytes), o.skipped_files, format_duration(o.elapsed));
     if o.complete() {
         format!("{verb} terminée : {base}")
     } else {
@@ -997,6 +1159,9 @@ fn write_report(
     let _ = writeln!(r, "Dossiers en échec       : {}", out.failed_sources);
     let _ = writeln!(r, "Fichiers copiés         : {} ({})", out.copied_files, format_size(out.copied_bytes));
     let _ = writeln!(r, "Fichiers déjà à jour    : {}", out.skipped_files);
+    if out.kept_newer > 0 {
+        let _ = writeln!(r, "Plus récents conservés  : {} (modifiés sur ce poste après la sauvegarde, non écrasés)", out.kept_newer);
+    }
     let _ = writeln!(r, "Écarts à la vérification: {}\n", out.mismatches);
 
     let mut problems = String::new();
@@ -1070,7 +1235,7 @@ mod tests {
         let folders = vec![sf("Documents", r"C:\Users\A\Documents", false)];
         let custom =
             vec![PathBuf::from(r"D:\Documents"), PathBuf::from(r"E:\Profiles"), PathBuf::from(r"F:\Documents"), PathBuf::from(r"C:\Users\A\Documents")];
-        let m = build_mappings(&folders, &custom);
+        let m = build_mappings(&folders, &custom, &[]);
         let names: Vec<_> = m.iter().map(|x| x.backup_name.as_str()).collect();
         assert_eq!(names, ["Documents", "Documents (2)", "Profiles (2)", "Documents (3)"]);
     }
@@ -1085,13 +1250,42 @@ mod tests {
         assert!(validate_destination(Path::new(r"C:\Sauv_2026\PC")).is_ok());
         assert!(validate_destination(Path::new(r"\\nas\Public\Sauv")).is_ok());
         assert!(validate_destination(Path::new(r"C:\Windows\System32\x")).is_err());
-        assert!(validate_destination(Path::new(r"C:\x\setup.exe")).is_err());
+        assert!(validate_destination(Path::new(r"C:\PROGRA~1\x")).is_err() || !Path::new(r"C:\PROGRA~1").exists());
+        assert!(validate_destination(Path::new(r"\\?\C:\Windows\x")).is_err());
+        assert!(validate_destination(Path::new(r"C:\Sauv\..\Windows")).is_err());
+        assert!(validate_destination(Path::new(r"\\nas\Public\site.com")).is_ok(), "un dossier peut avoir un point dans son nom");
+        assert!(validate_destination(&std::env::current_exe().unwrap()).is_err(), "un fichier n'est pas une destination");
         assert!(validate_destination(Path::new("relatif")).is_err());
     }
 
     #[test]
+    fn untrusted_backup_contents_are_rejected() {
+        for bad in ["..", r"..\x", "a/../b", r"C:\x", "", "a:b"] {
+            assert!(!safe_backup_name(bad), "{bad}");
+        }
+        assert!(safe_backup_name("Public/Desktop") && safe_backup_name("Documents (2)"));
+        let src = Path::new(r"\\nas\Sauv\PC\X");
+        let startup = paths::app_data().join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+        assert!(validate_restore_target(&startup, src).is_err());
+        assert!(validate_restore_target(Path::new(r"C:\Windows\System32"), src).is_err());
+        assert!(validate_restore_target(Path::new(r"\\nas\Sauv"), src).is_err(), "la sauvegarde ne se recopie pas sur elle-même");
+        assert!(validate_restore_target(&paths::documents(), src).is_ok());
+    }
+
+    #[test]
+    fn names_stay_stable_between_backups() {
+        let first = build_mappings(&[], &[PathBuf::from(r"D:\Documents"), PathBuf::from(r"F:\Documents")], &[]);
+        assert_eq!(first.iter().map(|m| m.backup_name.as_str()).collect::<Vec<_>>(), ["Documents (2)", "Documents (3)"]);
+        // Deuxième sauvegarde sans D:\Documents : F:\Documents garde son nom, D:\ en reprend un neuf s'il revient
+        let second = build_mappings(&[], &[PathBuf::from(r"F:\Documents"), PathBuf::from(r"E:\Documents")], &first);
+        assert_eq!(second.iter().map(|m| m.backup_name.as_str()).collect::<Vec<_>>(), ["Documents (3)", "Documents (4)"]);
+        // Un dossier supplémentaire ne prend jamais le nom d'un dossier système
+        assert_eq!(build_mappings(&[], &[PathBuf::from(r"D:\Desktop")], &[])[0].backup_name, "Desktop (2)");
+    }
+
+    #[test]
     fn mappings_json_is_camel_case() {
-        let m = build_mappings(&[sf("Documents", r"C:\U\Documents", false)], &[]);
+        let m = build_mappings(&[sf("Documents", r"C:\U\Documents", false)], &[], &[]);
         let j = serde_json::to_string(&m).unwrap();
         assert!(j.contains("\"backupName\"") && j.contains("\"isSystemFolder\":true"));
     }
@@ -1138,7 +1332,7 @@ mod tests {
         let mk = |rel: &str, date: &str, machine: &str| {
             let d = base.join(rel);
             std::fs::create_dir_all(&d).unwrap();
-            let m = Manifest { date: date.into(), machine: machine.into(), user: "u".into(), folders: vec![] };
+            let m = Manifest { date: date.into(), machine: machine.into(), user: "u".into(), folders: vec![], incomplete: false };
             std::fs::write(d.join(MANIFEST_FILE), serde_json::to_string(&m).unwrap()).unwrap();
         };
         mk("Sauv_2026-01-01/ANCIEN-PC", "2026-01-01 10:00:00", "ANCIEN-PC");
@@ -1165,7 +1359,7 @@ mod tests {
         {
             let d = base.join(rel);
             std::fs::create_dir_all(&d).unwrap();
-            let m = Manifest { date: date.into(), machine, user: "u".into(), folders: vec![] };
+            let m = Manifest { date: date.into(), machine, user: "u".into(), folders: vec![], incomplete: false };
             std::fs::write(d.join(MANIFEST_FILE), serde_json::to_string(&m).unwrap()).unwrap();
         }
         let s = Settings { default_network_path: base.display().to_string(), default_local_path: r"Z:\inexistant\Sauv".into(), ..Settings::default() };
