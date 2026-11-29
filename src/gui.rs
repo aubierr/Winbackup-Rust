@@ -1354,7 +1354,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_in, remaining};
+    use super::{fit_in, load_icon, remaining};
+
+    #[test]
+    fn window_icon_decodes() {
+        let i = load_icon().expect("icône 256 px en PNG RGBA dans logo.ico");
+        assert_eq!((i.width, i.height, i.rgba.len()), (256, 256, 256 * 256 * 4));
+    }
 
     #[test]
     fn window_fits_the_screen() {

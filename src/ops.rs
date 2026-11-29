@@ -332,7 +332,7 @@ pub fn find_backups_streaming(settings: &Settings, on_batch: &(dyn Fn(Vec<FoundB
     let local = PathBuf::from(&settings.default_local_path);
     std::thread::scope(|s| {
         s.spawn(|| {
-            // Le dossier local est « Sauv_WinBackup » (ou « Sauv » des anciennes versions) : on regarde ses voisins « Sauv* »
+            // Le dossier local est « Sauv_WinBackup » : on regarde ses voisins « Sauv* » (noms des anciennes versions compris)
             if let Some(parent) = local.parent() {
                 on_batch(find_backups_in(parent, "Sauv"));
             }

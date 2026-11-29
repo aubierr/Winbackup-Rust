@@ -65,7 +65,7 @@ winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--no-close] [-
 Destination par défaut : `\\192.168.0.210\Public\Sauv_WinBackup\<poste>` si le NAS répond, sinon `C:\Sauv_WinBackup\<poste>`
 (modifiable dans `winbackup.json`, créé à côté de l'exe). **Pas de date dans le chemin** : un remplacement de poste étalé sur
 plusieurs jours reste dans un seul dossier et la copie incrémentale ne recopie que ce qui a changé. La restauration retrouve
-aussi les anciennes sauvegardes `Sauv_<date>\<poste>`.
+aussi les sauvegardes des versions précédentes : tout dossier `Sauv…\<poste>` (par exemple `Sauv_<date>\<poste>`).
 
 ## Ce qui est conservé de la version C#
 
