@@ -8,7 +8,7 @@ use crate::util::wide;
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use winreg::enums::*;
 use winreg::RegKey;
@@ -26,13 +26,38 @@ pub struct Installed {
 
 // ───────────────────────── Relevé ─────────────────────────
 
-/// Version d'un exécutable d'après « App Paths ».
-fn exe_version(exe: &str) -> Option<String> {
+/// Chemin d'un exécutable d'après « App Paths » (utilisateur d'abord, comme Windows).
+fn app_path(exe: &str) -> Option<PathBuf> {
     let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
     [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|h| {
         let path: String = RegKey::predef(h).open_subkey(&key).ok()?.get_value("").ok()?;
-        file_version(Path::new(path.trim_matches('"')))
+        let path = PathBuf::from(path.trim_matches('"'));
+        path.is_file().then_some(path)
     })
+}
+
+/// Version d'un exécutable d'après « App Paths ».
+fn exe_version(exe: &str) -> Option<String> {
+    file_version(&app_path(exe)?)
+}
+
+/// Architecture d'un exécutable (champ Machine de l'en-tête PE : 0x8664 = x64, 0x014C = x86, 0xAA64 = ARM64).
+fn pe_machine(p: &Path) -> Option<u16> {
+    use std::io::Read;
+    let mut head = vec![0u8; 4096];
+    let n = std::fs::File::open(p).ok()?.read(&mut head).ok()?;
+    pe_machine_of(&head[..n])
+}
+
+fn pe_machine_of(b: &[u8]) -> Option<u16> {
+    if b.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(b.get(0x3C..0x40)?.try_into().ok()?) as usize;
+    if b.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes(b.get(pe + 4..pe + 6)?.try_into().ok()?))
 }
 
 fn file_version(p: &Path) -> Option<String> {
@@ -208,37 +233,104 @@ fn signed_by(file: &Path, signer: &str) -> Result<(), String> {
     }
 }
 
+/// L'installateur de l'éditeur remplacerait-il bien l'installation existante ? Il est 64 bits (x64) et installe
+/// pour tout le poste : sinon une seconde copie s'ajouterait (version 32 bits, installation pour un seul utilisateur).
+fn direct_possible(app: &str) -> Result<(), String> {
+    let exe = match app {
+        "Firefox" => "firefox.exe",
+        "Thunderbird" => "thunderbird.exe",
+        "Chrome" => "chrome.exe",
+        "Edge" => "msedge.exe",
+        "Brave" => "brave.exe",
+        _ => return Err("pas d'installateur officiel connu".into()),
+    };
+    let path = app_path(exe).ok_or("emplacement de l'application inconnu")?;
+    let lower = path.to_string_lossy().to_lowercase();
+    let in_profile =
+        ["LOCALAPPDATA", "APPDATA", "USERPROFILE"].iter().filter_map(|v| std::env::var(v).ok()).any(|d| !d.is_empty() && lower.starts_with(&d.to_lowercase()));
+    if in_profile {
+        return Err("installée pour cet utilisateur seulement".into());
+    }
+    match pe_machine(&path) {
+        Some(0x8664) => Ok(()),
+        Some(_) => Err("version autre que 64 bits (x64) installée".into()),
+        None => Err("architecture de l'application inconnue".into()),
+    }
+}
+
+/// Lance un installateur avec élévation (UAC si nécessaire) et attend son code de sortie.
+/// `Command` ne sait pas élever : un installateur qui exige les droits d'administrateur échouerait (erreur 740).
+fn run_elevated(file: &Path, args: &[String], shared: &Shared) -> Result<u32, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let verb = wide(OsStr::new("runas"));
+    let path = wide(file.as_os_str());
+    let params = wide(OsStr::new(&args.join(" ")));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = path.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(if e.raw_os_error() == Some(1223) { "élévation refusée".into() } else { e.to_string() });
+    }
+    let h = info.hProcess;
+    if h.is_null() {
+        return Err("installateur non lancé".into());
+    }
+    let start = Instant::now();
+    let res = loop {
+        if unsafe { WaitForSingleObject(h, 300) } == WAIT_OBJECT_0 {
+            let mut code = 0u32;
+            break if unsafe { GetExitCodeProcess(h, &mut code) } != 0 { Ok(code) } else { Err(std::io::Error::last_os_error().to_string()) };
+        }
+        if shared.cancelled() || start.elapsed() > UPDATE_TIMEOUT {
+            unsafe { TerminateProcess(h, 1) };
+            break Err(if shared.cancelled() { "annulée".into() } else { "délai de 10 min dépassé".into() });
+        }
+    };
+    unsafe { CloseHandle(h) };
+    res
+}
+
 /// Télécharge l'installateur officiel, vérifie sa signature et l'exécute.
 fn direct_install(app: &str, inst: &Installed, version: Option<&str>, shared: &Shared) -> Update {
     let Some(i) = crate::official::installer(app, inst, version) else { return Update::Failed("pas d'installateur officiel connu".into()) };
     let dir = crate::util::temp_dir(&format!("maj_{}", app.to_lowercase()));
     let file = dir.join(if i.msi { "setup.msi" } else { "setup.exe" });
+    let mut downloaded = false;
     let res = (|| {
         let mut dl = crate::official::curl_command();
-        dl.args(["--max-time", "900", "--user-agent", "WinBackup", "--output"]).arg(&file).arg(&i.url);
+        // Sous le délai de run_wait, pour que curl signale lui-même un téléchargement trop lent
+        dl.args(["--max-time", "540", "--user-agent", "WinBackup", "--output"]).arg(&file).arg(&i.url);
         match run_wait(&mut dl, shared)? {
-            0 => {}
+            0 => downloaded = true,
             c => return Err(format!("téléchargement impossible (curl, code {c})")),
         }
         signed_by(&file, i.signer)?;
-        let mut cmd = if i.msi {
+        let code = if i.msi {
             // /passive : barre de progression seule, mais l'élévation (UAC) reste possible
             let mut c = std::process::Command::new("msiexec");
             c.arg("/i").arg(&file).args(["/passive", "/norestart"]);
-            c
+            run_wait(&mut c, shared)?
         } else {
-            let mut c = std::process::Command::new(&file);
-            c.args(&i.args);
-            c
+            run_elevated(&file, &i.args, shared)?
         };
-        match run_wait(&mut cmd, shared)? {
-            0 | 3010 => Ok(()),
+        match code {
+            0 | 1641 | 3010 => Ok(()),
             c => Err(format!("installateur, code {c}")),
         }
     })();
     let _ = std::fs::remove_dir_all(&dir);
     match res {
         Ok(()) => Update::Done,
+        // Version exacte non publiée (autre canal sur l'ancien poste…) : la dernière du canal de ce poste
+        Err(_) if i.exact && !downloaded && !shared.cancelled() => direct_install(app, inst, None, shared),
         Err(e) => Update::Failed(e),
     }
 }
@@ -300,9 +392,18 @@ fn update_all(apps: &[&Profile], wanted: &dyn Fn(&str) -> Option<String>, shared
         let mut after = installed(p.name).map(|i| i.version).unwrap_or_default();
         // Repli : site de l'éditeur quand winget est absent, échoue ou est en retard sur la version visée
         let goal = wanted_version.map(str::to_string).or_else(|| crate::official::latest(p.name, &before));
-        if !shared.cancelled() && goal.as_deref().is_some_and(|g| compare(&after, g) == Ordering::Less) && crate::official::has_installer(p.name) {
-            log(Level::Info, format!("{} {after} : téléchargement depuis le site de l'éditeur…", p.display));
-            let direct = direct_install(p.name, &before, wanted_version, shared);
+        // winget à jour d'après lui-même : repli seulement si l'écart est d'une version majeure (sinon un déploiement
+        // progressif chez l'éditeur ferait retélécharger l'installateur à chaque sauvegarde)
+        let lagging =
+            |g: &str| compare(&after, g) == Ordering::Less && (!matches!(res, Update::AlreadyLatest) || wanted_version.is_some() || !same_major(&after, g));
+        if !shared.cancelled() && goal.as_deref().is_some_and(lagging) && crate::official::has_installer(p.name) {
+            let direct = match direct_possible(p.name) {
+                Ok(()) => {
+                    log(Level::Info, format!("{} {after} : téléchargement depuis le site de l'éditeur…", p.display));
+                    direct_install(p.name, &before, wanted_version, shared)
+                }
+                Err(e) => Update::Failed(e),
+            };
             after = installed(p.name).map(|i| i.version).unwrap_or_default();
             res = match (direct, res) {
                 (Update::Failed(d), Update::Failed(w)) if has_winget => Update::Failed(format!("{w} ; site de l'éditeur : {d}")),
@@ -498,6 +599,19 @@ mod tests {
     fn webview_is_not_edge() {
         assert!(entry_matches("Edge", "Microsoft Edge") && !entry_matches("Edge", "Microsoft Edge WebView2 Runtime"));
         assert!(entry_matches("Opera", "Opera Stable 140.0.6074.36"));
+    }
+
+    #[test]
+    fn pe_header() {
+        let mut b = vec![0u8; 0x90];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3C] = 0x80;
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        b[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert_eq!(pe_machine_of(&b), Some(0x8664));
+        assert_eq!(pe_machine_of(&b[..0x84]), None);
+        assert_eq!(pe_machine_of(b"ZM"), None);
+        assert_eq!(pe_machine(&std::env::current_exe().unwrap()), Some(0x8664));
     }
 
     #[test]

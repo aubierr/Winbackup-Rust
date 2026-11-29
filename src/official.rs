@@ -127,6 +127,27 @@ fn opera(html: &str) -> Option<String> {
 
 // ───────────────────────── Installateur ─────────────────────────
 
+/// Produit Mozilla (« firefox-153.8.0esr-ssl », « thunderbird-latest-ssl »…).
+fn mozilla_product(app: &str, esr: bool, version: Option<&str>) -> String {
+    let esr = if esr { "esr" } else { "" };
+    match version {
+        Some(v) => format!("{app}-{}{esr}-ssl", v.trim_end_matches("esr")),
+        None if esr.is_empty() => format!("{app}-latest-ssl"),
+        None => format!("{app}-esr-latest-ssl"),
+    }
+}
+
+fn mozilla_url(product: &str, lang: &str) -> String {
+    format!("https://download.mozilla.org/?product={product}&os=win64&lang={lang}")
+}
+
+/// Thunderbird : (canal ESR ?, version à installer). Sur l'ESR, la dernière ESR est demandée par son numéro.
+fn thunderbird_target(installed: &str, version: Option<&str>, esr: &str) -> (bool, Option<String>) {
+    let on_esr = major(version.unwrap_or(installed)) <= major(esr);
+    let version = version.map(str::to_string).or_else(|| on_esr.then(|| esr.to_string()));
+    (on_esr, version)
+}
+
 pub struct Installer {
     pub url: String,
     /// MSI (installé par msiexec) ou exécutable lancé avec `args`
@@ -134,6 +155,8 @@ pub struct Installer {
     pub args: Vec<String>,
     /// Organisation attendue dans la signature Authenticode du fichier téléchargé.
     pub signer: &'static str,
+    /// Version demandée précisément (Mozilla) : en cas d'échec, la dernière du même canal.
+    pub exact: bool,
 }
 
 /// Applications installables depuis le site de l'éditeur (sans requête réseau).
@@ -143,33 +166,36 @@ pub fn has_installer(app: &str) -> bool {
 
 /// Installateur officiel, vers `version` quand l'éditeur publie les anciennes versions (Mozilla), sinon la dernière.
 pub fn installer(app: &str, inst: &Installed, version: Option<&str>) -> Option<Installer> {
-    let exe = |url: String, args: &[&str], signer| Some(Installer { url, msi: false, args: args.iter().map(|a| a.to_string()).collect(), signer });
+    let exe =
+        |url: String, args: &[&str], signer, exact| Some(Installer { url, msi: false, args: args.iter().map(|a| a.to_string()).collect(), signer, exact });
     match app {
-        "Firefox" | "Thunderbird" => {
-            let esr = if app == "Firefox" && is_esr(inst) { "esr" } else { "" };
-            let product = match version {
-                Some(v) => format!("{}-{}{esr}-ssl", app.to_lowercase(), v.trim_end_matches("esr")),
-                None if esr.is_empty() => format!("{}-latest-ssl", app.to_lowercase()),
-                None => "firefox-esr-latest-ssl".into(),
-            };
-            let url = format!("https://download.mozilla.org/?product={product}&os=win64&lang={}", mozilla_lang(inst));
-            exe(url, &["/S"], "Mozilla Corporation")
+        "Firefox" => {
+            let url = mozilla_url(&mozilla_product("firefox", is_esr(inst), version), &mozilla_lang(inst));
+            exe(url, &["/S"], "Mozilla Corporation", version.is_some())
+        }
+        "Thunderbird" => {
+            // Canal non indiqué dans le nom : déduit du numéro de l'ESR en cours
+            let j = get_json("https://product-details.mozilla.org/1.0/thunderbird_versions.json")?;
+            let (esr, target) = thunderbird_target(&inst.version, version, j["THUNDERBIRD_ESR"].as_str()?);
+            let url = mozilla_url(&mozilla_product("thunderbird", esr, target.as_deref()), &mozilla_lang(inst));
+            exe(url, &["/S"], "Mozilla Corporation", version.is_some())
         }
         "Chrome" => Some(Installer {
             url: "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi".into(),
             msi: true,
             args: vec![],
             signer: "Google LLC",
+            exact: false,
         }),
         "Edge" => {
             let (_, url) = edge_release(&get_json("https://edgeupdates.microsoft.com/api/products")?)?;
-            Some(Installer { url, msi: true, args: vec![], signer: "Microsoft Corporation" })
+            Some(Installer { url, msi: true, args: vec![], signer: "Microsoft Corporation", exact: false })
         }
         "Brave" => {
             let j = get_json("https://api.github.com/repos/brave/brave-browser/releases/latest")?;
             brave_version(&j)?;
             let asset = j["assets"].as_array()?.iter().find(|a| a["name"] == "BraveBrowserStandaloneSilentSetup.exe")?;
-            exe(asset["browser_download_url"].as_str()?.to_string(), &[], "Brave Software")
+            exe(asset["browser_download_url"].as_str()?.to_string(), &[], "Brave Software", false)
         }
         // Vivaldi et Opera : winget seulement (options d'installation silencieuse non documentées)
         _ => None,
@@ -215,8 +241,16 @@ mod tests {
         assert_eq!(ff.url, "https://download.mozilla.org/?product=firefox-153.8.0esr-ssl&os=win64&lang=fr");
         let ff = installer("Firefox", &inst("150.0", "Mozilla.Firefox.ESR.fr"), None).unwrap();
         assert!(ff.url.contains("product=firefox-esr-latest-ssl"));
-        let tb = installer("Thunderbird", &inst("150.0", "Mozilla.Thunderbird"), None).unwrap();
-        assert_eq!(tb.url, "https://download.mozilla.org/?product=thunderbird-latest-ssl&os=win64&lang=en-US");
+        assert!(ff.url.contains("lang=fr") && !ff.exact);
+
+        // Thunderbird : l'ESR reste sur l'ESR, la version mensuelle sur la mensuelle
+        assert_eq!(thunderbird_target("153.2.0", None, "153.8.0esr"), (true, Some("153.8.0esr".into())));
+        assert_eq!(thunderbird_target("150.0", Some("153.8.0"), "153.8.0esr"), (true, Some("153.8.0".into())));
+        assert_eq!(thunderbird_target("160.0", None, "153.8.0esr"), (false, None));
+        assert_eq!(mozilla_product("thunderbird", true, Some("153.8.0esr")), "thunderbird-153.8.0esr-ssl");
+        assert_eq!(mozilla_product("thunderbird", true, Some("153.8.0")), "thunderbird-153.8.0esr-ssl");
+        assert_eq!(mozilla_product("thunderbird", false, None), "thunderbird-latest-ssl");
+        assert_eq!(mozilla_url("thunderbird-latest-ssl", "en-US"), "https://download.mozilla.org/?product=thunderbird-latest-ssl&os=win64&lang=en-US");
         assert!(installer("Vivaldi", &inst("1.0", "Vivaldi.Vivaldi"), None).is_none());
     }
 
