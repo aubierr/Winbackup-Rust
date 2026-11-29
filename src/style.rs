@@ -267,3 +267,96 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
         ui.label(RichText::new(text).color(color).size(12.5).strong());
     });
 }
+
+// ───────────── Fenêtres (dialogues) ─────────────
+
+/// En-tête d'une fenêtre : pastille d'icône colorée, titre, sous-titre.
+pub struct DialogHead<'a> {
+    pub icon: char,
+    pub tone: Color32,
+    pub title: &'a str,
+    pub subtitle: &'a str,
+}
+
+/// Fenêtre modale commune à toute l'application : carte arrondie et ombrée sur fond assombri,
+/// en-tête, contenu. Les boutons se placent avec [`dialog_buttons`].
+pub fn dialog<R>(ctx: &egui::Context, id: &str, dark: bool, head: DialogHead, width: f32, body: impl FnOnce(&mut Ui) -> R) -> egui::ModalResponse<R> {
+    let p = palette(dark);
+    let frame = egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.card_stroke))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(22))
+        .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 36, spread: 0, color: Color32::from_black_alpha(if dark { 150 } else { 60 }) });
+    egui::Modal::new(egui::Id::unique(id)).frame(frame).backdrop_color(Color32::from_black_alpha(if dark { 150 } else { 90 })).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(12), head.tone.gamma_multiply(if dark { 0.2 } else { 0.14 }));
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, head.icon, FontId::new(20.0, icons()), head.tone);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.add_space(1.0);
+                ui.label(RichText::new(head.title).size(18.0).strong());
+                if !head.subtitle.is_empty() {
+                    ui.label(RichText::new(head.subtitle).size(12.5).color(p.weak));
+                }
+            });
+        });
+        ui.add_space(16.0);
+        body(ui)
+    })
+}
+
+/// Bas de fenêtre : séparation discrète puis boutons alignés à droite (le premier ajouté est le plus à droite).
+pub fn dialog_buttons<R>(ui: &mut Ui, dark: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.add_space(14.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, palette(dark).card_stroke);
+    ui.add_space(12.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
+}
+
+/// Bouton secondaire sans icône, même hauteur que les autres.
+pub fn plain_button(ui: &mut Ui, text: &str) -> Response {
+    ui.add(egui::Button::new(RichText::new(text).size(14.0)).min_size(Vec2::new(90.0, 36.0)))
+}
+
+/// Encadré de chiffre clé : petit libellé, grande valeur colorée.
+pub fn stat_tile(ui: &mut Ui, dark: bool, label: &str, value: &str, color: Color32) {
+    let p = palette(dark);
+    egui::Frame::new().fill(p.field).stroke(Stroke::new(1.0, p.card_stroke)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 9)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(label).size(11.5).color(p.weak));
+            ui.label(RichText::new(value).size(19.0).strong().color(color));
+        },
+    );
+}
+
+/// Encadré d'information coloré (avertissement, remarque) avec icône.
+pub fn notice(ui: &mut Ui, dark: bool, ic: char, color: Color32, text: impl Into<egui::WidgetText>) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(if dark { 0.12 } else { 0.09 }))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.35)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.label(icon_text(ic, 15.0).color(color));
+                ui.add(egui::Label::new(text).wrap());
+            });
+        });
+}
+
+/// Barre fine de proportion (0..1).
+pub fn thin_bar(ui: &mut Ui, dark: bool, rect: egui::Rect, frac: f32, color: Color32) {
+    let track = if dark { Color32::from_rgb(40, 45, 56) } else { Color32::from_rgb(226, 231, 240) };
+    ui.painter().rect_filled(rect, CornerRadius::same(3), track);
+    if frac > 0.0 {
+        let w = (rect.width() * frac.clamp(0.0, 1.0)).max(4.0);
+        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), CornerRadius::same(3), color);
+    }
+}

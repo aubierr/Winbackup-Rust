@@ -1,2 +1,33 @@
 1 ICON "logo.ico"
 1 24 "app.manifest"
+
+// Version (Propriétés → Détails) : VER_MAJOR, VER_MINOR, VER_PATCH fournis par build.rs depuis Cargo.toml
+#define STR2(x) #x
+#define STR(x) STR2(x)
+#define VER_TEXT STR(VER_MAJOR) "." STR(VER_MINOR) "." STR(VER_PATCH)
+
+1 VERSIONINFO
+FILEVERSION VER_MAJOR, VER_MINOR, VER_PATCH, 0
+PRODUCTVERSION VER_MAJOR, VER_MINOR, VER_PATCH, 0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040C04B0"
+    BEGIN
+      VALUE "CompanyName", "WinBackup"
+      VALUE "FileDescription", "WinBackup"
+      VALUE "FileVersion", VER_TEXT
+      VALUE "InternalName", "winbackup"
+      VALUE "LegalCopyright", "Licence MIT"
+      VALUE "OriginalFilename", "winbackup.exe"
+      VALUE "ProductName", "WinBackup"
+      VALUE "ProductVersion", VER_TEXT
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x040C, 1200
+  END
+END

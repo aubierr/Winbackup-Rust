@@ -80,5 +80,9 @@ jobs:
         run: |
           # Exe signé par SignPath s'il existe, sinon celui de la compilation (signé par .pfx ou non signé)
           $exe = if (Test-Path signed/winbackup.exe) { "signed/winbackup.exe" } else { "target/release/winbackup.exe" }
-          Write-Output "Exe publié : $exe"
-          gh release create "${{ github.ref_name }}" $exe --title "WinBackup ${{ github.ref_name }}" --generate-notes
+          # Publié sous le nom winbackup_<version>.exe (ex. winbackup_3.4.0.exe)
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          $named = "winbackup_$v.exe"
+          Copy-Item $exe $named
+          Write-Output "Exe publié : $exe → $named"
+          gh release create "${{ github.ref_name }}" $named --title "WinBackup ${{ github.ref_name }}" --generate-notes

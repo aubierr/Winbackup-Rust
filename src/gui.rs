@@ -22,7 +22,8 @@ enum Msg {
     FoundPart(Vec<ops::FoundBackup>),
     FoundDone,
     Log(Level, String),
-    Stats(Vec<SourceStat>),
+    /// Résultat de l'analyse + espace libre sur la destination
+    Stats(Vec<SourceStat>, Option<u64>),
     AppState(&'static str, AppState),
     AppsChecked,
     WifiSaved,
@@ -82,6 +83,14 @@ enum Tab {
     Settings,
 }
 
+/// Sauvegarde en attente : chaque confirmation encore à demander est levée quand l'utilisateur répond.
+struct PendingBackup {
+    req: BackupRequest,
+    /// Navigateurs dont les mots de passe ne sont pas repris (vide = rien à confirmer)
+    passwords: Vec<(&'static str, &'static str)>,
+    ask_wifi: bool,
+}
+
 struct App {
     settings: Settings,
     tab: Tab,
@@ -112,10 +121,36 @@ struct App {
     found: Vec<ops::FoundBackup>,
     searching: bool,
     source_auto: bool,
-    log_height: f32,
+    /// Zone utile de l'écran (taille, origine, en points à l'échelle 1)
+    screen: Option<([f32; 2], [f32; 2])>,
+    /// Hauteur de la fenêtre pas encore ajustée au contenu (premières images)
+    fit_pending: bool,
+    /// Hauteur (points) de l'onglet le plus haut avec son titre : la fenêtre = cette hauteur + panneaux du bas
+    base_h: f32,
+    /// Hauteur des panneaux du bas (progression, journal) prise en compte par la taille actuelle de la fenêtre
+    bottom_applied: f32,
+    /// Taille intérieure donnée à la fenêtre (points de l'écran) ; une autre taille = redimensionnée à la main
+    expected: Option<[f32; 2]>,
+    /// Fenêtre redimensionnée à la main ou agrandie : sa taille n'est plus recalculée, seulement allongée ou
+    /// raccourcie quand un panneau du bas apparaît ou disparaît
+    user_sized: bool,
+    /// Images depuis le dernier ajustement (on attend que la fenêtre ait pris sa nouvelle taille)
+    frames: u32,
+    show_log: bool,
+    show_analysis: bool,
+    /// Sauvegarde demandée, en attente des confirmations (mots de passe, Wi-Fi)
+    pending_backup: Option<PendingBackup>,
+    /// Restauration demandée, en attente de confirmation
+    pending_restore: Option<RestoreRequest>,
+    /// Espace libre sur la destination, mesuré avec l'analyse
+    analysis_free: Option<u64>,
     restore_profiles: bool,
     log: Vec<(Level, String)>,
     stats: Vec<SourceStat>,
+    /// Volume de la sélection d'après la dernière analyse (0 = inconnu) : total de la barre avant la mesure complète
+    estimate: u64,
+    /// Fenêtre « À propos » ouverte
+    about: bool,
     shared: Arc<Shared>,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
@@ -131,7 +166,10 @@ struct App {
 pub fn run() {
     let (settings, settings_warning) = Settings::load_checked();
     let fit = fit_to_screen();
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size(fit.size).with_min_inner_size(fit.min_size).with_title("WinBackup");
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(fit.size)
+        .with_min_inner_size(fit.min_size)
+        .with_title(format!("WinBackup {}", env!("CARGO_PKG_VERSION")));
     if let Some(pos) = fit.pos {
         viewport = viewport.with_position(pos);
     }
@@ -144,7 +182,8 @@ pub fn run() {
         options,
         Box::new(move |cc| {
             let mut app = App::new(cc, settings);
-            app.log_height = fit.log_height;
+            app.screen = fit.screen;
+            cc.egui_ctx.set_zoom_factor(fit.zoom);
             if let Some(w) = settings_warning {
                 app.push_log(Level::Warn, w);
             }
@@ -166,17 +205,25 @@ struct Fit {
     size: [f32; 2],
     min_size: [f32; 2],
     pos: Option<[f32; 2]>,
-    log_height: f32,
+    /// Zone utile de l'écran (taille, origine) : la fenêtre y est recentrée une fois ajustée à son contenu
+    screen: Option<([f32; 2], [f32; 2])>,
+    /// Échelle de l'interface : < 1 quand l'écran est trop petit pour la mise en page normale
+    zoom: f32,
 }
 
-const BASE_SIZE: [f32; 2] = [1020.0, 780.0];
-const MIN_SIZE: [f32; 2] = [860.0, 600.0];
-/// Au-delà, la mise en page ne montre rien de plus : elle ne ferait que s'étirer
-const MAX_WIDTH: f32 = 1600.0;
-/// Contenu de l'onglet le plus long + boutons + journal d'une dizaine de lignes : plus haut serait du vide
-const MAX_HEIGHT: f32 = 960.0;
+/// Taille d'ouverture (points à l'échelle 1), avant l'ajustement de la hauteur au contenu des onglets.
+/// Largeur : assez pour que chaque carte tienne sur deux colonnes (listes deux fois moins hautes).
+const BASE_SIZE: [f32; 2] = [1240.0, 780.0];
+/// Échelle minimale : en dessous, le texte deviendrait illisible (on fait alors défiler)
+const MIN_ZOOM: f32 = 0.6;
+/// Largeur du contenu (sans la barre latérale et les marges) : au-delà, il est centré
+const CONTENT_W: f32 = BASE_SIZE[0] - 180.0 - 36.0;
+/// Hauteur fixe du panneau de progression (la fenêtre ne change pas de taille à chaque ligne)
+const PROGRESS_H: f32 = 56.0;
+const MIN_SIZE: [f32; 2] = [860.0, 480.0];
+/// Marge pour la barre de titre et les bords (les tailles egui sont celles de l'intérieur de la fenêtre)
+const FRAME: [f32; 2] = [16.0, 40.0];
 
-/// Fenêtre adaptée à l'écran : le plus d'information possible sans être en plein écran.
 /// Zone utile = écran principal sans la barre des tâches.
 fn fit_to_screen() -> Fit {
     use windows_sys::Win32::Foundation::RECT;
@@ -192,26 +239,25 @@ fn fit_to_screen() -> Fit {
     };
     let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
     if !ok || r.right <= r.left || r.bottom <= r.top {
-        return Fit { size: BASE_SIZE, min_size: MIN_SIZE, pos: None, log_height: 100.0 };
+        return Fit { size: BASE_SIZE, min_size: MIN_SIZE, pos: None, screen: None, zoom: 1.0 };
     }
     let area = [(r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale];
-    fit_in(area, [r.left as f32 / scale, r.top as f32 / scale])
+    // Écran moins large que la mise en page : tout est réduit d'autant (la hauteur est ajustée ensuite)
+    let zoom = start_zoom(area);
+    Fit { zoom, ..fit_in(area, [r.left as f32 / scale, r.top as f32 / scale], [BASE_SIZE[0] * zoom, BASE_SIZE[1] * zoom]) }
 }
 
-fn fit_in(area: [f32; 2], origin: [f32; 2]) -> Fit {
-    // Marge pour la barre de titre et les bords (les tailles egui sont celles de l'intérieur de la fenêtre)
-    const FRAME: [f32; 2] = [16.0, 40.0];
+fn start_zoom(area: [f32; 2]) -> f32 {
+    ((area[0] - FRAME[0]) / BASE_SIZE[0]).clamp(MIN_ZOOM, 1.0)
+}
+
+/// Fenêtre de la taille voulue (le contenu), réduite si l'écran est plus petit, centrée dans la zone utile.
+fn fit_in(area: [f32; 2], origin: [f32; 2], want: [f32; 2]) -> Fit {
     let avail = [(area[0] - FRAME[0]).max(400.0), (area[1] - FRAME[1]).max(300.0)];
-    let size = [
-        (avail[0] * 0.92).clamp(BASE_SIZE[0].min(avail[0]), MAX_WIDTH.min(avail[0])),
-        (avail[1] * 0.94).clamp(BASE_SIZE[1].min(avail[1]), MAX_HEIGHT.min(avail[1])),
-    ];
+    let size = [want[0].min(avail[0]), want[1].min(avail[1])];
     let min_size = [MIN_SIZE[0].min(size[0]), MIN_SIZE[1].min(size[1])];
-    // Centrée dans la zone utile
     let pos = [origin[0] + (area[0] - size[0] - FRAME[0]) / 2.0, origin[1] + (area[1] - size[1] - FRAME[1]) / 2.0];
-    // La hauteur gagnée profite pour moitié au journal (le reste aux listes du haut)
-    let log_height = (100.0 + (size[1] - BASE_SIZE[1]) * 0.5).clamp(100.0, 420.0);
-    Fit { size, min_size, pos: Some([pos[0].max(origin[0]), pos[1].max(origin[1])]), log_height }
+    Fit { size, min_size, pos: Some([pos[0].max(origin[0]), pos[1].max(origin[1])]), screen: Some((area, origin)), zoom: 1.0 }
 }
 
 fn load_icon() -> Option<egui::IconData> {
@@ -242,6 +288,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
         let dark = settings.dark();
         crate::style::install(&cc.egui_ctx, dark);
+        // Taille du texte fixée à l'ouverture : pas de zoom au clavier (Ctrl+plus / Ctrl+moins)
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let logo = load_icon().map(|i| {
             cc.egui_ctx.load_texture(
                 "logo",
@@ -279,10 +327,23 @@ impl App {
             found: Vec::new(),
             searching: false,
             source_auto: true,
-            log_height: 100.0,
+            screen: None,
+            fit_pending: true,
+            base_h: 0.0,
+            bottom_applied: 0.0,
+            expected: None,
+            user_sized: false,
+            frames: 0,
+            show_log: false,
+            show_analysis: false,
+            pending_backup: None,
+            pending_restore: None,
+            analysis_free: None,
             restore_profiles: true,
             log: Vec::new(),
             stats: Vec::new(),
+            estimate: 0,
+            about: false,
             shared: Arc::new(Shared::default()),
             rx,
             tx,
@@ -320,10 +381,18 @@ impl App {
     }
 
     fn push_log(&mut self, l: Level, m: String) {
+        if l == Level::Error {
+            self.show_log = true;
+        }
         self.log.push((l, m));
         if self.log.len() > MAX_LOG_LINES {
             self.log.drain(..500);
         }
+    }
+
+    /// Une fenêtre (analyse, à propos, confirmation) est ouverte : raccourcis inactifs.
+    fn dialog_open(&self) -> bool {
+        self.show_analysis || self.about || self.pending_backup.is_some() || self.pending_restore.is_some()
     }
 
     fn busy(&self) -> bool {
@@ -346,6 +415,7 @@ impl App {
         self.shared.cancel.store(false, Relaxed);
         self.shared.reset();
         self.last_outcome = None;
+        self.estimate = 0;
     }
 
     fn start_analyze(&mut self, ctx: &egui::Context) {
@@ -355,17 +425,20 @@ impl App {
             return;
         }
         self.begin("Analyse");
+        self.show_analysis = true;
         self.push_log(Level::Info, "Analyse des tailles…".into());
         let (tx, ctx, shared) = (self.tx.clone(), ctx.clone(), self.shared.clone());
+        let dest = PathBuf::from(self.dest.trim());
         std::thread::spawn(move || {
             let stats = ops::analyze(&sources, &shared);
-            let _ = tx.send(Msg::Stats(stats));
+            let free = crate::util::free_space(&dest);
+            let _ = tx.send(Msg::Stats(stats, free));
             ctx.request_repaint();
         });
     }
 
-    fn start_backup(&mut self, ctx: &egui::Context) {
-        let mut req = BackupRequest {
+    fn start_backup(&mut self, _ctx: &egui::Context) {
+        let req = BackupRequest {
             dest: PathBuf::from(self.dest.trim()),
             folders: self.folders.iter().filter(|f| f.selected && f.available()).cloned().collect(),
             custom: self.custom.clone(),
@@ -376,46 +449,16 @@ impl App {
             self.push_log(Level::Warn, "Rien à sauvegarder : sélectionnez au moins un dossier ou un profil".into());
             return;
         }
-        // Rappel : les mots de passe des navigateurs ne sont pas repris
-        if let Some(msg) = profiles::password_reminder(&req.profiles) {
-            let answer = rfd::MessageDialog::new()
-                .set_title("Mots de passe des navigateurs")
-                .set_description(format!("{msg}\n\nContinuer la sauvegarde ?"))
-                .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if answer != rfd::MessageDialogResult::Yes {
-                self.push_log(Level::Warn, "Sauvegarde annulée : exportez d'abord les mots de passe des navigateurs".into());
-                return;
-            }
-        }
-        // Les mots de passe Wi-Fi sont écrits en clair : à confirmer, la destination est souvent un partage
-        if req.options.wifi {
-            let shared_dir = if crate::util::is_remote(&req.dest) { " (dossier réseau : vérifiez qui peut y accéder)" } else { "" };
-            let answer = rfd::MessageDialog::new()
-                .set_title("Réseaux Wi-Fi")
-                .set_description(format!(
-                    "Les mots de passe Wi-Fi seront enregistrés EN CLAIR dans :\n{}{shared_dir}\n\n\
-                     Toute personne qui a accès à ce dossier pourra les lire.\n\n\
-                     Oui : inclure les réseaux Wi-Fi\nNon : sauvegarder sans le Wi-Fi\nAnnuler : ne rien sauvegarder",
-                    req.dest.display()
-                ))
-                .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::YesNoCancel)
-                .show();
-            match answer {
-                rfd::MessageDialogResult::Yes => {}
-                rfd::MessageDialogResult::No => {
-                    req.options.wifi = false;
-                    self.push_log(Level::Info, "Réseaux Wi-Fi exclus de cette sauvegarde".into());
-                }
-                _ => {
-                    self.push_log(Level::Warn, "Sauvegarde annulée".into());
-                    return;
-                }
-            }
-        }
+        // Confirmations dans des fenêtres de l'application (mots de passe des navigateurs, Wi-Fi en clair)
+        let passwords = profiles::password_pages(&req.profiles);
+        let ask_wifi = req.options.wifi;
+        self.pending_backup = Some(PendingBackup { req, passwords, ask_wifi });
+    }
+
+    fn run_backup(&mut self, ctx: &egui::Context, req: BackupRequest) {
+        let estimate = self.selected_sources().iter().map(|(_, p, _)| self.stats.iter().find(|s| &s.path == p).map_or(0, |s| s.size)).sum();
         self.begin("Sauvegarde");
+        self.estimate = estimate;
         self.push_log(Level::Info, format!("Sauvegarde vers {}", req.dest.display()));
         let (tx, ctx, shared, settings) = (self.tx.clone(), ctx.clone(), self.shared.clone(), self.settings.clone());
         std::thread::spawn(move || {
@@ -435,32 +478,17 @@ impl App {
         !self.source.trim().is_empty() && self.source_checked == self.source && !self.source_pending
     }
 
-    fn start_restore(&mut self, ctx: &egui::Context) {
+    fn start_restore(&mut self, _ctx: &egui::Context) {
         if !self.restore_ready() {
             self.push_log(Level::Warn, "Sauvegarde en cours de vérification : relancez la restauration dans un instant".into());
             return;
         }
         // Restaurer remplace des fichiers de ce poste : toujours confirmé, avec la sauvegarde concernée
-        let me = machine_name();
-        let other = self.source_machine.as_ref().filter(|m| !m.eq_ignore_ascii_case(&me));
-        let answer = rfd::MessageDialog::new()
-            .set_title("Restauration")
-            .set_description(format!(
-                "Restaurer sur ce poste ({me}) :\n{}\n{}\n\n{}\
-                 Les fichiers modifiés sur ce poste depuis la sauvegarde sont conservés ; les autres sont remplacés \
-                 par ceux de la sauvegarde.\n\nContinuer ?",
-                self.source.trim(),
-                self.source_info,
-                other.map(|m| format!("⚠ Cette sauvegarde vient d'un autre poste ({m}).\n\n")).unwrap_or_default()
-            ))
-            .set_level(if other.is_some() { rfd::MessageLevel::Warning } else { rfd::MessageLevel::Info })
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if answer != rfd::MessageDialogResult::Yes {
-            self.push_log(Level::Info, "Restauration annulée".into());
-            return;
-        }
-        let req = RestoreRequest { source: PathBuf::from(self.source.trim()), options: self.restore_options.clone(), restore_profiles: self.restore_profiles };
+        self.pending_restore =
+            Some(RestoreRequest { source: PathBuf::from(self.source.trim()), options: self.restore_options.clone(), restore_profiles: self.restore_profiles });
+    }
+
+    fn run_restore(&mut self, ctx: &egui::Context, req: RestoreRequest) {
         self.begin("Restauration");
         self.push_log(Level::Info, format!("Restauration depuis {}", req.source.display()));
         let (tx, ctx, shared, settings) = (self.tx.clone(), ctx.clone(), self.shared.clone(), self.settings.clone());
@@ -559,7 +587,8 @@ impl App {
                         self.push_log(Level::Info, format!("{} sauvegarde(s) trouvée(s) aux emplacements par défaut", self.found.len()));
                     }
                 }
-                Msg::Stats(s) => {
+                Msg::Stats(s, free) => {
+                    self.analysis_free = free;
                     let (size, files) = s.iter().fold((0, 0), |a, x| (a.0 + x.size, a.1 + x.files));
                     for x in &s {
                         let l = if x.available { Level::Info } else { Level::Warn };
@@ -668,10 +697,12 @@ impl App {
 const GAP: f32 = 8.0;
 /// Hauteur d'une ligne du journal (police à chasse fixe 12 + interligne)
 const LOG_LINE: f32 = 20.0;
+/// Hauteur du journal (lignes visibles)
+const LOG_HEIGHT: f32 = 7.0 * LOG_LINE;
 
 /// Répartit une liste en `n` colonnes (lecture de haut en bas), une seule si la place manque.
 fn in_columns<T>(ui: &mut egui::Ui, n: usize, items: &mut [T], mut f: impl FnMut(&mut egui::Ui, &mut T)) {
-    let n = n.clamp(1, (ui.available_width() / 240.0).max(1.0) as usize);
+    let n = n.clamp(1, (ui.available_width() / 220.0).max(1.0) as usize);
     let per = items.len().div_ceil(n).max(1);
     if n == 1 {
         items.iter_mut().for_each(|it| f(ui, it));
@@ -692,6 +723,19 @@ fn switches(ui: &mut egui::Ui, dark: bool, n: usize, items: &mut [(&mut bool, &s
             r.on_hover_text(*tip);
         }
     });
+}
+
+/// Nombre avec séparateur de milliers (espace fine insécable) : 153 262.
+fn group_digits(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push('\u{202F}');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Temps restant lisible, arrondi (évite un affichage qui saute à chaque image).
@@ -746,9 +790,9 @@ impl eframe::App for App {
         self.drain(&ctx);
 
         // Raccourcis clavier (pas pendant la saisie : Ctrl+A sélectionne le texte d'un champ)
-        let typing = ctx.egui_wants_keyboard_input();
-        let (a, s, r, x, t) = if typing {
-            (false, false, false, false, false)
+        let typing = ctx.egui_wants_keyboard_input() || self.dialog_open();
+        let (a, s, r, x, t, j) = if typing {
+            (false, false, false, false, false, false)
         } else {
             ctx.input(|i| {
                 let c = i.modifiers.command;
@@ -758,9 +802,13 @@ impl eframe::App for App {
                     c && i.key_pressed(egui::Key::R),
                     c && i.key_pressed(egui::Key::X),
                     c && i.key_pressed(egui::Key::T),
+                    c && i.key_pressed(egui::Key::J),
                 )
             })
         };
+        if j {
+            self.show_log = !self.show_log;
+        }
         if t {
             let d = !self.dark;
             self.set_theme(&ctx, d);
@@ -794,6 +842,29 @@ impl eframe::App for App {
 
         let pal = style::palette(self.dark);
 
+        // ── Panneaux du bas, sur toute la largeur : journal (sur demande) et progression (pendant une opération)
+        let mut bottom_h = 0.0;
+        if self.show_log {
+            bottom_h += egui::Panel::bottom("journal")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(18, 8)))
+                .show(ui, |ui| self.ui_journal(ui))
+                .response
+                .rect
+                .height();
+        }
+        if self.busy() && self.running != Some("Analyse") {
+            bottom_h += egui::Panel::bottom("progress")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(18, 8)))
+                .show(ui, |ui| self.ui_progress(ui))
+                .response
+                .rect
+                .height();
+        }
+
         // ── Barre latérale
         egui::Panel::left("nav")
             .exact_size(180.0)
@@ -802,36 +873,57 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(14, 18)))
             .show(ui, |ui| self.ui_sidebar(ui, &ctx));
 
-        // ── Dock du bas : actions, progression, journal
-        egui::Panel::bottom("dock")
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(pal.sidebar).inner_margin(egui::Margin::symmetric(18, 8)))
-            .show(ui, |ui| self.ui_dock(ui, &ctx));
-
         // ── Contenu
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(18, 12))).show(ui, |ui| {
-            let busy = self.busy();
-            let (title, sub) = match self.tab {
-                Tab::Backup => ("Sauvegarde", "Choisissez ce qui doit être copié, puis lancez la sauvegarde."),
-                Tab::Restore => ("Restauration", "Remettez les données d'une sauvegarde sur ce poste. Rien n'est supprimé."),
-                Tab::Settings => ("Réglages", "Performance et valeurs par défaut."),
-            };
-            // Titre et explication sur une seule ligne
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(22.0).strong());
-                ui.add_space(8.0);
-                ui.label(RichText::new(sub).color(pal.weak));
-            });
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().id_salt("main").auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_enabled_ui(!busy, |ui| match self.tab {
-                    Tab::Backup => self.ui_backup(ui),
-                    Tab::Restore => self.ui_restore(ui, &ctx),
-                    Tab::Settings => self.ui_settings(ui),
-                });
-            });
+        let central_h = egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(18, 12))).show(ui, |ui| {
+            // Fenêtre agrandie : le contenu garde sa largeur normale, centré (pas de colonnes étirées)
+            let full = ui.available_rect_before_wrap();
+            let w = full.width().min(CONTENT_W);
+            let rect = egui::Rect::from_min_size(egui::pos2(full.center().x - w / 2.0, full.min.y), egui::vec2(w, full.height()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| self.ui_content(ui, &ctx)).inner
         });
+        let (central_need, tab_need, tab_avail) = central_h.inner;
+        self.frames += 1;
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        // Taille différente de celle donnée par le programme : redimensionnée à la main (ou en cours)
+        let zoom = ctx.zoom_factor();
+        let actual = ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width() * zoom, r.height() * zoom]);
+        let moved = maximized
+            || match (self.expected, actual) {
+                (Some(e), Some(a)) => (e[0] - a[0]).abs() > 4.0 || (e[1] - a[1]).abs() > 4.0,
+                _ => true,
+            };
+        if !self.fit_pending && self.frames >= 6 {
+            self.user_sized |= moved;
+        }
+        if self.fit_pending {
+            // Au démarrage, une fois la mise en page stable : fenêtre = onglet le plus haut, centrée
+            if self.frames >= 3 {
+                self.fit_pending = false;
+                self.base_h = central_need.ceil();
+                self.apply_layout(&ctx, bottom_h, true);
+            }
+        } else if self.frames >= 2 && (bottom_h - self.bottom_applied).abs() > 1.0 {
+            // Journal ouvert ou fermé, progression affichée ou retirée : la fenêtre grandit ou rapetisse d'autant
+            self.apply_layout(&ctx, bottom_h, false);
+        } else if !self.user_sized && !moved && self.frames >= 6 && tab_need > tab_avail + 2.0 && self.can_grow(&ctx, bottom_h) {
+            // Un onglet a grandi (versions des applications d'une sauvegarde…) : fenêtre plus haute, tant que
+            // l'écran le permet (sinon l'onglet défile ; la taille du texte ne change pas)
+            self.base_h += (tab_need - tab_avail).ceil();
+            self.apply_layout(&ctx, bottom_h, false);
+        }
+
+        if self.show_analysis {
+            self.ui_analysis(&ctx);
+        }
+        if self.pending_backup.is_some() {
+            self.ui_confirm_backup(&ctx);
+        }
+        if self.pending_restore.is_some() {
+            self.ui_confirm_restore(&ctx);
+        }
+        if self.about {
+            self.ui_about(&ctx);
+        }
     }
 }
 
@@ -880,150 +972,607 @@ impl App {
             }
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            if style::icon_button(ui, style::icon::INFO, "À propos").clicked() {
+                self.about = true;
+            }
+            let hint = if self.show_log { "Masquer le journal (Ctrl+J)" } else { "Afficher le journal (Ctrl+J)" };
+            if style::icon_button(ui, style::icon::REPORT, "Journal").on_hover_text(hint).clicked() {
+                self.show_log = !self.show_log;
+            }
             let (ic, txt) = if self.dark { (style::icon::SUN, "Thème clair") } else { (style::icon::MOON, "Thème sombre") };
             if style::icon_button(ui, ic, txt).on_hover_text("Ctrl+T").clicked() {
                 let d = !self.dark;
                 self.set_theme(ctx, d);
             }
-            ui.label(RichText::new("Ctrl+A analyser · S sauvegarder\nR restaurer · X annuler").size(11.0).color(pal.weak));
+            ui.label(RichText::new("Ctrl+A analyser · S sauvegarder\nR restaurer · X annuler\nJ journal · T thème").size(11.0).color(pal.weak));
         });
     }
 
-    fn ui_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let pal = style::palette(self.dark);
-        let busy = self.busy();
+    /// Contenu d'un onglet ; renvoie sa hauteur.
+    fn ui_tab(&mut self, tab: Tab, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) -> f32 {
+        ui.add_enabled_ui(!busy, |ui| match tab {
+            Tab::Backup => self.ui_backup(ui),
+            Tab::Restore => self.ui_restore(ui, ctx),
+            Tab::Settings => self.ui_settings(ui),
+        })
+        .response
+        .rect
+        .height()
+    }
 
-        // Ligne d'actions
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!busy, |ui| match self.tab {
-                Tab::Backup => {
-                    if style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").clicked() {
-                        self.start_backup(ctx);
-                    }
-                    if style::icon_button(ui, style::icon::SEARCH, "Analyser").clicked() {
-                        self.start_analyze(ctx);
-                    }
+    fn ui_about(&mut self, ctx: &egui::Context) {
+        let (dark, pal) = (self.dark, style::palette(self.dark));
+        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+        let head = style::DialogHead { icon: style::icon::INFO, tone: style::ACCENT, title: "À propos de WinBackup", subtitle: &version };
+        let modal = style::dialog(ctx, "about", dark, head, 400.0, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(logo) = &self.logo {
+                    ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(56.0, 56.0)));
                 }
-                Tab::Restore => {
-                    ui.add_enabled_ui(self.restore_ready(), |ui| {
-                        if style::primary_button(ui, style::icon::RESTORE, "Restaurer").clicked() {
-                            self.start_restore(ctx);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("WinBackup").size(20.0).strong());
+                    ui.add(egui::Label::new(RichText::new(env!("CARGO_PKG_DESCRIPTION")).color(pal.weak)).wrap());
+                });
+            });
+            ui.add_space(12.0);
+            egui::Frame::new()
+                .fill(pal.field)
+                .stroke(egui::Stroke::new(1.0, pal.card_stroke))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::Grid::new("about_grid").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+                        for (k, v) in [("Version", env!("CARGO_PKG_VERSION")), ("Auteur", env!("CARGO_PKG_AUTHORS")), ("Licence", env!("CARGO_PKG_LICENSE"))] {
+                            ui.label(RichText::new(k).color(pal.weak));
+                            ui.label(RichText::new(v).strong());
+                            ui.end_row();
                         }
                     });
-                }
-                Tab::Settings => {}
+                });
+            ui.add_space(10.0);
+            ui.hyperlink_to(RichText::new("Code source et versions sur GitHub").color(style::ACCENT), "https://github.com/aubierr/Winbackup-Rust/releases");
+            style::dialog_buttons(ui, dark, |ui| style::plain_button(ui, "Fermer").clicked())
+        });
+        if modal.inner || modal.should_close() {
+            self.about = false;
+        }
+    }
+
+    /// Confirmations avant une sauvegarde : mots de passe des navigateurs, puis Wi-Fi en clair.
+    fn ui_confirm_backup(&mut self, ctx: &egui::Context) {
+        let (dark, pal) = (self.dark, style::palette(self.dark));
+        let Some(pb) = &self.pending_backup else { return };
+        enum Answer {
+            None,
+            Cancel,
+            Continue,
+            NoWifi,
+        }
+        let mut answer = Answer::None;
+        if !pb.passwords.is_empty() {
+            let head = style::DialogHead {
+                icon: style::icon::WARNING,
+                tone: style::WARN,
+                title: "Mots de passe des navigateurs",
+                subtitle: "Ils ne seront pas repris sur le nouveau poste",
+            };
+            let modal = style::dialog(ctx, "confirm_passwords", dark, head, 470.0, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        "Ils sont chiffrés avec votre compte Windows. Exportez-les avant de continuer \
+                         (gestionnaire de mots de passe du navigateur > Exporter), ou activez la synchronisation du navigateur.",
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(pal.field)
+                    .stroke(egui::Stroke::new(1.0, pal.card_stroke))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (name, url) in &pb.passwords {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(*name).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Copier").on_hover_text("Copier l'adresse, à coller dans le navigateur").clicked() {
+                                        ui.ctx().copy_text(url.to_string());
+                                    }
+                                    ui.label(RichText::new(*url).monospace().color(pal.weak));
+                                });
+                            });
+                        }
+                    });
+                style::dialog_buttons(ui, dark, |ui| {
+                    let go = style::primary_button(ui, style::icon::BACKUP, "Continuer").clicked();
+                    let stop = style::plain_button(ui, "Annuler").clicked();
+                    (go, stop)
+                })
             });
-            if busy && style::icon_button(ui, style::icon::CANCEL, "Annuler").clicked() {
-                self.shared.cancel.store(true, Relaxed);
+            let (go, stop) = modal.inner;
+            if stop || modal.should_close() {
+                answer = Answer::Cancel;
+            } else if go {
+                answer = Answer::Continue;
             }
+            match answer {
+                Answer::Cancel => {
+                    self.pending_backup = None;
+                    self.push_log(Level::Warn, "Sauvegarde annulée : exportez d'abord les mots de passe des navigateurs".into());
+                }
+                Answer::Continue => {
+                    if let Some(pb) = &mut self.pending_backup {
+                        pb.passwords.clear();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if pb.ask_wifi {
+            let remote = crate::util::is_remote(&pb.req.dest);
+            let dest = pb.req.dest.display().to_string();
+            let head = style::DialogHead {
+                icon: style::icon::WARNING,
+                tone: style::WARN,
+                title: "Réseaux Wi-Fi",
+                subtitle: "Les mots de passe Wi-Fi sont enregistrés en clair",
+            };
+            let modal = style::dialog(ctx, "confirm_wifi", dark, head, 470.0, |ui| {
+                ui.label("Ils seront écrits, lisibles, dans :");
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(pal.field)
+                    .stroke(egui::Stroke::new(1.0, pal.card_stroke))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(style::icon_text(style::icon::FOLDER, 14.0).color(style::ACCENT));
+                            ui.add(egui::Label::new(RichText::new(&dest).monospace()).wrap());
+                        });
+                    });
+                ui.add_space(10.0);
+                let warn = if remote {
+                    "Dossier réseau : toute personne qui a accès à ce partage pourra les lire. Vérifiez qui peut y accéder."
+                } else {
+                    "Toute personne qui a accès à ce dossier pourra les lire."
+                };
+                style::notice(ui, dark, style::icon::WARNING, style::WARN, warn);
+                style::dialog_buttons(ui, dark, |ui| {
+                    let with = style::primary_button(ui, style::icon::CHECK, "Inclure le Wi-Fi").clicked();
+                    let without = style::plain_button(ui, "Sans le Wi-Fi").clicked();
+                    let stop = style::plain_button(ui, "Annuler").clicked();
+                    (with, without, stop)
+                })
+            });
+            let (with, without, stop) = modal.inner;
+            if stop || modal.should_close() {
+                answer = Answer::Cancel;
+            } else if without {
+                answer = Answer::NoWifi;
+            } else if with {
+                answer = Answer::Continue;
+            }
+            match answer {
+                Answer::Cancel => {
+                    self.pending_backup = None;
+                    self.push_log(Level::Warn, "Sauvegarde annulée".into());
+                }
+                Answer::NoWifi => {
+                    if let Some(pb) = &mut self.pending_backup {
+                        pb.req.options.wifi = false;
+                        pb.ask_wifi = false;
+                    }
+                    self.push_log(Level::Info, "Réseaux Wi-Fi exclus de cette sauvegarde".into());
+                }
+                Answer::Continue => {
+                    if let Some(pb) = &mut self.pending_backup {
+                        pb.ask_wifi = false;
+                    }
+                }
+                Answer::None => {}
+            }
+            return;
+        }
+        // Tout est confirmé
+        if let Some(pb) = self.pending_backup.take() {
+            self.run_backup(ctx, pb.req);
+        }
+    }
+
+    /// Confirmation avant une restauration (remplace des fichiers de ce poste).
+    fn ui_confirm_restore(&mut self, ctx: &egui::Context) {
+        let (dark, pal) = (self.dark, style::palette(self.dark));
+        let me = machine_name();
+        let other = self.source_machine.clone().filter(|m| !m.eq_ignore_ascii_case(&me));
+        let subtitle = format!("Sur ce poste : {me}");
+        let head = style::DialogHead { icon: style::icon::RESTORE, tone: style::ACCENT, title: "Restaurer la sauvegarde", subtitle: &subtitle };
+        let (source, info) = (self.source.trim().to_string(), self.source_info.clone());
+        let modal = style::dialog(ctx, "confirm_restore", dark, head, 480.0, |ui| {
+            egui::Frame::new()
+                .fill(pal.field)
+                .stroke(egui::Stroke::new(1.0, pal.card_stroke))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(style::icon_text(style::icon::FOLDER, 14.0).color(style::ACCENT));
+                        ui.add(egui::Label::new(RichText::new(&source).monospace()).wrap());
+                    });
+                    if !info.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&info).size(12.5).color(pal.weak)).wrap());
+                    }
+                });
+            ui.add_space(10.0);
+            if let Some(m) = &other {
+                style::notice(ui, dark, style::icon::WARNING, style::WARN, format!("Cette sauvegarde vient d'un autre poste ({m})."));
+                ui.add_space(8.0);
+            }
+            style::notice(
+                ui,
+                dark,
+                style::icon::CHECK,
+                style::OK,
+                "Les fichiers modifiés sur ce poste depuis la sauvegarde sont conservés ; les autres sont remplacés par ceux de la sauvegarde.",
+            );
+            style::dialog_buttons(ui, dark, |ui| {
+                let go = style::primary_button(ui, style::icon::RESTORE, "Restaurer").clicked();
+                let stop = style::plain_button(ui, "Annuler").clicked();
+                (go, stop)
+            })
+        });
+        let (go, stop) = modal.inner;
+        if stop || modal.should_close() {
+            self.pending_restore = None;
+            self.push_log(Level::Info, "Restauration annulée".into());
+        } else if go {
+            if let Some(req) = self.pending_restore.take() {
+                self.run_restore(ctx, req);
+            }
+        }
+    }
+
+    /// Fenêtre = mise en page (largeur fixe en points, hauteur `base_h` + panneaux du bas) à l'échelle choisie à
+    /// l'ouverture. `center` : premier ajustement (choix de l'échelle, fenêtre centrée) ; sinon le haut reste en
+    /// place (remontée seulement si le bas sortirait de l'écran).
+    fn apply_layout(&mut self, ctx: &egui::Context, bottom_h: f32, center: bool) {
+        let delta = bottom_h - self.bottom_applied;
+        self.bottom_applied = bottom_h;
+        self.frames = 0;
+        let Some((area, origin)) = self.screen else { return };
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let avail = [area[0] - FRAME[0], area[1] - FRAME[1]];
+        // Points de l'écran (échelle 1) = points de l'interface × zoom
+        let old = ctx.zoom_factor();
+        // Taille du texte (zoom) choisie une seule fois, à l'ouverture : la mise en page + la bande de progression
+        // doivent tenir dans la zone utile. Ensuite elle ne change plus.
+        let z = if center { (avail[0] / BASE_SIZE[0]).min(avail[1] / (self.base_h + PROGRESS_H + bottom_h)).clamp(MIN_ZOOM, 1.0) } else { old };
+        // Hauteur minimale = tout le contenu (la fenêtre ne peut pas être plus petite que ce qu'elle affiche)
+        let min = [(BASE_SIZE[0] * z).min(avail[0]), ((self.base_h + bottom_h) * z).min(avail[1])];
+        let size = if self.user_sized {
+            // Taille choisie par l'utilisateur : seulement allongée ou raccourcie de la hauteur du panneau
+            let Some(cur) = ctx.input(|i| i.viewport().inner_rect) else { return };
+            [(cur.width() * old).max(min[0]), (cur.height() * old + delta * old).clamp(min[1], avail[1])]
+        } else {
+            min
+        };
+        self.expected = (!self.user_sized).then_some(size);
+        let pos = if center {
+            fit_in(area, origin, size).pos
+        } else {
+            ctx.input(|i| i.viewport().outer_rect).map(|r| {
+                let (left, top) = (r.min.x * old, r.min.y * old);
+                let limit = origin[1] + area[1];
+                [left, if top + FRAME[1] + size[1] > limit { (limit - FRAME[1] - size[1]).max(origin[1]) } else { top }]
+            })
+        };
+        if (z - old).abs() > 1e-4 {
+            ctx.set_zoom_factor(z);
+        }
+        // Les commandes de fenêtre sont en points zoomés, convertis avec le zoom actuel (le nouveau ne s'applique
+        // qu'à l'image suivante)
+        let pts = |v: [f32; 2]| egui::vec2(v[0] / old, v[1] / old);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(pts(min)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(pts(size)));
+        if let Some(p) = pos {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pts(p).to_pos2()));
+        }
+    }
+
+    /// Titre, actions et onglet courant ; renvoie (hauteur nécessaire, hauteur de l'onglet, hauteur disponible).
+    fn ui_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> (f32, f32, f32) {
+        let ctx = ctx.clone();
+        let top = ui.cursor().min.y;
+        let busy = self.busy();
+        self.ui_header(ui, &ctx);
+        ui.add_space(6.0);
+        let tab = self.tab;
+        let out = egui::ScrollArea::vertical().id_salt("main").auto_shrink([false, false]).show(ui, |ui| self.ui_tab(tab, ui, &ctx, busy));
+        let mut need = out.inner;
+        // Ajustement de la fenêtre : les autres onglets sont mesurés aussi (dessinés invisibles)
+        if self.fit_pending {
+            for t in [Tab::Backup, Tab::Restore, Tab::Settings] {
+                if t != tab {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(out.inner_rect).invisible());
+                    need = need.max(self.ui_tab(t, &mut child, &ctx, busy));
+                }
+            }
+        }
+        // Hauteur nécessaire (titre + contenu complet + marge du bas), hauteur disponible pour le contenu
+        (out.inner_rect.min.y - top + need + 14.0, out.inner, out.inner_rect.height())
+    }
+
+    /// La fenêtre peut-elle encore grandir (sans dépasser l'écran) ?
+    fn can_grow(&self, ctx: &egui::Context, bottom_h: f32) -> bool {
+        self.screen.is_some_and(|(area, _)| (self.base_h + bottom_h) * ctx.zoom_factor() < area[1] - FRAME[1])
+    }
+
+    /// Titre de l'onglet, explication, actions et état, sur une ligne.
+    fn ui_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = style::palette(self.dark);
+        let busy = self.busy();
+        let (title, sub) = match self.tab {
+            Tab::Backup => ("Sauvegarde", "Choisissez ce qui doit être copié, puis lancez la sauvegarde."),
+            Tab::Restore => ("Restauration", "Remettez les données d'une sauvegarde sur ce poste. Rien n'est supprimé."),
+            Tab::Settings => ("Réglages", "Performance et valeurs par défaut."),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(22.0).strong());
+            ui.add_space(8.0);
+            // L'explication cède la place aux boutons si la fenêtre est étroite
+            let buttons_w = match self.tab {
+                Tab::Backup => 400.0,
+                Tab::Restore => 330.0,
+                Tab::Settings => 160.0,
+            };
+            let w = (ui.available_width() - buttons_w).max(0.0);
+            ui.allocate_ui_with_layout(egui::vec2(w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(sub).color(pal.weak)).truncate());
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if busy {
-                    return;
-                }
-                if let Some(o) = &self.last_outcome {
-                    if let Some(r) = o.report.clone() {
-                        if style::icon_button(ui, style::icon::REPORT, "Rapport").clicked() {
-                            let _ = std::process::Command::new(crate::util::program_path("notepad")).arg(r).spawn();
-                        }
+                    if style::icon_button(ui, style::icon::CANCEL, "Annuler").on_hover_text("Ctrl+X").clicked() {
+                        self.shared.cancel.store(true, Relaxed);
                     }
+                } else if let Some(o) = &self.last_outcome {
                     if o.complete() {
                         style::chip(ui, "Terminé", style::OK);
                     } else if o.cancelled {
                         style::chip(ui, "Annulé", style::WARN);
                     } else {
-                        style::chip(ui, "Terminé avec des problèmes", style::ERR);
+                        style::chip(ui, "Problèmes", style::ERR);
+                    }
+                    if let Some(r) = o.report.clone() {
+                        if style::icon_button(ui, style::icon::REPORT, "Rapport").clicked() {
+                            let _ = std::process::Command::new(crate::util::program_path("notepad")).arg(r).spawn();
+                        }
                     }
                 } else {
                     style::chip(ui, "Prêt", pal.weak);
                 }
+                ui.add_enabled_ui(!busy, |ui| match self.tab {
+                    Tab::Backup => {
+                        if style::icon_button(ui, style::icon::SEARCH, "Analyser").on_hover_text("Ctrl+A").clicked() {
+                            self.start_analyze(ctx);
+                        }
+                        if style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").on_hover_text("Ctrl+S").clicked() {
+                            self.start_backup(ctx);
+                        }
+                    }
+                    Tab::Restore => {
+                        ui.add_enabled_ui(self.restore_ready(), |ui| {
+                            if style::primary_button(ui, style::icon::RESTORE, "Restaurer").on_hover_text("Ctrl+R").clicked() {
+                                self.start_restore(ctx);
+                            }
+                        });
+                    }
+                    Tab::Settings => {}
+                });
             });
         });
+    }
 
-        // Progression
-        if busy {
-            ui.add_space(6.0);
-            let sh = &self.shared;
-            let done_b = sh.done_bytes.load(Relaxed);
-            let (scanned_f, done_f, failed) = (sh.scanned_files.load(Relaxed), sh.done_files.load(Relaxed), sh.failed_files.load(Relaxed));
-            let what = self.running.unwrap_or("");
-            if what == "Analyse" {
+    /// Progression de la sauvegarde ou de la restauration (hauteur fixe).
+    fn ui_progress(&mut self, ui: &mut egui::Ui) {
+        let pal = style::palette(self.dark);
+        ui.set_height(PROGRESS_H - 16.0);
+        let sh = &self.shared;
+        let done_b = sh.done_bytes.load(Relaxed);
+        let (scanned_f, done_f, failed) = (sh.scanned_files.load(Relaxed), sh.done_files.load(Relaxed), sh.failed_files.load(Relaxed));
+        let what = self.running.unwrap_or("");
+        // Total de la barre : mesure complète (en parallèle de la copie) dès qu'elle est connue ;
+        // avant, la dernière analyse, sinon le volume des fichiers déjà trouvés (premier chiffre disponible).
+        let expected = sh.expected_bytes.load(Relaxed);
+        let found_b = sh.scanned_bytes.load(Relaxed);
+        let base = if expected > 0 {
+            expected
+        } else if self.estimate > 0 {
+            self.estimate
+        } else {
+            found_b
+        };
+        let total = if base > 0 { base.max(found_b).max(done_b) } else { 0 };
+        // Barre toujours présente (animée tant que le total n'est pas connu) : hauteur constante
+        let frac = if total > 0 { (done_b as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let bar = egui::ProgressBar::new(frac).fill(style::ACCENT).desired_height(14.0).corner_radius(egui::CornerRadius::same(7));
+        ui.add(if total > 0 { bar.show_percentage() } else { bar.animate(true) });
+        ui.horizontal(|ui| {
+            if total == 0 {
+                ui.spinner();
+            }
+            ui.label(RichText::new(what).strong());
+            ui.label(RichText::new(sh.current.lock().unwrap().clone()).color(pal.weak));
+            if total > 0 {
+                ui.label(RichText::new(format!("{done_f} / {scanned_f} fichiers")).color(pal.weak));
+                ui.label(RichText::new(format!("{} / {}", format_size(done_b), format_size(total))).color(pal.weak));
+            } else {
+                ui.label(RichText::new(format!("{done_f} fichiers traités")).color(pal.weak));
+                ui.label(RichText::new(format_size(done_b)).color(pal.weak));
+            }
+            if self.speed > 0.0 {
+                ui.label(RichText::new(format!("{}/s", format_size(self.speed as u64))).color(style::ACCENT));
+                // Temps restant seulement sur un total fiable (mesure complète ou analyse)
+                if let Some(eta) = remaining(if expected > 0 || self.estimate > 0 { total } else { 0 }, done_b, self.speed) {
+                    ui.label(RichText::new(format!("reste ≈ {eta}")).color(style::ACCENT));
+                }
+            }
+            if failed > 0 {
+                ui.label(RichText::new(format!("{failed} en échec")).color(style::ERR));
+            }
+        });
+    }
+
+    /// Journal, sur toute la largeur de la fenêtre (bouton Journal ou Ctrl+J).
+    fn ui_journal(&mut self, ui: &mut egui::Ui) {
+        let pal = style::palette(self.dark);
+        let dark = self.dark;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Journal").strong());
+            ui.label(RichText::new(format!("{} ligne(s)", self.log.len())).size(12.0).color(pal.weak));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(style::icon_text(style::icon::CANCEL, 12.0)).small().frame(false)).on_hover_text("Masquer (Ctrl+J)").clicked() {
+                    self.show_log = false;
+                }
+            });
+        });
+        egui::Frame::new().fill(pal.field).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("log")
+                .max_height(LOG_HEIGHT)
+                .min_scrolled_height(LOG_HEIGHT)
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (l, m) in &self.log {
+                        ui.label(RichText::new(m).color(level_color(*l, dark)).monospace());
+                    }
+                });
+        });
+    }
+
+    /// Fenêtre de l'analyse : en cours, puis chiffres clés, détail par dossier et espace libre sur la destination.
+    fn ui_analysis(&mut self, ctx: &egui::Context) {
+        let (dark, pal) = (self.dark, style::palette(self.dark));
+        let running = self.running == Some("Analyse");
+        let (size, files) = self.stats.iter().fold((0, 0), |a, x| (a.0 + x.size, a.1 + x.files));
+        let subtitle = if running { "Mesure des dossiers sélectionnés…".to_string() } else { format!("{} source(s) mesurée(s)", self.stats.len()) };
+        let head = style::DialogHead { icon: style::icon::SEARCH, tone: style::ACCENT, title: "Analyse", subtitle: &subtitle };
+        let (mut close, mut backup) = (false, false);
+        let modal = style::dialog(ctx, "analysis", dark, head, 520.0, |ui| {
+            if running {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Analyse des tailles en cours…");
+                    ui.label("Parcours des dossiers en cours…");
                 });
-            } else {
-                // Le total est mesuré en parallèle de la copie : barre et temps restant dès qu'il est connu
-                // (avant, la sauvegarde n'affiche que ce qui est déjà fait : les dossiers sont copiés pendant leur parcours).
-                let expected = sh.expected_bytes.load(Relaxed);
-                let total = if expected > 0 { expected.max(done_b) } else { 0 };
-                if total > 0 {
-                    let frac = (done_b as f32 / total as f32).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(frac).fill(style::ACCENT).desired_height(16.0).corner_radius(egui::CornerRadius::same(8)).show_percentage());
+                ui.label(RichText::new("Les fichiers sont seulement comptés : rien n'est copié.").size(12.5).color(pal.weak));
+                close = style::dialog_buttons(ui, dark, |ui| style::plain_button(ui, "Annuler").clicked());
+                if close {
+                    self.shared.cancel.store(true, Relaxed);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if total == 0 {
-                        ui.spinner();
-                    }
-                    ui.label(RichText::new(what).strong());
-                    ui.label(RichText::new(sh.current.lock().unwrap().clone()).color(pal.weak));
-                    if total > 0 {
-                        ui.label(RichText::new(format!("{done_f} / {scanned_f} fichiers")).color(pal.weak));
-                        ui.label(RichText::new(format!("{} / {}", format_size(done_b), format_size(total))).color(pal.weak));
-                    } else {
-                        ui.label(RichText::new(format!("{done_f} fichiers traités")).color(pal.weak));
-                        ui.label(RichText::new(format_size(done_b)).color(pal.weak));
-                    }
-                    if self.speed > 0.0 {
-                        ui.label(RichText::new(format!("{}/s", format_size(self.speed as u64))).color(style::ACCENT));
-                        if let Some(eta) = remaining(total, done_b, self.speed) {
-                            ui.label(RichText::new(format!("reste ≈ {eta}")).color(style::ACCENT));
+                return;
+            }
+            // Chiffres clés
+            let free = self.analysis_free;
+            ui.columns(3, |c| {
+                style::stat_tile(&mut c[0], dark, "Volume à copier", &format_size(size), pal.text);
+                style::stat_tile(&mut c[1], dark, "Fichiers", &group_digits(files), pal.text);
+                match free {
+                    Some(f) => style::stat_tile(&mut c[2], dark, "Libre sur la destination", &format_size(f), if f > size { style::OK } else { style::ERR }),
+                    None => style::stat_tile(&mut c[2], dark, "Libre sur la destination", "inconnu", pal.weak),
+                }
+            });
+            if let Some(f) = free {
+                ui.add_space(10.0);
+                let frac = if f > 0 { size as f32 / f as f32 } else { 1.0 };
+                let color = if frac > 1.0 {
+                    style::ERR
+                } else if frac > 0.8 {
+                    style::WARN
+                } else {
+                    style::ACCENT
+                };
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+                style::thin_bar(ui, dark, rect, frac, color);
+                let txt = if frac > 1.0 {
+                    "Espace insuffisant sur la destination".to_string()
+                } else {
+                    format!("La sauvegarde occupera {:.0} % de l'espace libre", (frac * 100.0).max(1.0))
+                };
+                ui.label(RichText::new(txt).size(12.5).color(if frac > 1.0 { style::ERR } else { pal.weak }));
+            }
+            // Détail par dossier, du plus gros au plus petit
+            ui.add_space(12.0);
+            ui.label(RichText::new("Détail").size(12.5).strong().color(pal.weak));
+            ui.add_space(2.0);
+            let mut rows: Vec<&SourceStat> = self.stats.iter().collect();
+            rows.sort_by(|a, b| b.available.cmp(&a.available).then(b.size.cmp(&a.size)));
+            let max = rows.iter().map(|r| r.size).max().unwrap_or(0).max(1);
+            let list_h = (ctx.content_rect().height() - 380.0).clamp(110.0, 300.0);
+            egui::Frame::new()
+                .fill(pal.field)
+                .stroke(egui::Stroke::new(1.0, pal.card_stroke))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                        for x in rows {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+                            let y = rect.center().y;
+                            let w = rect.width();
+                            let empty = !x.available || x.size == 0;
+                            let col = if empty { pal.weak } else { pal.text };
+                            let p = ui.painter();
+                            p.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, &x.name, egui::FontId::proportional(13.5), col);
+                            if x.available {
+                                let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + w * 0.40, y - 3.0), egui::vec2(w * 0.28, 6.0));
+                                style::thin_bar(ui, dark, bar, x.size as f32 / max as f32, style::ACCENT);
+                                let p = ui.painter();
+                                p.text(
+                                    egui::pos2(rect.left() + w * 0.83, y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    format!("{} fich.", group_digits(x.files)),
+                                    egui::FontId::proportional(12.0),
+                                    pal.weak,
+                                );
+                                p.text(
+                                    egui::pos2(rect.right() - 4.0, y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    format_size(x.size),
+                                    egui::FontId::proportional(13.5),
+                                    col,
+                                );
+                            } else {
+                                p.text(egui::pos2(rect.right() - 4.0, y), egui::Align2::RIGHT_CENTER, "absent", egui::FontId::proportional(12.5), style::WARN);
+                            }
                         }
-                    }
-                    if failed > 0 {
-                        ui.label(RichText::new(format!("{failed} en échec")).color(style::ERR));
-                    }
+                    });
                 });
-            }
-        }
-
-        // Journal
-        ui.add_space(4.0);
-        let dark = self.dark;
-        let max_h = (ui.ctx().content_rect().height() - 330.0).max(120.0);
-        egui::CollapsingHeader::new(RichText::new("Journal").strong()).default_open(true).show(ui, |ui| {
-            // Poignée : tirer vers le haut pour agrandir, vers le bas pour réduire
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::drag());
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            }
-            let resp = resp.on_hover_text("Tirer pour agrandir ou réduire le journal · double-clic : agrandir / réduire");
-            if resp.dragged() {
-                self.log_height -= resp.drag_delta().y;
-            }
-            let c = rect.center();
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(c, egui::vec2(48.0, 4.0)),
-                egui::CornerRadius::same(2),
-                if resp.hovered() || resp.dragged() { style::ACCENT } else { pal.card_stroke },
-            );
-            if resp.double_clicked() {
-                self.log_height = if self.log_height > 150.0 { 100.0 } else { max_h };
-            }
-            self.log_height = self.log_height.clamp(60.0, max_h);
-            // Hauteur choisie = maximum : le cadre ne montre pas de lignes vides
-            let h = self.log_height.min((self.log.len().max(2) as f32 * LOG_LINE).max(40.0));
-            egui::Frame::new().fill(pal.field).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("log").max_height(h).min_scrolled_height(h).stick_to_bottom(true).auto_shrink([false, false]).show(
-                    ui,
-                    |ui| {
-                        ui.set_width(ui.available_width());
-                        for (l, m) in &self.log {
-                            ui.label(RichText::new(m).color(level_color(*l, dark)).monospace());
-                        }
-                    },
-                );
+            (close, backup) = style::dialog_buttons(ui, dark, |ui| {
+                let b = style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").clicked();
+                let c = style::plain_button(ui, "Fermer").clicked();
+                (c, b)
             });
         });
+        // Fermer pendant la mesure l'arrête
+        let dismissed = modal.should_close();
+        if dismissed && running {
+            self.shared.cancel.store(true, Relaxed);
+        }
+        if close || backup || dismissed {
+            self.show_analysis = false;
+        }
+        if backup {
+            self.start_backup(ctx);
+        }
     }
 
     fn ui_backup(&mut self, ui: &mut egui::Ui) {
@@ -1078,6 +1627,24 @@ impl App {
                     }
                 }
             });
+            cols[0].add_space(GAP);
+            let o = &mut self.options;
+            style::card(&mut cols[0], dark, Some(style::icon::CHECK), "Fiabilité", |ui| {
+                switches(
+                    ui,
+                    dark,
+                    2,
+                    &mut [
+                        (&mut o.verify, "Vérifier après copie", "Compare source et copie : plus sûr, un peu plus long"),
+                        (&mut o.close_apps, "Fermer les applications", "Navigateurs, Outlook… (évite les fichiers verrouillés)"),
+                        (
+                            &mut o.update_apps,
+                            "Mettre à jour les applications",
+                            "Même version sur les deux postes (navigateurs, Thunderbird ; Outlook : écart signalé)",
+                        ),
+                    ],
+                );
+            });
 
             // Colonne droite : applications + système + options
             let ui = &mut cols[1];
@@ -1120,6 +1687,14 @@ impl App {
                         recheck = ui.small_button("Vérifier").clicked();
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(style::icon_text(style::icon::WARNING, 13.0).color(style::WARN));
+                    ui.label(
+                        RichText::new("Mots de passe des navigateurs non sauvegardés : exportez-les avant (ex. chrome://password-manager).")
+                            .size(12.5)
+                            .color(pal.weak),
+                    );
+                });
             });
             ui.add_space(GAP);
             let o = &mut self.options;
@@ -1144,37 +1719,10 @@ impl App {
                     ],
                 );
             });
-            ui.add_space(GAP);
-            style::card(ui, dark, Some(style::icon::CHECK), "Fiabilité", |ui| {
-                switches(
-                    ui,
-                    dark,
-                    2,
-                    &mut [
-                        (&mut o.verify, "Vérifier après copie", "Compare source et copie : plus sûr, un peu plus long"),
-                        (&mut o.close_apps, "Fermer les applications", "Navigateurs, Outlook… (évite les fichiers verrouillés)"),
-                        (
-                            &mut o.update_apps,
-                            "Mettre à jour les applications",
-                            "Même version sur les deux postes (navigateurs, Thunderbird ; Outlook : écart signalé)",
-                        ),
-                    ],
-                );
-            });
         });
         if self.options.wifi != wifi_before {
             self.wifi_auto = false;
         }
-        ui.add_space(GAP);
-        ui.horizontal(|ui| {
-            ui.label(style::icon_text(style::icon::WARNING, 13.0).color(style::WARN));
-            ui.label(
-                RichText::new("Les mots de passe des navigateurs ne sont pas sauvegardés : exportez-les avant (ex. chrome://password-manager).")
-                    .size(12.5)
-                    .color(pal.weak),
-            );
-        });
-        ui.add_space(8.0);
         if recheck {
             let ctx = ui.ctx().clone();
             self.check_apps(&ctx);
@@ -1354,7 +1902,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_in, load_icon, remaining};
+    use super::{fit_in, load_icon, remaining, start_zoom};
 
     #[test]
     fn window_icon_decodes() {
@@ -1365,20 +1913,20 @@ mod tests {
     #[test]
     fn window_fits_the_screen() {
         // Portable 1366×768 (barre des tâches 40 px) : on ne dépasse pas la zone utile
-        let f = fit_in([1366.0, 728.0], [0.0, 0.0]);
+        let f = fit_in([1366.0, 728.0], [0.0, 0.0], [1020.0, 900.0]);
         assert!(f.size[0] <= 1350.0 && f.size[1] <= 688.0, "{:?}", f.size);
         assert!(f.min_size[1] <= f.size[1]);
-        assert_eq!(f.log_height, 100.0);
-        // Écran 1920×1080 : plus grand que l'ancienne taille fixe, centré
-        let f = fit_in([1920.0, 1040.0], [0.0, 0.0]);
-        assert!(f.size[0] > 1020.0 && f.size[1] > 780.0, "{:?}", f.size);
-        assert!(f.log_height > 100.0);
+        // Grand écran : taille du contenu, pas plus, centrée
+        let f = fit_in([1920.0, 1040.0], [0.0, 0.0], [1020.0, 700.0]);
+        assert_eq!(f.size, [1020.0, 700.0]);
         let p = f.pos.unwrap();
-        assert!((p[0] - (1920.0 - 16.0 - f.size[0]) / 2.0).abs() < 1.0);
-        // Écran très large : largeur plafonnée
-        assert_eq!(fit_in([3440.0, 1400.0], [0.0, 0.0]).size[0], 1600.0);
+        assert!((p[0] - (1920.0 - 16.0 - 1020.0) / 2.0).abs() < 1.0);
+        // Écran étroit (1024×768) : interface réduite pour garder la mise en page sur deux colonnes
+        assert!((start_zoom([1024.0, 728.0]) - 1008.0 / 1240.0).abs() < 0.001);
+        assert_eq!(start_zoom([1920.0, 1040.0]), 1.0);
+        assert_eq!(start_zoom([400.0, 300.0]), super::MIN_ZOOM);
         // Second écran à gauche (coordonnées négatives)
-        let f = fit_in([1920.0, 1040.0], [-1920.0, 0.0]);
+        let f = fit_in([1920.0, 1040.0], [-1920.0, 0.0], [1020.0, 700.0]);
         assert!(f.pos.unwrap()[0] < 0.0);
     }
 

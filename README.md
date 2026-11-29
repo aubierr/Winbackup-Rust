@@ -1,9 +1,9 @@
-# WinBackup 3.4 (Rust)
+# WinBackup 3.5 (Rust)
 
 Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste Windows avant son remplacement
 (dossiers utilisateur, navigateurs, messagerie, bureau, lecteurs réseau, imprimantes, programmes).
 
-**Télécharger** : [`winbackup.exe`, dernière version](https://github.com/aubierr/Winbackup-Rust/releases/latest)
+**Télécharger** : [`winbackup_<version>.exe`, dernière version](https://github.com/aubierr/Winbackup-Rust/releases/latest)
 (un seul fichier, rien à installer).
 
 | | WinBackup 2.12 (.NET/WPF) | WinBackup 3.x (Rust) |
@@ -14,6 +14,18 @@ Réécriture en Rust de WinBackup : sauvegarde / restauration rapide d'un poste 
 
 Mesuré sur ce PC (SSD, 20 cœurs) : **133 000 fichiers / 4,7 Go sauvegardés en 20 s**, vérification complète en 0,5 s,
 seconde sauvegarde (incrémentale) en 1,7 s, analyse des tailles en 1,3 s.
+
+## Nouveautés de la 3.5 (interface)
+
+- **Fenêtre à la taille du contenu** : plus de plein écran ; la taille du texte est choisie à l'ouverture pour que tout
+  tienne sans défilement (de 1024 × 768 à 2560 × 1440), puis ne change plus. Fenêtre agrandie : contenu centré.
+- **Actions dans la ligne du titre** (Sauvegarder, Analyser, Restaurer, état, rapport) ; **journal** sur toute la largeur,
+  affiché à la demande (bouton Journal ou `Ctrl+J`, ouvert automatiquement en cas d'erreur).
+- **Analyse dans une fenêtre** : volume, nombre de fichiers, espace libre sur la destination, détail par dossier.
+- **Fenêtres de l'application** pour À propos et les confirmations (mots de passe des navigateurs, Wi-Fi, restauration)
+  au lieu des boîtes de message Windows.
+- **Progression** dès le début de la copie ; carte Fiabilité sous Dossiers ; version dans la barre de titre, dans les
+  propriétés de l'exe et dans son nom à la publication (`winbackup_3.5.0.exe`).
 
 ## Nouveautés de la 3.4 (sécurité et fiabilité)
 
@@ -167,7 +179,7 @@ cargo build --release      # → target\release\winbackup.exe
 
 La CI (GitHub Actions) vérifie le formatage (`cargo fmt --check`), `cargo clippy -- -D warnings` et les tests.
 Publier une version : passer `version` de `Cargo.toml` à la nouvelle valeur, puis pousser le tag correspondant
-(`git tag v3.4.0`, `git push origin v3.4.0`) : la release GitHub est créée avec l'exe, signé si la signature est
+(`git tag v3.5.0`, `git push origin v3.5.0`) : la release GitHub est créée avec l'exe `winbackup_<version>.exe`, signé si la signature est
 configurée (voir ci-dessous).
 
 ## Signature du code (code signing policy)
