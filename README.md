@@ -280,6 +280,8 @@ Publishing a release: update `version` in `Cargo.toml`, then push the matching t
 `git push origin v4.0.0`). CI creates the release with the `winbackup_<version>.exe` executable, signed when signing is
 configured.
 
+<a id="signature-du-code-code-signing-policy"></a>
+
 ## Code signing policy
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
