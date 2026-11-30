@@ -2061,6 +2061,7 @@ dependencies = [
  "eframe",
  "embed-resource",
  "png",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

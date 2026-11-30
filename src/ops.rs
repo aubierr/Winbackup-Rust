@@ -404,8 +404,6 @@ pub struct Options {
     pub taskbar: bool,
     pub verify: bool,
     pub close_apps: bool,
-    /// Met à jour les applications dont les profils sont repris, pour avoir la même version des deux côtés
-    pub update_apps: bool,
 }
 
 impl Options {
@@ -423,7 +421,6 @@ impl Options {
             taskbar: false,
             verify: true,
             close_apps: false,
-            update_apps: false,
         }
     }
 }
@@ -441,7 +438,6 @@ impl Default for Options {
             taskbar: false,
             verify: true,
             close_apps: true,
-            update_apps: true,
         }
     }
 }
@@ -646,15 +642,10 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         .collect();
     if !usable_profiles.is_empty() {
         shared.set_current("Versions des applications…");
-        let warnings =
-            timings.measure("Versions des applications", || appver::before_backup(&usable_profiles, &req.dest, req.options.update_apps, shared, log));
+        let warnings = timings.measure("Versions des applications", || appver::before_backup(&usable_profiles, &req.dest, log));
         for m in warnings {
             log(Level::Warn, m.clone());
             notes.push((Level::Warn, m));
-        }
-        // Un installateur peut avoir relancé l'application
-        if req.options.close_apps && req.options.update_apps {
-            profiles::close_processes(&usable_profiles.iter().map(|p| p.process).collect::<Vec<_>>());
         }
     }
     for p in &usable_profiles {
@@ -901,13 +892,10 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     if !restore_profiles.is_empty() {
         shared.set_current("Versions des applications…");
         let apps: Vec<&Profile> = restore_profiles.iter().collect();
-        let warnings = timings.measure("Versions des applications", || appver::before_restore(&apps, root, req.options.update_apps, shared, log));
+        let warnings = timings.measure("Versions des applications", || appver::before_restore(&apps, root, log));
         for m in warnings {
             log(Level::Warn, m.clone());
             notes.push((Level::Warn, m));
-        }
-        if req.options.close_apps && req.options.update_apps {
-            profiles::close_processes(&restore_profiles.iter().map(|p| p.process).collect::<Vec<_>>());
         }
     }
 

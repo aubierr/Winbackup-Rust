@@ -56,9 +56,9 @@ Pour les scripts ou un poste sans OpenGL :
 winbackup list
 winbackup analyze [--add DOSSIER]...
 winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,firefox|all] [--no-system] [--no-verify]
-                  [--no-close] [--network-drives] [--resolution] [--wifi] [--no-printers] [--taskbar] [--no-update]
+                  [--no-close] [--network-drives] [--resolution] [--wifi] [--no-printers] [--taskbar]
 winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--no-close] [--network-drives] [--resolution]
-                  [--no-wifi] [--no-printers] [--taskbar] [--no-update]
+                  [--no-wifi] [--no-printers] [--taskbar]
 ```
 
 En console, la résolution, les lecteurs réseau, les épinglés et le Wi-Fi (sauvegarde) sont à demander explicitement
@@ -104,19 +104,13 @@ arrêt forcé seulement après 6 s, dans la seule session de l'utilisateur.
 
 #### Versions des applications
 
-Option « Mettre à jour les applications », activée par défaut :
+Aucune application n'est mise à jour ni installée par WinBackup : les versions sont seulement relevées et comparées.
 
-- **Sauvegarde** : navigateurs et Thunderbird mis à jour par `winget`, versions notées dans `app_versions.json`.
-- **Dernière version connue** par le site de l'éditeur (Mozilla, Google, Microsoft, GitHub de Brave, Vivaldi, Opera),
-  winget sinon. Si winget est absent, échoue ou reste en retard, Firefox, Thunderbird, Chrome, Edge et Brave sont
-  installés depuis le site de l'éditeur (`curl.exe` de Windows), après vérification de la signature Authenticode de
-  l'éditeur exact.
-- **Restauration** : une application plus ancienne que sur l'ancien poste est amenée à la même version si winget (ou
-  Mozilla) la propose, sinon à la dernière disponible. Jamais de retour en arrière ni d'installation d'une application absente.
-- Outlook : écart signalé seulement (mise à jour par Office). Application ouverte : non mise à jour, signalée.
-- L'interface affiche l'état (à jour ou non ; ancien poste / ce poste) ; les écarts importants figurent dans le rapport.
-- winget peut demander les droits administrateur, est parfois en retard (Edge, Brave), et l'option accepte les licences
-  des logiciels mis à jour.
+- **Sauvegarde** : versions des navigateurs, de Thunderbird et d'Outlook notées dans `app_versions.json`.
+- **Dernière version publiée** lue sur le site officiel de l'éditeur (Mozilla, Google, Microsoft, GitHub de Brave,
+  Vivaldi, Opera) avec `curl.exe` de Windows ; l'interface signale les mises à jour disponibles, à faire soi-même.
+- **Restauration** : une application plus ancienne ou absente sur ce poste est signalée dans le rapport.
+- Outlook : version relevée, dernière version non consultée (mises à jour gérées par Office).
 
 ### Bureau, Wi-Fi, imprimantes, épinglés
 
@@ -238,9 +232,8 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
 - **Rôles** : auteur, relecteur et approbateur des signatures :
   [aubierr](https://github.com/aubierr). Chaque signature d'une release est approuvée manuellement.
 - **Confidentialité** : WinBackup n'envoie aucune donnée personnelle ni télémétrie. Il ne se connecte qu'à ce que
-  l'utilisateur choisit (dossier de sauvegarde, NAS) et, si l'option « Mettre à jour les applications » est active, aux
-  sites des éditeurs (Mozilla, Google, Microsoft, GitHub pour Brave, Vivaldi, Opera) et à `winget` pour connaître et
-  installer la dernière version des navigateurs.
+  l'utilisateur choisit (dossier de sauvegarde, NAS) et aux sites officiels des éditeurs (Mozilla, Google, Microsoft,
+  GitHub pour Brave, Vivaldi, Opera), en lecture seule, pour connaître la dernière version des navigateurs.
 
 Mise en place dans la CI : secret `SIGNPATH_API_TOKEN` et variables `SIGNPATH_ORGANIZATION_ID`,
 `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG` (fournis par SignPath une fois le projet accepté). Sans eux, la

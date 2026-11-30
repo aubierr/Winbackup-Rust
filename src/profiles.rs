@@ -73,12 +73,6 @@ fn current_session() -> u32 {
     s
 }
 
-/// Application ouverte, par n'importe quel utilisateur du poste (une mise à jour échouerait).
-pub fn is_running(process: &str) -> bool {
-    let p = process.to_lowercase();
-    !process.is_empty() && processes().iter().any(|(n, _, _)| *n == p)
-}
-
 /// Processus de la session de l'utilisateur (sur un serveur à plusieurs sessions, ceux des autres ne sont pas touchés).
 fn own_processes(wanted: &[String]) -> Vec<(String, u32)> {
     let me = current_session();

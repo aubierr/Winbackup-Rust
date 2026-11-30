@@ -148,6 +148,35 @@ pub fn set_dark(ctx: &egui::Context, dark: bool) {
     ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
 }
 
+/// Poignée de la fenêtre native (0 si inconnue).
+pub fn window_handle(w: &impl raw_window_handle::HasWindowHandle) -> isize {
+    match w.window_handle().map(|h| h.as_raw()) {
+        Ok(raw_window_handle::RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
+/// Barre de titre Windows aux couleurs du thème de l'application, quels que soient le thème de Windows et l'option
+/// « couleur d'accentuation sur les barres de titre ». Mode sombre (Windows 10 et 11) ; fond et texte de la barre
+/// (Windows 11 seulement, ignoré ailleurs).
+pub fn paint_title_bar(hwnd: isize, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER};
+    if hwnd == 0 {
+        return;
+    }
+    let p = palette(dark);
+    // COLORREF : 0x00BBGGRR
+    let colorref = |c: Color32| u32::from(c.r()) | u32::from(c.g()) << 8 | u32::from(c.b()) << 16;
+    let h = hwnd as windows_sys::Win32::Foundation::HWND;
+    let set = |attr: i32, v: u32| unsafe { DwmSetWindowAttribute(h, attr as u32, &v as *const u32 as *const _, 4) };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+    set(DWMWA_CAPTION_COLOR, colorref(p.sidebar));
+    set(DWMWA_TEXT_COLOR, colorref(p.text));
+    // Redessine la barre tout de suite (sinon elle garde parfois ses anciennes couleurs jusqu'au prochain clic)
+    unsafe { SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) };
+}
+
 // ───────────── Composants ─────────────
 
 pub fn icon_text(c: char, size: f32) -> RichText {

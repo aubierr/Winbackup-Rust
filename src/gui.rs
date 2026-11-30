@@ -161,6 +161,8 @@ struct App {
     last_outcome: Option<Outcome>,
     dark: bool,
     logo: Option<egui::TextureHandle>,
+    /// Fenêtre native, pour colorer sa barre de titre
+    hwnd: isize,
 }
 
 pub fn run() {
@@ -313,7 +315,14 @@ impl App {
             settings,
             tab: Tab::Backup,
             folders: paths::default_system_folders(),
-            profiles: profiles::all_profiles(),
+            // Profils présents sur ce poste : cochés par défaut, sauf Edge (installé partout, souvent inutilisé)
+            profiles: profiles::all_profiles()
+                .into_iter()
+                .map(|mut p| {
+                    p.selected = p.available() && p.name != "Edge";
+                    p
+                })
+                .collect(),
             custom: Vec::new(),
             options,
             restore_options,
@@ -354,7 +363,10 @@ impl App {
             last_outcome: None,
             dark,
             logo,
+            hwnd: style::window_handle(cc),
         };
+        // Avant le premier affichage : la barre de titre apparaît directement aux bonnes couleurs
+        style::paint_title_bar(app.hwnd, dark);
         app.search_backups(&cc.egui_ctx);
         app.check_apps(&cc.egui_ctx);
         let (tx, ctx, settings) = (app.tx.clone(), cc.egui_ctx.clone(), app.settings.clone());
@@ -504,7 +516,7 @@ impl App {
         });
     }
 
-    /// Versions installées et disponibles, en arrière-plan (sites des éditeurs, winget sinon).
+    /// Versions installées et dernières publiées (sites officiels des éditeurs), en arrière-plan. Rien n'est installé.
     fn check_apps(&mut self, ctx: &egui::Context) {
         if self.apps_checking {
             return;
@@ -518,8 +530,8 @@ impl App {
                 ctx.request_repaint();
             };
             let found: Vec<_> = names.iter().map(|n| (*n, appver::installed(n))).collect();
-            // Sans identifiant winget (Outlook) : mise à jour gérée par l'application
-            let checked = |i: &Option<appver::Installed>| i.as_ref().filter(|i| i.winget.is_some()).cloned();
+            // Outlook : mise à jour gérée par Office, pas de version publiée à consulter
+            let checked = |i: &Option<appver::Installed>| i.as_ref().filter(|i| i.tracked).cloned();
             for (n, i) in &found {
                 send(n, AppState { installed: i.clone(), latest: None, checking: checked(i).is_some() });
             }
@@ -682,6 +694,7 @@ impl App {
     fn set_theme(&mut self, ctx: &egui::Context, dark: bool) {
         self.dark = dark;
         crate::style::set_dark(ctx, dark);
+        crate::style::paint_title_bar(self.hwnd, dark);
         let theme = if dark { "Dark" } else { "Light" };
         self.settings.default_theme = theme.into();
         // Seul le thème est enregistré : les réglages modifiés mais pas encore validés ne le sont pas
@@ -883,6 +896,10 @@ impl eframe::App for App {
         });
         let (central_need, tab_need, tab_avail) = central_h.inner;
         self.frames += 1;
+        if self.frames == 2 {
+            // Après la synchronisation du thème par egui (qui redessine la barre de titre à sa façon)
+            style::paint_title_bar(self.hwnd, self.dark);
+        }
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         // Taille différente de celle donnée par le programme : redimensionnée à la main (ou en cours)
         let zoom = ctx.zoom_factor();
@@ -1637,11 +1654,6 @@ impl App {
                     &mut [
                         (&mut o.verify, "Vérifier après copie", "Compare source et copie : plus sûr, un peu plus long"),
                         (&mut o.close_apps, "Fermer les applications", "Navigateurs, Outlook… (évite les fichiers verrouillés)"),
-                        (
-                            &mut o.update_apps,
-                            "Mettre à jour les applications",
-                            "Même version sur les deux postes (navigateurs, Thunderbird ; Outlook : écart signalé)",
-                        ),
                     ],
                 );
             });
@@ -1673,7 +1685,7 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     let n = apps.values().filter(|s| appver::update_mark(s).0 == Mark::Update).count();
-                    let unknown = apps.values().any(|s| s.installed.as_ref().is_some_and(|i| i.winget.is_some()) && s.latest.is_none());
+                    let unknown = apps.values().any(|s| s.installed.as_ref().is_some_and(|i| i.tracked) && s.latest.is_none());
                     if self.apps_checking {
                         ui.spinner();
                         ui.label(RichText::new("Recherche des mises à jour…").size(12.5).color(pal.weak));
@@ -1837,11 +1849,6 @@ impl App {
                     (&mut o.taskbar, "Épinglés (barre, Démarrer)", "Redémarre l'explorateur (la barre des tâches clignote quelques secondes)"),
                     (&mut o.verify, "Vérifier après copie", ""),
                     (&mut o.close_apps, "Fermer les applications", "Navigateurs, Outlook… (évite les fichiers verrouillés)"),
-                    (
-                        &mut o.update_apps,
-                        "Mettre à jour les applications",
-                        "Même version sur les deux postes (navigateurs, Thunderbird ; Outlook : écart signalé)",
-                    ),
                 ],
             );
             admin_hint(ui, dark);

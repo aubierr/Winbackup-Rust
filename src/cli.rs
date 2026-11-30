@@ -14,10 +14,10 @@ Sans argument : interface graphique.
 Usage console :
   winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,...|all]
                     [--no-system] [--no-verify] [--no-close] [--network-drives] [--resolution]
-                    [--wifi] [--no-printers] [--taskbar] [--no-update]
+                    [--wifi] [--no-printers] [--taskbar]
   (--wifi : mots de passe Wi-Fi en clair dans la sauvegarde, à n'utiliser que vers un dossier protégé)
   winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--no-close] [--network-drives]
-                    [--resolution] [--no-wifi] [--no-printers] [--taskbar] [--no-update]
+                    [--resolution] [--no-wifi] [--no-printers] [--taskbar]
   (réinstallation des imprimantes IP : lancer la console en administrateur)
   winbackup analyze [--add DOSSIER]... [--profiles chrome,edge,...|all] [--no-system]
   (restore sans --from : la sauvegarde la plus récente des emplacements par défaut)
@@ -73,7 +73,7 @@ impl Args {
     }
 }
 
-const COMMON_FLAGS: [&str; 8] = ["--no-verify", "--no-close", "--network-drives", "--resolution", "--no-wifi", "--no-printers", "--taskbar", "--no-update"];
+const COMMON_FLAGS: [&str; 7] = ["--no-verify", "--no-close", "--network-drives", "--resolution", "--no-wifi", "--no-printers", "--taskbar"];
 
 /// Options acceptées par commande : (avec valeur, sans valeur).
 fn allowed(command: &str) -> (Vec<&'static str>, Vec<&'static str>) {
@@ -114,7 +114,6 @@ pub fn run(argv: &[String]) -> i32 {
         network_drives: a.flag("--network-drives"),
         verify: !a.flag("--no-verify") && settings.verify_after_copy,
         close_apps: !a.flag("--no-close"),
-        update_apps: !a.flag("--no-update"),
         // Sauvegarde : mots de passe Wi-Fi en clair, seulement sur demande ; restauration : réimport par défaut
         wifi: if argv[0] == "backup" { a.flag("--wifi") } else { !a.flag("--no-wifi") },
         printers: !a.flag("--no-printers"),

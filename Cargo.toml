@@ -13,6 +13,8 @@ winreg = "0.55"
 rfd = { version = "0.15", default-features = false }
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
 png = { version = "0.18.1", default-features = false }
+# Fenêtre native (barre de titre aux couleurs du thème) ; même version que celle d'eframe
+raw-window-handle = "0.6"
 
 [dependencies.windows-sys]
 version = "0.59"
@@ -36,6 +38,7 @@ features = [
   "Win32_System_SystemInformation",
   "Win32_UI_WindowsAndMessaging",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
   "Win32_Graphics_Printing",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",

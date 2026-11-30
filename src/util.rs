@@ -166,8 +166,6 @@ pub fn program_path(name: &str) -> PathBuf {
     match base {
         "explorer" => root.join("explorer.exe"),
         "powershell" => root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        // Alias d'exécution installé par le Programme d'installation d'application
-        "winget" => crate::paths::local_app_data().join(r"Microsoft\WindowsApps\winget.exe"),
         "netsh" | "reg" | "taskkill" | "pnputil" | "net" | "msiexec" | "notepad" | "curl" | "ping" => root.join("System32").join(format!("{base}.exe")),
         _ => p.to_path_buf(),
     }
