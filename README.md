@@ -13,7 +13,6 @@ messagerie, bureau, lecteurs réseau, imprimantes, Wi-Fi et programmes.
 - [Ce qui est sauvegardé](#ce-qui-est-sauvegardé)
 - [Fiabilité](#fiabilité)
 - [Limites connues](#limites-connues)
-- [Nouveautés](#nouveautés)
 - [Développement](#développement)
 - [Signature du code](#signature-du-code-code-signing-policy)
 - [Licence](#licence)
@@ -141,43 +140,6 @@ Propres à Windows et aux navigateurs, pas à WinBackup :
   extensions, y compris celles du store (signature des préférences liée au poste). La synchronisation les réinstalle.
 - **Applications non fermées** : leurs fichiers verrouillés en exclusivité (cookies, sessions) sont signalés dans le
   rapport comme non copiés ; les autres fichiers ouverts sont lus en partage.
-
-## Nouveautés
-
-### 3.5 — interface
-
-- **Fenêtre à la taille du contenu** : plus de plein écran ; la taille du texte est choisie à l'ouverture pour que tout
-  tienne sans défilement (de 1024 × 768 à 2560 × 1440), puis ne change plus. Fenêtre agrandie : contenu centré.
-- **Actions dans la ligne du titre** (Sauvegarder, Analyser, Restaurer, état, rapport) ; **journal** sur toute la largeur,
-  affiché à la demande (bouton Journal, ouvert automatiquement en cas d'erreur).
-- **Analyse dans une fenêtre** : volume, nombre de fichiers, espace libre sur la destination, détail par dossier.
-- **Fenêtres de l'application** pour À propos et les confirmations (mots de passe des navigateurs, Wi-Fi, restauration)
-  au lieu des boîtes de message Windows.
-- **Progression** dès le début de la copie ; carte Fiabilité sous Dossiers ; version dans la barre de titre, dans les
-  propriétés de l'exe et dans son nom à la publication (`winbackup_3.5.0.exe`).
-
-### 3.4 — sécurité et fiabilité
-
-Détail et changements de comportement : [notes de version 3.4.0](https://github.com/aubierr/Winbackup-Rust/releases/tag/v3.4.0).
-
-- Contrôle des sauvegardes non dignes de confiance à la restauration (chemins, `Taskband.reg`, pilotes, lecteurs réseau).
-- Rien n'est écrasé sans raison : fichiers modifiés sur le poste conservés, fichiers de configuration remplacés gardés en
-  `.avant_winbackup`.
-- Wi-Fi : confirmation dans l'interface et `--wifi` explicite en console (mode console retiré depuis).
-- L'explorateur n'est plus relancé par WinBackup élevé.
-- Sauvegarde interrompue marquée « incomplète » ; noms de dossiers stables ; commandes externes avec délai et chemin
-  complet ; applications fermées dans la seule session de l'utilisateur ; signature des installateurs vérifiée sur
-  l'éditeur exact (installateurs retirés depuis : WinBackup n'installe plus rien).
-
-### 3.2
-
-- Icônes du bureau : taille et options d'organisation reprises ; icônes absentes de la sauvegarde placées à la fin.
-- Fond d'écran : images sans extension, ajustement et couleur unie restaurés, « Windows à la une » et diaporama
-  désactivés ; résultat vérifié.
-- Favoris Chromium : ceux chiffrés par l'ancien poste ne remplacent plus la version en clair.
-- Versions des applications : mise à jour par `winget` sur les deux postes et état affiché dans l'interface (mise à jour
-  retirée depuis : les versions sont seulement relevées et comparées aux sites des éditeurs).
-- Options : réglages séparés pour la sauvegarde et la restauration, nouvelles valeurs par défaut.
 
 ## Développement
 
