@@ -1,4 +1,4 @@
-# WinBackup 3.5
+# WinBackup 3.6
 
 Sauvegarde et restauration rapides d'un poste Windows avant son remplacement : dossiers utilisateur, navigateurs,
 messagerie, bureau, lecteurs réseau, imprimantes, Wi-Fi et programmes.
@@ -243,7 +243,7 @@ fausses données (dossiers avec accents, chemins > 260 caractères, lecture seul
 La CI (GitHub Actions) vérifie le formatage (`cargo fmt --check`), `cargo clippy -- -D warnings` et les tests.
 
 Publier une version : passer `version` de `Cargo.toml` à la nouvelle valeur, puis pousser le tag correspondant
-(`git tag v3.5.0`, `git push origin v3.5.0`) : la release GitHub est créée avec l'exe `winbackup_<version>.exe`, signé si
+(`git tag v3.6.0`, `git push origin v3.6.0`) : la release GitHub est créée avec l'exe `winbackup_<version>.exe`, signé si
 la signature est configurée (voir ci-dessous).
 
 ## Signature du code (code signing policy)
