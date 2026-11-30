@@ -158,6 +158,11 @@ pub fn command(program: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut c = std::process::Command::new(program_path(program));
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                                   // Lancé depuis PowerShell 7, WinBackup hérite de ses chemins de modules : Windows PowerShell 5.1 y chargerait des
+                                   // modules incompatibles (Get-AuthenticodeSignature, PrintManagement introuvables). Sans la variable, il prend les siens.
+    if program_path(program).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("powershell")) {
+        c.env_remove("PSModulePath");
+    }
     c
 }
 
@@ -273,8 +278,13 @@ pub fn ps_quote(s: &str) -> String {
 /// État de la signature Authenticode d'un fichier (`Valid`, `NotSigned`, `HashMismatch`…).
 pub fn authenticode(file: &Path) -> Result<String, String> {
     let script = format!("(Get-AuthenticodeSignature -LiteralPath {}).Status", ps_quote(&file.to_string_lossy()));
-    let out = run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).map_err(|e| e.to_string())?.1;
-    Ok(out.trim().to_string())
+    let (ok, out) = run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).map_err(|e| e.to_string())?;
+    let status = out.trim();
+    // Une erreur de PowerShell n'est pas un état de signature
+    if !ok || status.is_empty() || status.contains(char::is_whitespace) {
+        return Err(format!("vérification de signature impossible : {}", status.lines().next().unwrap_or("PowerShell sans réponse")));
+    }
+    Ok(status.to_string())
 }
 
 /// Premier nom libre pour mettre un fichier de côté : `nom.avant_winbackup`, puis `nom.avant_winbackup.2`…
