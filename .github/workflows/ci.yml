@@ -85,4 +85,9 @@ jobs:
           $named = "winbackup_$v.exe"
           Copy-Item $exe $named
           Write-Output "Exe publié : $exe → $named"
-          gh release create "${{ github.ref_name }}" $named --title "WinBackup ${{ github.ref_name }}" --generate-notes
+          # Mention exigée par SignPath Foundation sur la page de téléchargement (seulement si l'exe est signé par SignPath)
+          $notes = ""
+          if (Test-Path signed/winbackup.exe) {
+            $notes = "Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). See the [code signing policy](https://github.com/${{ github.repository }}#code-signing-policy)."
+          }
+          gh release create "${{ github.ref_name }}" $named --title "WinBackup ${{ github.ref_name }}" --notes $notes --generate-notes
