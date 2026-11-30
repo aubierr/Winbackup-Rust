@@ -1,6 +1,7 @@
 """Logo WinBackup : tuile bleue, disque blanc entouré de deux flèches circulaires (sauvegarde / restauration).
 
 Régénérer : python assets/make_logo.py assets/logo.ico aperçu.png  (Pillow requis)
+Écrit aussi logo.png (256 px, affiché dans le README) à côté de l'icône.
 """
 import math
 import sys
@@ -55,6 +56,7 @@ for i, x in enumerate((box[2] - 70, box[2] - 118)):
     d.ellipse([x - 17, cy - 48, x + 17, cy - 14], fill=(52, 190, 120, 255) if i == 0 else (38, 96, 226, 255))
 
 base = img.resize((256, 256), Image.LANCZOS)
+base.save(out_ico.rsplit(".", 1)[0] + ".png")
 base.save(out_ico, format="ICO", sizes=[(256, 256), (64, 64), (48, 48), (32, 32), (24, 24), (16, 16)])
 
 # Aperçu : 256 px et petites tailles sur fond clair et sombre

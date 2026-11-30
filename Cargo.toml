@@ -1,8 +1,8 @@
 [package]
 name = "winbackup"
-version = "3.6.0"
+version = "4.0.0"
 edition = "2021"
-description = "Sauvegarde et restauration rapides d'un poste Windows (réécriture Rust, légère)"
+description = "Sauvegarde et restauration d'un poste Windows lors de son remplacement"
 authors = ["Kévin A"]
 license = "MIT"
 
