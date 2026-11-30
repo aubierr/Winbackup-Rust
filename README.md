@@ -52,6 +52,43 @@ incrémentale ne recopie que ce qui a changé. La restauration retrouve aussi le
 Contenu : `backup_mappings.json`, `backup_manifest.json`, `Profiles\`, `Public\`, `_DesktopSettings\`, `_WiFi\`,
 `_Printers\`, `_Taskbar\`, `network_drives.json`, `programs.txt`, `printers.txt`, `app_versions.json`, `backup_report.txt`.
 
+### Réglages (`winbackup.json`)
+
+Fichier placé **à côté de l'exe** (les réglages suivent WinBackup sur une clé USB). Absent au départ : les valeurs par
+défaut s'appliquent. Il est écrit par le bouton « Enregistrer les réglages » (onglet Réglages) et lors d'un changement de
+thème (le thème seul, les autres modifications non enregistrées ne le sont pas). Il ne contient que des réglages : les
+dossiers et options cochés ne sont jamais mémorisés.
+
+```json
+{
+  "ParallelSources": 0,
+  "CopyThreads": 0,
+  "MaxRetryAttempts": 1,
+  "RetryDelaySeconds": 1,
+  "VerifyAfterCopy": true,
+  "VerifyContent": false,
+  "DefaultNetworkPath": "",
+  "DefaultLocalPath": "C:\\Sauv_WinBackup",
+  "DefaultTheme": "Dark"
+}
+```
+
+| Clé | Rôle | Dans l'interface |
+|---|---|---|
+| `ParallelSources` | Dossiers copiés en même temps ; `0` = automatique (SSD, disque dur, réseau) | Réglages |
+| `CopyThreads` | Threads de copie ; `0` = automatique | Réglages |
+| `MaxRetryAttempts` | Nouvelles tentatives pour un fichier dont la copie échoue | Réglages |
+| `RetryDelaySeconds` | Attente entre deux tentatives (fixe, 1 s minimum) | Fichier seulement |
+| `VerifyAfterCopy` | Comparaison source ↔ destination après la copie (taille et date) | Réglages |
+| `VerifyContent` | Vérification approfondie : relit le contenu de chaque fichier (bien plus lent) | Réglages |
+| `DefaultNetworkPath` | Partage réseau préféré (`\\nas\partage`) ; vide = pas de NAS | Réglages |
+| `DefaultLocalPath` | Dossier local, utilisé sans NAS ou si le NAS ne répond pas en 2 s | Réglages |
+| `DefaultTheme` | `Dark` ou `Light` | Bouton Thème |
+
+Une clé absente prend sa valeur par défaut (`{ "CopyThreads": 8 }` suffit) ; une clé inconnue est ignorée. Fichier
+illisible (JSON invalide) : WinBackup démarre avec les valeurs par défaut, le signale dans le journal et en garde une
+copie dans `winbackup.json.invalide` ; le prochain enregistrement réécrit `winbackup.json`.
+
 ## Ce qui est sauvegardé
 
 ### Dossiers utilisateur

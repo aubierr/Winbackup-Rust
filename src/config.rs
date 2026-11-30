@@ -12,7 +12,8 @@ pub struct Settings {
     pub copy_threads: usize,
     /// Nouvelles tentatives par fichier en cas d'échec
     pub max_retry_attempts: u32,
-    pub retry_base_delay_seconds: u64,
+    /// Attente entre deux tentatives (fixe, 1 s minimum)
+    pub retry_delay_seconds: u64,
     pub verify_after_copy: bool,
     /// Vérification approfondie : relit le contenu des fichiers (plus lent, surtout sur le réseau)
     pub verify_content: bool,
@@ -29,7 +30,7 @@ impl Default for Settings {
             parallel_sources: 0,
             copy_threads: 0,
             max_retry_attempts: 1,
-            retry_base_delay_seconds: 1,
+            retry_delay_seconds: 1,
             verify_after_copy: true,
             verify_content: false,
             // Aucun NAS supposé : sur un autre réseau, une adresse fixe pourrait désigner un appareil inconnu
@@ -142,6 +143,10 @@ mod tests {
         std::fs::write(&p, "{ \"CopyThreads\": 8 }").unwrap();
         let (s, warn) = Settings::load_from(&p);
         assert_eq!((s.copy_threads, s.verify_after_copy, warn), (8, true, None), "champs absents = valeurs par défaut");
+        std::fs::write(&p, "{ \"RetryDelaySeconds\": 7 }").unwrap();
+        assert_eq!(Settings::load_from(&p).0.retry_delay_seconds, 7);
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(json.contains("\"RetryDelaySeconds\"") && !json.contains("RetryBase"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

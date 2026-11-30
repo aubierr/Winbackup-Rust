@@ -504,7 +504,7 @@ fn run_options(settings: &Settings, plan: storage::Plan) -> RunOptions {
     RunOptions {
         plan,
         retries: settings.max_retry_attempts,
-        retry_delay: Duration::from_secs(settings.retry_base_delay_seconds.max(1)),
+        retry_delay: Duration::from_secs(settings.retry_delay_seconds.max(1)),
         verify_content: settings.verify_content,
     }
 }
