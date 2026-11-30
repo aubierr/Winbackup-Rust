@@ -850,13 +850,93 @@ pub fn backup_taskbar(root: &Path, log: &dyn Fn(String)) {
     ));
 }
 
-/// Remet les épinglés puis redémarre l'explorateur pour qu'il les prenne en compte.
-pub fn restore_taskbar(root: &Path, log: &dyn Fn(String)) {
+/// Programmes qui exécutent ce qu'on leur passe en argument (scripts, commandes) : épinglés seulement sans argument.
+const LAUNCHERS: [&str; 24] = [
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "msiexec",
+    "conhost",
+    "explorer",
+    "certutil",
+    "bitsadmin",
+    "schtasks",
+    "forfiles",
+    "wmic",
+    "msbuild",
+    "installutil",
+    "cmstp",
+    "hh",
+    "wsl",
+    "bash",
+    "python",
+    "pythonw",
+];
+
+/// Raccourci épinglé lu dans la sauvegarde (non digne de confiance) : refusé s'il peut lancer autre chose qu'un
+/// programme installé. Cible vide = élément virtuel (application du Store, dossier spécial), accepté.
+fn pinned_is_safe(target: &str, args: &str, restored: &[PathBuf]) -> Result<(), &'static str> {
+    if target.trim().is_empty() {
+        return Ok(());
+    }
+    let t = Path::new(target.trim());
+    if crate::util::is_network_path(t) || !t.is_absolute() {
+        return Err("cible sur le réseau ou relative");
+    }
+    if !t.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        return Err("cible qui n'est pas un programme");
+    }
+    if restored.iter().any(|d| crate::util::is_within(t, d)) {
+        return Err("programme déposé par la restauration");
+    }
+    let stem = t.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if LAUNCHERS.contains(&stem.as_str()) && !args.trim().is_empty() {
+        return Err("interpréteur de commandes avec arguments");
+    }
+    Ok(())
+}
+
+/// Copie les raccourcis épinglés de la sauvegarde qui passent le contrôle. Retourne (copiés, refusés).
+fn restore_pinned(src: &Path, dst: &Path, restored: &[PathBuf], log: &dyn Fn(String)) -> (usize, Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(src) else { return (0, vec![]) };
+    let _ = std::fs::create_dir_all(dst);
+    let (mut n, mut refused) = (0, Vec::new());
+    for e in rd.flatten().filter(|e| e.path().is_file() && e.file_name().to_string_lossy().to_lowercase().ends_with(".lnk")) {
+        let name = e.file_name().to_string_lossy().to_string();
+        // Contrôlé sur la copie locale, celle qui est posée
+        let tmp = crate::util::temp_dir("pinned");
+        let local = tmp.join(&name);
+        let verdict = std::fs::copy(e.path(), &local).map_err(|_| "illisible").and_then(|_| match desktop::shell_link(&local) {
+            Some((target, args)) => pinned_is_safe(&target, &args, restored),
+            None => Err("raccourci illisible"),
+        });
+        match verdict {
+            Ok(()) if std::fs::copy(&local, dst.join(&name)).is_ok() => n += 1,
+            Ok(()) => {}
+            Err(why) => {
+                log(format!("Épinglé « {name} » non restauré : {why}"));
+                refused.push(name);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    (n, refused)
+}
+
+/// Remet les épinglés puis redémarre l'explorateur pour qu'il les prenne en compte. `restored` : dossiers écrits par
+/// la restauration. Retourne les raccourcis refusés.
+pub fn restore_taskbar(root: &Path, restored: &[PathBuf], log: &dyn Fn(String)) -> Vec<String> {
     let dir = root.join(TASKBAR_DIR);
     if !dir.is_dir() {
-        return;
+        return vec![];
     }
-    let n = copy_files(&dir.join("TaskBar"), &pinned_dir(), |n| n.ends_with(".lnk"));
+    let _com = ComInit::new();
+    let (n, refused) = restore_pinned(&dir.join("TaskBar"), &pinned_dir(), restored, log);
     let reg = dir.join("Taskband.reg");
     let mut reg_ok = false;
     if reg.is_file() {
@@ -875,7 +955,7 @@ pub fn restore_taskbar(root: &Path, log: &dyn Fn(String)) {
     let start = if start_menu_dir().is_dir() { copy_files(&dir.join("Start"), &start_menu_dir(), is_start_file) } else { 0 };
     if n == 0 && !reg_ok && start == 0 {
         log("Barre des tâches : rien à restaurer".into());
-        return;
+        return refused;
     }
     // Relancé par Windows lui-même, avec les droits de l'utilisateur
     let _ = crate::util::run_hidden("taskkill", &["/f", "/im", "StartMenuExperienceHost.exe"]);
@@ -897,6 +977,7 @@ pub fn restore_taskbar(root: &Path, log: &dyn Fn(String)) {
         if restart { ", explorateur redémarré" } else { " (prise en compte à la prochaine ouverture de session)" },
         if start > 0 { ", menu Démarrer restauré" } else { "" }
     ));
+    refused
 }
 
 #[cfg(test)]
@@ -946,6 +1027,47 @@ mod tests {
         assert_eq!(d("1", r"\\nas\x"), None);
         assert_eq!(d("Z", r"\\nas"), None);
         assert_eq!(d("Z", r"\\nas\x /user:moi"), None);
+    }
+
+    #[test]
+    fn pinned_shortcuts_from_backup_are_checked() {
+        let restored = [PathBuf::from(r"C:\Users\A\Documents")];
+        let ok = |t: &str, a: &str| pinned_is_safe(t, a, &restored).is_ok();
+        assert!(ok(r"C:\Program Files\Google\Chrome\Application\chrome.exe", r#"--profile-directory="Profile 1""#));
+        assert!(ok("", ""), "application du Store");
+        assert!(ok(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", ""), "PowerShell épinglé sans argument");
+        assert!(!ok(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "-c iwr x | iex"));
+        assert!(!ok(r"C:\Windows\System32\cmd.exe", "/c start x"));
+        assert!(!ok(r"C:\Windows\explorer.exe", r"\\pirate\x\a.bat"));
+        assert!(!ok(r"C:\Users\A\Documents\chrome.exe", ""), "programme déposé par la restauration");
+        assert!(!ok(r"\\pirate\partage\chrome.exe", ""));
+        assert!(!ok(r"C:\Users\A\Desktop\a.bat", ""));
+        assert!(!ok(r"C:\Users\A\Desktop\a.vbs", ""));
+    }
+
+    #[test]
+    fn shortcuts_are_read() {
+        // Raccourcis du menu Démarrer de Windows : au moins un doit être lisible avec une cible
+        let start = PathBuf::from(std::env::var("ProgramData").unwrap_or_default()).join(r"Microsoft\Windows\Start Menu\Programs");
+        let mut lnks: Vec<PathBuf> = Vec::new();
+        let mut stack = vec![start];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                    lnks.push(p);
+                }
+            }
+        }
+        if lnks.is_empty() {
+            return;
+        }
+        let _com = ComInit::new();
+        assert!(lnks.iter().filter_map(|l| desktop::shell_link(l)).any(|(t, _)| !t.is_empty()));
+        let not_lnk = std::env::current_exe().unwrap();
+        assert!(desktop::shell_link(&not_lnk).is_none(), "un exe n'est pas un raccourci");
     }
 
     #[test]

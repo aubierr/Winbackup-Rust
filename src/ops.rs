@@ -328,7 +328,7 @@ pub fn sort_found(found: &mut Vec<FoundBackup>) {
 /// Recherche aux emplacements par défaut ; le disque local et le NAS sont explorés en même temps et chaque
 /// résultat est remis dès qu'il est prêt (`on_batch`) : un NAS lent ou éteint ne retarde pas les sauvegardes locales.
 pub fn find_backups_streaming(settings: &Settings, on_batch: &(dyn Fn(Vec<FoundBackup>) + Sync)) {
-    let net = PathBuf::from(&settings.default_network_path);
+    let net = crate::config::network_path(settings);
     let local = PathBuf::from(&settings.default_local_path);
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -337,11 +337,14 @@ pub fn find_backups_streaming(settings: &Settings, on_batch: &(dyn Fn(Vec<FoundB
                 on_batch(find_backups_in(parent, "Sauv"));
             }
         });
-        s.spawn(|| on_batch(find_backups_in(&net, "Sauv")));
+        if let Some(net) = &net {
+            s.spawn(|| on_batch(find_backups_in(net, "Sauv")));
+        }
     });
 }
 
 /// Sauvegardes présentes aux emplacements par défaut : celles de ce poste d'abord, de la plus récente à la plus ancienne.
+#[cfg(test)]
 pub fn find_backups(settings: &Settings) -> Vec<FoundBackup> {
     let all = std::sync::Mutex::new(Vec::new());
     find_backups_streaming(settings, &|b| all.lock().unwrap().extend(b));
@@ -408,7 +411,7 @@ pub struct Options {
 
 impl Options {
     /// Aucun élément « système » (tests) : seulement la copie vérifiée.
-    #[cfg(any(test, feature = "selftest"))]
+    #[cfg(test)]
     pub fn none() -> Self {
         Options {
             wallpaper: false,
@@ -656,6 +659,16 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         }
         tasks.push(Task::new(format!("Profil {}", p.display), p.path.clone(), profiles_root.join(p.name), Arc::new(Filter::profile())));
     }
+    // Journaux SQLite d'une sauvegarde précédente devenus périmés : supprimés de la sauvegarde
+    for t in &tasks[folder_task_count..] {
+        for j in copy::stale_journals(&t.src, &t.dst, &t.filter) {
+            if let Err(e) = std::fs::remove_file(crate::util::long_path(&j)) {
+                let m = format!("[{}] journal périmé non supprimé de la sauvegarde ({e}) : {}", t.label, j.display());
+                log(Level::Warn, m.clone());
+                notes.push((Level::Warn, m));
+            }
+        }
+    }
 
     // 3. Plan matériel + copie
     let hw_paths: Vec<&Path> = tasks.iter().map(|t| t.src.as_path()).chain(std::iter::once(req.dest.as_path())).collect();
@@ -763,15 +776,15 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         }
     });
 
-    // 6. Mappings + manifeste (avant la vérification : ils font partie de la sauvegarde)
+    // 6. Mappings + manifeste (avant la vérification : ils font partie de la sauvegarde ; manifeste réécrit s'il y a des écarts)
     let all_mappings: Vec<PathMapping> = mappings.iter().chain(kept.iter()).cloned().collect();
     if let Err(e) = std::fs::write(req.dest.join(MAPPINGS_FILE), serde_json::to_string_pretty(&all_mappings).unwrap()) {
         log(Level::Error, format!("Écriture de {MAPPINGS_FILE} impossible : {e}"));
         out.errors += 1;
     }
-    // Interrompue ou avec des fichiers non copiés : signalée comme incomplète (liste des sauvegardes, restauration)
+    // Interrompue, avec des fichiers non copiés ou des écarts à la vérification : signalée comme incomplète
     let incomplete = shared.cancelled() || results.iter().any(|r| !r.ok());
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         date: now_stamp(),
         machine: machine_name(),
         user: user_name(),
@@ -784,7 +797,8 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
             .collect(),
         incomplete,
     };
-    if let Err(e) = std::fs::write(req.dest.join(MANIFEST_FILE), serde_json::to_string_pretty(&manifest).unwrap()) {
+    let write_manifest = |m: &Manifest| std::fs::write(req.dest.join(MANIFEST_FILE), serde_json::to_string_pretty(m).unwrap());
+    if let Err(e) = write_manifest(&manifest) {
         log(Level::Error, format!("Écriture de {MANIFEST_FILE} impossible : {e}"));
         out.errors += 1;
     }
@@ -802,6 +816,14 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         shared.set_current("Vérification…");
         log(Level::Info, "Vérification de la copie…".to_string());
         verify_results = timings.measure("Vérification", || copy::run(vtasks, Mode::Verify, &run_options(settings, plan), shared));
+        // Écarts à la vérification : la sauvegarde est aussi marquée incomplète
+        if !manifest.incomplete && verify_results.iter().any(|r| r.mismatch_count > 0) {
+            manifest.incomplete = true;
+            if let Err(e) = write_manifest(&manifest) {
+                log(Level::Error, format!("Écriture de {MANIFEST_FILE} impossible : {e}"));
+                out.errors += 1;
+            }
+        }
     }
 
     finish(&mut out, "SAUVEGARDE", &req.dest, &results, &verify_results, &notes, shared.cancelled());
@@ -945,8 +967,23 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
                 }
             }
         }
-        tasks.push(Task::new(format!("Profil {}", p.display), profiles_root.join(p.name), p.path.clone(), Arc::new(filter)));
+        let task = Task::new(format!("Profil {}", p.display), profiles_root.join(p.name), p.path.clone(), Arc::new(filter));
+        // Journaux SQLite de ce poste qui ne correspondront plus aux bases restaurées : mis de côté (sinon rejoués
+        // sur la base restaurée, ils la corrompraient)
+        for j in copy::stale_journals(&task.src, &task.dst, &task.filter) {
+            match crate::util::keep_aside(&j) {
+                Ok(_) => log(Level::Info, format!("[{}] journal de ce poste mis de côté : {}", task.label, j.display())),
+                Err(e) => {
+                    let m = format!("[{}] journal {} non mis de côté ({e}) : base restaurée peut-être illisible", task.label, j.display());
+                    log(Level::Warn, m.clone());
+                    notes.push((Level::Warn, m));
+                }
+            }
+        }
+        tasks.push(task);
     }
+    // Dossiers écrits par la restauration : un raccourci épinglé ne doit pas lancer un programme qu'elle y a déposé
+    let restored_dirs: Vec<PathBuf> = tasks.iter().map(|t| t.dst.clone()).collect();
 
     let hw_paths: Vec<&Path> = tasks.iter().map(|t| t.dst.as_path()).chain(std::iter::once(root.as_path())).collect();
     let hw = storage::probe(&hw_paths);
@@ -1031,7 +1068,10 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
         let say = |m: String| log(Level::Info, m);
         // Avant le bureau : le redémarrage de l'explorateur remettrait les icônes en place
         if o.taskbar {
-            extras::restore_taskbar(root, &say);
+            let refused = extras::restore_taskbar(root, &restored_dirs, &say);
+            if !refused.is_empty() {
+                notes.push((Level::Warn, format!("Épinglé(s) de la sauvegarde refusé(s) : {}", refused.join(", "))));
+            }
         }
         if o.wallpaper || o.icons || o.resolution {
             extras::restore_desktop_settings(root, o.wallpaper, o.icons, o.resolution, &say);

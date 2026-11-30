@@ -31,43 +31,20 @@ Mesuré sur un PC de test (SSD, 20 cœurs) : **133 000 fichiers / 4,7 Go sauvega
 
 ## Utilisation
 
-### Interface graphique
+### Interface
 
-Lancer `winbackup.exe` sans argument : onglets Sauvegarde / Restauration / Réglages.
-
-| Raccourci | Action |
-|---|---|
-| `Ctrl+A` | Analyser |
-| `Ctrl+S` | Sauvegarder |
-| `Ctrl+R` | Restaurer |
-| `Ctrl+X` | Annuler |
-| `Ctrl+J` | Afficher / masquer le journal |
-| `Ctrl+T` | Thème clair / sombre |
+Lancer `winbackup.exe` : onglets Sauvegarde / Restauration / Réglages. Pas de mode console ni de raccourci clavier : une
+sauvegarde ou une restauration ne se lance que par son bouton. Pilote graphique requis (OpenGL 2 ou plus).
 
 Valeurs par défaut : tout est activé, sauf le Wi-Fi et les lecteurs réseau, activés seulement s'il y en a (sur le poste
-pour la sauvegarde, dans la sauvegarde choisie pour la restauration). Les navigateurs et messageries à sauvegarder sont
-à cocher. Aucun choix n'est mémorisé d'un lancement à l'autre.
-
-### Mode console
-
-Pour les scripts ou un poste sans OpenGL :
-
-```
-winbackup list
-winbackup analyze [--add DOSSIER]...
-winbackup backup  [--dest DOSSIER] [--add DOSSIER]... [--profiles chrome,edge,firefox|all] [--no-system] [--no-verify]
-                  [--no-close] [--network-drives] [--resolution] [--wifi] [--no-printers] [--taskbar]
-winbackup restore [--from DOSSIER] [--no-profiles] [--no-verify] [--no-close] [--network-drives] [--resolution]
-                  [--no-wifi] [--no-printers] [--taskbar]
-```
-
-En console, la résolution, les lecteurs réseau, les épinglés et le Wi-Fi (sauvegarde) sont à demander explicitement
-(`--resolution`, `--network-drives`, `--taskbar`, `--wifi`). Une option inconnue arrête la commande au lieu d'être ignorée.
+pour la sauvegarde, dans la sauvegarde choisie pour la restauration). Les navigateurs et messageries présents sur le
+poste sont cochés, sauf Edge (installé partout, souvent inutilisé). Aucun choix n'est mémorisé d'un lancement à l'autre.
 
 ### Emplacement de la sauvegarde
 
-Par défaut : `\\192.168.0.210\Public\Sauv_WinBackup\<poste>` si le NAS répond, sinon `C:\Sauv_WinBackup\<poste>`
-(modifiable dans `winbackup.json`, créé à côté de l'exe).
+Par défaut : `C:\Sauv_WinBackup\<poste>`. Avec un partage réseau réglé (Réglages → Réseau (NAS), enregistré dans
+`winbackup.json` à côté de l'exe) : `<partage>\Sauv_WinBackup\<poste>` s'il répond, sinon le dossier local. Aucun NAS
+n'est réglé d'origine.
 
 **Pas de date dans le chemin** : un remplacement de poste étalé sur plusieurs jours reste dans un seul dossier et la copie
 incrémentale ne recopie que ce qui a changé. La restauration retrouve aussi les sauvegardes plus anciennes : tout dossier
@@ -84,7 +61,8 @@ Contenu : `backup_mappings.json`, `backup_manifest.json`, `Profiles\`, `Public\`
   longs (> 260 caractères) gérés.
 - Restauration dans les dossiers actuels du poste (OneDrive, changement de nom d'utilisateur).
 - **Jamais de suppression à la restauration** : un fichier plus récent ou modifié sur ce poste depuis la sauvegarde est
-  conservé ; un fichier de configuration remplacé est gardé à côté (`.avant_winbackup`).
+  conservé ; un fichier de configuration remplacé est gardé à côté (`.avant_winbackup`). Un fichier n'est remplacé
+  qu'une fois la nouvelle copie complète : une copie annulée ou en échec laisse l'ancienne version en place.
 - Un dossier en échec n'arrête pas les autres ; noms de dossiers uniques et stables d'une sauvegarde à l'autre.
 
 ### Navigateurs et messagerie
@@ -98,6 +76,10 @@ navigateur (Safe Browsing, Widevine, ProvenanceData…), `.ost`, fichiers de ver
 | Chrome, Edge, Brave, Vivaldi, Opera | Profil complet sans caches ni composants ; extensions utilisateur conservées | `Local State` **fusionné** : liste des profils et préférences restaurées, mais la clé de chiffrement du poste actuel est conservée (celle de l'ancien poste rendrait le navigateur incapable de lire ses données). Les favoris chiffrés par l'ancien poste ne remplacent pas la version en clair |
 | Firefox, Thunderbird | Profils + `profiles.ini`, `installs.ini` ; journaux SQLite (`-wal`) conservés | `profiles.ini` adapté : sections `[Install…]` retirées, profil réellement utilisé repris par défaut ; reconstruit si absent. Mots de passe (`key4.db` + `logins.json`) portables |
 | Outlook | Signatures, `RoamCache` ; `.ost` exclus (recréés) | Copie. Les `.pst` sont dans Documents. Le profil de messagerie (registre) n'est pas sauvegardé : le compte se reconfigure à l'ouverture |
+
+Journaux SQLite (`-wal`, `-journal`) : rejoué sur une autre version de sa base, un journal la corrompt. À la
+sauvegarde, ceux d'une sauvegarde précédente qui ne correspondent plus à leur base sont retirés ; à la restauration,
+ceux de ce poste dont la base est remplacée sont mis de côté (`.avant_winbackup`).
 
 Fermeture des applications : demande de fermeture normale d'abord (le navigateur enregistre cookies, session et bases),
 arrêt forcé seulement après 6 s, dans la seule session de l'utilisateur.
@@ -119,9 +101,9 @@ Aucune application n'est mise à jour ni installée par WinBackup : les versions
 | Fond d'écran (`_DesktopSettings\`) | Image affichée (copie conservée par Windows si l'original manque, images sans extension comprises), ajustement, couleur | Copié en local puis appliqué à tous les écrans ; « Windows à la une » et diaporama repris comme image fixe ; résultat vérifié (un refus de Windows est signalé) |
 | Icônes du bureau (`_DesktopSettings\`) | Positions, taille, organisation automatique, alignement sur la grille | Mêmes positions si l'écran et la grille sont identiques, sinon calées sur la grille sans chevauchement. Icônes inconnues placées après les autres |
 | Résolution (`_DesktopSettings\`) | Écran principal | Appliquée si l'écran la prend en charge |
-| Wi-Fi (`_WiFi\`) | Profils exportés par `netsh`, **mot de passe en clair dans la sauvegarde** (dossier à protéger) : confirmation dans l'interface, `--wifi` en console | Réimportés pour l'utilisateur courant |
+| Wi-Fi (`_WiFi\`) | Profils exportés par `netsh`, **mot de passe en clair dans la sauvegarde** (dossier à protéger) : confirmation demandée avant la sauvegarde | Réimportés pour l'utilisateur courant |
 | Imprimantes (`_Printers\`) | Partagées (`\\serveur\nom`) et IP ; les WSD dont l'IPv4 est connue sont converties en IP (port 9100). Paquet de pilote du fabricant copié depuis le magasin de pilotes | Partagées : reconnectées (pilote fourni par le serveur). IP : pilote réinstallé (`pnputil`, catalogue signé exigé), port et imprimante recréés, **droits administrateur requis**. Imprimante par défaut reprise. USB : réinstallées par Windows au branchement |
-| Épinglés (`_Taskbar\`) | Raccourcis épinglés de la barre des tâches, ordre (registre `Taskband`), menu Démarrer de Windows 11 (`start2.bin`) | Remis en place, explorateur redémarré (si WinBackup est lancé en administrateur : pris en compte à la prochaine ouverture de session) |
+| Épinglés (`_Taskbar\`) | Raccourcis épinglés de la barre des tâches, ordre (registre `Taskband`), menu Démarrer de Windows 11 (`start2.bin`) | Remis en place s'ils lancent un programme installé (raccourci vers un script, un partage réseau, un programme déposé par la restauration ou un interpréteur avec arguments : refusé et signalé), explorateur redémarré (si WinBackup est lancé en administrateur : pris en compte à la prochaine ouverture de session) |
 
 Les imprimantes déjà présentes sur le poste (même nom) ne sont pas touchées. Celles qui n'ont pas pu être réinstallées
 sont listées dans le rapport.
@@ -129,14 +111,17 @@ sont listées dans le rapport.
 ## Fiabilité
 
 - **Vérification après copie** (source ↔ destination, tolérance 2 s sur les dates) ; rapport `backup_report.txt` ouvert
-  automatiquement en cas de problème. Sauvegarde interrompue marquée « incomplète ».
+  automatiquement en cas de problème. Sauvegarde interrompue, avec des fichiers non copiés ou des écarts à la
+  vérification : marquée « incomplète ».
 - **Vérification approfondie** (Réglages, désactivée par défaut) : relit et compare le contenu de chaque fichier ; détecte
   une copie abîmée (NAS instable) au prix d'une relecture complète.
 - **Progression** : pendant la copie, le volume total est mesuré en parallèle (métadonnées seules) : barre de progression,
   temps restant et alerte si la destination d'une première sauvegarde manque de place.
 - **Sauvegarde non digne de confiance** : à la restauration, les chemins lus dans `backup_mappings.json` sont contrôlés
   (pas de `..`, ni dossier système, ni menu Démarrer / Démarrage), le `Taskband.reg` n'est importé que s'il ne touche que
-  sa clé, les paquets de pilotes doivent avoir un catalogue signé valide, les lecteurs réseau sont vérifiés.
+  sa clé, les raccourcis épinglés sont contrôlés, les paquets de pilotes doivent avoir un catalogue signé valide, les
+  lecteurs réseau sont vérifiés. Les fichiers restaurés eux-mêmes (raccourcis du Bureau, documents) ne sont pas
+  analysés : ne restaurer que des sauvegardes de confiance.
 - **Droits administrateur** : l'explorateur n'est jamais relancé par WinBackup élevé (le bureau hériterait des droits).
 - Commandes externes arrêtées au bout d'un délai et appelées par leur chemin complet.
 - `winbackup.json` illisible : réglages par défaut, avertissement dans le journal et copie du fichier fautif
@@ -164,7 +149,7 @@ Propres à Windows et aux navigateurs, pas à WinBackup :
 - **Fenêtre à la taille du contenu** : plus de plein écran ; la taille du texte est choisie à l'ouverture pour que tout
   tienne sans défilement (de 1024 × 768 à 2560 × 1440), puis ne change plus. Fenêtre agrandie : contenu centré.
 - **Actions dans la ligne du titre** (Sauvegarder, Analyser, Restaurer, état, rapport) ; **journal** sur toute la largeur,
-  affiché à la demande (bouton Journal ou `Ctrl+J`, ouvert automatiquement en cas d'erreur).
+  affiché à la demande (bouton Journal, ouvert automatiquement en cas d'erreur).
 - **Analyse dans une fenêtre** : volume, nombre de fichiers, espace libre sur la destination, détail par dossier.
 - **Fenêtres de l'application** pour À propos et les confirmations (mots de passe des navigateurs, Wi-Fi, restauration)
   au lieu des boîtes de message Windows.
@@ -178,11 +163,11 @@ Détail et changements de comportement : [notes de version 3.4.0](https://github
 - Contrôle des sauvegardes non dignes de confiance à la restauration (chemins, `Taskband.reg`, pilotes, lecteurs réseau).
 - Rien n'est écrasé sans raison : fichiers modifiés sur le poste conservés, fichiers de configuration remplacés gardés en
   `.avant_winbackup`.
-- Wi-Fi : confirmation dans l'interface et `--wifi` explicite en console.
+- Wi-Fi : confirmation dans l'interface et `--wifi` explicite en console (mode console retiré depuis).
 - L'explorateur n'est plus relancé par WinBackup élevé.
 - Sauvegarde interrompue marquée « incomplète » ; noms de dossiers stables ; commandes externes avec délai et chemin
   complet ; applications fermées dans la seule session de l'utilisateur ; signature des installateurs vérifiée sur
-  l'éditeur exact.
+  l'éditeur exact (installateurs retirés depuis : WinBackup n'installe plus rien).
 
 ### 3.2
 
@@ -190,7 +175,8 @@ Détail et changements de comportement : [notes de version 3.4.0](https://github
 - Fond d'écran : images sans extension, ajustement et couleur unie restaurés, « Windows à la une » et diaporama
   désactivés ; résultat vérifié.
 - Favoris Chromium : ceux chiffrés par l'ancien poste ne remplacent plus la version en clair.
-- Versions des applications : mise à jour par `winget` sur les deux postes et état affiché dans l'interface.
+- Versions des applications : mise à jour par `winget` sur les deux postes et état affiché dans l'interface (mise à jour
+  retirée depuis : les versions sont seulement relevées et comparées aux sites des éditeurs).
 - Options : réglages séparés pour la sauvegarde et la restauration, nouvelles valeurs par défaut.
 
 ## Développement
@@ -206,13 +192,8 @@ cargo build --release      # → target\release\winbackup.exe
 
 ### Tests
 
-Les tests ne sont pas dans l'exécutable normal. `cargo test` lance 45 contrôles de sauvegarde puis restauration sur de
+Les tests ne sont pas dans l'exécutable. `cargo test` lance notamment 45 contrôles de sauvegarde puis restauration sur de
 fausses données (dossiers avec accents, chemins > 260 caractères, lecture seule ; Chrome, Firefox, Thunderbird, Outlook).
-Pour obtenir une version avec la commande `winbackup selftest`, utilisable sur un poste de test :
-
-```
-cargo build --release --features selftest
-```
 
 ### CI et publication
 

@@ -324,8 +324,8 @@ fn local_driver_package(pkg: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> 
     }
     for c in cats {
         match crate::util::authenticode(c)? {
-            (status, _) if status == "Valid" => {}
-            (status, _) => return Err(format!("signature du catalogue {} invalide ({status})", c.file_name().unwrap_or_default().to_string_lossy())),
+            status if status == "Valid" => {}
+            status => return Err(format!("signature du catalogue {} invalide ({status})", c.file_name().unwrap_or_default().to_string_lossy())),
         }
     }
     Ok(files.into_iter().filter(|f| ext(f, "inf")).collect())

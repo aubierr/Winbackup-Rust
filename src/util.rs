@@ -166,7 +166,7 @@ pub fn program_path(name: &str) -> PathBuf {
     match base {
         "explorer" => root.join("explorer.exe"),
         "powershell" => root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        "netsh" | "reg" | "taskkill" | "pnputil" | "net" | "msiexec" | "notepad" | "curl" | "ping" => root.join("System32").join(format!("{base}.exe")),
+        "netsh" | "reg" | "taskkill" | "pnputil" | "net" | "notepad" | "curl" | "ping" => root.join("System32").join(format!("{base}.exe")),
         _ => p.to_path_buf(),
     }
 }
@@ -288,40 +288,11 @@ pub fn ps_quote(s: &str) -> String {
     out
 }
 
-/// Valeur d'un attribut (`O`, `CN`…) d'un nom distinctif X.500 (`CN=X, O="A, B", C=FR`).
-pub fn dn_value(dn: &str, key: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    let (mut cur, mut quoted) = (String::new(), false);
-    for c in dn.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                cur.push(c);
-            }
-            ',' | '+' if !quoted => parts.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
-        }
-    }
-    parts.push(cur);
-    parts.iter().find_map(|p| {
-        let (k, v) = p.split_once('=')?;
-        if !k.trim().eq_ignore_ascii_case(key) {
-            return None;
-        }
-        let v = v.trim();
-        Some(match v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-            Some(inner) => inner.replace("\"\"", "\""),
-            None => v.to_string(),
-        })
-    })
-}
-
-/// Signature Authenticode d'un fichier : (état, organisation `O=` du signataire).
-pub fn authenticode(file: &Path) -> Result<(String, Option<String>), String> {
-    let script = format!("$s = Get-AuthenticodeSignature -LiteralPath {}; \"$($s.Status)|$($s.SignerCertificate.Subject)\"", ps_quote(&file.to_string_lossy()));
+/// État de la signature Authenticode d'un fichier (`Valid`, `NotSigned`, `HashMismatch`…).
+pub fn authenticode(file: &Path) -> Result<String, String> {
+    let script = format!("(Get-AuthenticodeSignature -LiteralPath {}).Status", ps_quote(&file.to_string_lossy()));
     let out = run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).map_err(|e| e.to_string())?.1;
-    let (status, subject) = out.trim().split_once('|').unwrap_or((out.trim(), ""));
-    Ok((status.trim().to_string(), dn_value(subject, "O")))
+    Ok(out.trim().to_string())
 }
 
 /// Premier nom libre pour mettre un fichier de côté : `nom.avant_winbackup`, puis `nom.avant_winbackup.2`…
@@ -415,12 +386,13 @@ mod tests {
     }
 
     #[test]
-    fn distinguished_names() {
-        let s = r#"CN=Mozilla Corporation, O=Mozilla Corporation, L=San Francisco, C=US"#;
-        assert_eq!(dn_value(s, "O").as_deref(), Some("Mozilla Corporation"));
-        assert_eq!(dn_value(r#"CN=x, O="Google, LLC", C=US"#, "o").as_deref(), Some("Google, LLC"));
-        assert_ne!(dn_value("CN=x, O=Mozilla Corporation Fake", "O").as_deref(), Some("Mozilla Corporation"));
-        assert_eq!(dn_value("CN=x", "O"), None);
+    fn authenticode_status() {
+        // powershell.exe est signé par Microsoft ; un fichier texte ne l'est pas
+        assert_eq!(authenticode(&program_path("powershell")).unwrap(), "Valid");
+        let f = std::env::temp_dir().join(format!("wb_sig_{}.txt", std::process::id()));
+        std::fs::write(&f, "x").unwrap();
+        assert_ne!(authenticode(&f).unwrap(), "Valid");
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]

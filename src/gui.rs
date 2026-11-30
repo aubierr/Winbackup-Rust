@@ -193,10 +193,12 @@ pub fn run() {
         }),
     );
     if let Err(e) = res {
-        // Pas d'OpenGL (très vieux poste, pilote absent) : on propose le mode console
+        // Pas d'OpenGL (très vieux poste, pilote graphique absent)
         rfd::MessageDialog::new()
             .set_title("WinBackup")
-            .set_description(format!("Impossible d'ouvrir l'interface graphique ({e}).\n\nUtilisez le mode console : winbackup help"))
+            .set_description(format!(
+                "Impossible d'ouvrir l'interface graphique ({e}).\n\nInstallez le pilote de la carte graphique (OpenGL 2 ou plus) puis relancez WinBackup."
+            ))
             .set_level(rfd::MessageLevel::Error)
             .show();
     }
@@ -402,11 +404,6 @@ impl App {
         }
     }
 
-    /// Une fenêtre (analyse, à propos, confirmation) est ouverte : raccourcis inactifs.
-    fn dialog_open(&self) -> bool {
-        self.show_analysis || self.about || self.pending_backup.is_some() || self.pending_restore.is_some()
-    }
-
     fn busy(&self) -> bool {
         self.running.is_some()
     }
@@ -537,7 +534,7 @@ impl App {
             }
             for (n, i) in &found {
                 if let Some(inst) = checked(i) {
-                    send(n, AppState { installed: i.clone(), latest: appver::latest(n, &inst), checking: false });
+                    send(n, AppState { installed: i.clone(), latest: crate::official::latest(n, &inst), checking: false });
                 }
             }
             let _ = tx.send(Msg::AppsChecked);
@@ -802,43 +799,6 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
 
-        // Raccourcis clavier (pas pendant la saisie : Ctrl+A sélectionne le texte d'un champ)
-        let typing = ctx.egui_wants_keyboard_input() || self.dialog_open();
-        let (a, s, r, x, t, j) = if typing {
-            (false, false, false, false, false, false)
-        } else {
-            ctx.input(|i| {
-                let c = i.modifiers.command;
-                (
-                    c && i.key_pressed(egui::Key::A),
-                    c && i.key_pressed(egui::Key::S),
-                    c && i.key_pressed(egui::Key::R),
-                    c && i.key_pressed(egui::Key::X),
-                    c && i.key_pressed(egui::Key::T),
-                    c && i.key_pressed(egui::Key::J),
-                )
-            })
-        };
-        if j {
-            self.show_log = !self.show_log;
-        }
-        if t {
-            let d = !self.dark;
-            self.set_theme(&ctx, d);
-        }
-        if x && self.busy() {
-            self.shared.cancel.store(true, Relaxed);
-        }
-        if !self.busy() {
-            if a {
-                self.start_analyze(&ctx);
-            } else if s {
-                self.start_backup(&ctx);
-            } else if r && self.tab == Tab::Restore && self.restore_ready() {
-                self.start_restore(&ctx);
-            }
-        }
-
         if self.busy() {
             // Rafraîchissement doux uniquement pendant une opération
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -992,16 +952,15 @@ impl App {
             if style::icon_button(ui, style::icon::INFO, "À propos").clicked() {
                 self.about = true;
             }
-            let hint = if self.show_log { "Masquer le journal (Ctrl+J)" } else { "Afficher le journal (Ctrl+J)" };
+            let hint = if self.show_log { "Masquer le journal" } else { "Afficher le journal" };
             if style::icon_button(ui, style::icon::REPORT, "Journal").on_hover_text(hint).clicked() {
                 self.show_log = !self.show_log;
             }
             let (ic, txt) = if self.dark { (style::icon::SUN, "Thème clair") } else { (style::icon::MOON, "Thème sombre") };
-            if style::icon_button(ui, ic, txt).on_hover_text("Ctrl+T").clicked() {
+            if style::icon_button(ui, ic, txt).clicked() {
                 let d = !self.dark;
                 self.set_theme(ctx, d);
             }
-            ui.label(RichText::new("Ctrl+A analyser · S sauvegarder\nR restaurer · X annuler\nJ journal · T thème").size(11.0).color(pal.weak));
         });
     }
 
@@ -1356,7 +1315,7 @@ impl App {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if busy {
-                    if style::icon_button(ui, style::icon::CANCEL, "Annuler").on_hover_text("Ctrl+X").clicked() {
+                    if style::icon_button(ui, style::icon::CANCEL, "Annuler").clicked() {
                         self.shared.cancel.store(true, Relaxed);
                     }
                 } else if let Some(o) = &self.last_outcome {
@@ -1377,16 +1336,16 @@ impl App {
                 }
                 ui.add_enabled_ui(!busy, |ui| match self.tab {
                     Tab::Backup => {
-                        if style::icon_button(ui, style::icon::SEARCH, "Analyser").on_hover_text("Ctrl+A").clicked() {
+                        if style::icon_button(ui, style::icon::SEARCH, "Analyser").clicked() {
                             self.start_analyze(ctx);
                         }
-                        if style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").on_hover_text("Ctrl+S").clicked() {
+                        if style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").clicked() {
                             self.start_backup(ctx);
                         }
                     }
                     Tab::Restore => {
                         ui.add_enabled_ui(self.restore_ready(), |ui| {
-                            if style::primary_button(ui, style::icon::RESTORE, "Restaurer").on_hover_text("Ctrl+R").clicked() {
+                            if style::primary_button(ui, style::icon::RESTORE, "Restaurer").clicked() {
                                 self.start_restore(ctx);
                             }
                         });
@@ -1447,7 +1406,7 @@ impl App {
         });
     }
 
-    /// Journal, sur toute la largeur de la fenêtre (bouton Journal ou Ctrl+J).
+    /// Journal, sur toute la largeur de la fenêtre (bouton Journal).
     fn ui_journal(&mut self, ui: &mut egui::Ui) {
         let pal = style::palette(self.dark);
         let dark = self.dark;
@@ -1455,7 +1414,7 @@ impl App {
             ui.label(RichText::new("Journal").strong());
             ui.label(RichText::new(format!("{} ligne(s)", self.log.len())).size(12.0).color(pal.weak));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(style::icon_text(style::icon::CANCEL, 12.0)).small().frame(false)).on_hover_text("Masquer (Ctrl+J)").clicked() {
+                if ui.add(egui::Button::new(style::icon_text(style::icon::CANCEL, 12.0)).small().frame(false)).on_hover_text("Masquer").clicked() {
                     self.show_log = false;
                 }
             });
@@ -1886,7 +1845,7 @@ impl App {
         style::card(ui, dark, Some(style::icon::FOLDER), "Destination par défaut", |ui| {
             egui::Grid::new("dest").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                 ui.label("Réseau (NAS)");
-                ui.add(egui::TextEdit::singleline(&mut self.settings.default_network_path).desired_width(360.0));
+                ui.add(egui::TextEdit::singleline(&mut self.settings.default_network_path).hint_text(r"\\nas\partage (facultatif)").desired_width(360.0));
                 ui.end_row();
                 ui.label("Local (secours)");
                 ui.add(egui::TextEdit::singleline(&mut self.settings.default_local_path).desired_width(360.0));

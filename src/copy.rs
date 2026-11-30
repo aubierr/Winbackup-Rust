@@ -301,6 +301,36 @@ pub fn has_content(src: &Path, filter: &Filter) -> bool {
     found
 }
 
+/// Base SQLite dont `name` est un journal (`History-wal` → `History`, `places.sqlite-journal` → `places.sqlite`).
+fn journal_base(name: &str) -> Option<&str> {
+    let l = name.to_lowercase();
+    ["-wal", "-journal", "-shm"].iter().find(|s| l.ends_with(*s)).map(|s| &name[..name.len() - s.len()]).filter(|b| !b.is_empty())
+}
+
+/// Journaux SQLite de `dst` qui ne correspondront plus à leur base après la copie de `src` : la base va être
+/// remplacée par celle de `src`, qui n'a pas ce journal. Rejoué sur une autre version de la base, un journal la
+/// corrompt (copie incrémentale sans suppression : un `-wal` d'une sauvegarde précédente resterait à côté d'une
+/// base plus récente). À appeler avant la copie.
+pub fn stale_journals(src: &Path, dst: &Path, filter: &Filter) -> Vec<PathBuf> {
+    let mut stale = Vec::new();
+    let cancel = AtomicBool::new(false);
+    walk(dst, None, false, filter, &cancel, &mut |_| {}, &mut |f| {
+        let name = f.src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let (Some(base), Ok(rel)) = (journal_base(&name), f.src.strip_prefix(dst)) else { return true };
+        let src_journal = src.join(rel);
+        let src_db = src_journal.with_file_name(base);
+        if !src_journal.exists() {
+            if let Ok(m) = std::fs::metadata(long_path(&src_db)) {
+                if m.is_file() && dst_state(&f.src.with_file_name(base), m.len(), m.last_write_time()) != DstState::Same {
+                    stale.push(f.src);
+                }
+            }
+        }
+        true
+    });
+    stale
+}
+
 // ───────────────────────── Copie d'un fichier ─────────────────────────
 
 struct CopyCtx<'a> {
@@ -332,9 +362,32 @@ unsafe extern "system" fn progress_cb(
     }
 }
 
+/// Fichier temporaire d'une copie en cours, à côté de la destination (`*.tmp` : exclu des copies).
+fn temp_name(dst: &Path) -> PathBuf {
+    let name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    dst.with_file_name(format!("{name}.winbackup.tmp"))
+}
+
+/// Supprime un fichier, même en lecture seule (reste d'une copie interrompue).
+fn remove_forced(p: &Path) {
+    let lp = long_path(p);
+    if std::fs::remove_file(&lp).is_err() && lp.exists() {
+        let w = wide(lp.as_os_str());
+        unsafe { SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+        let _ = std::fs::remove_file(&lp);
+    }
+}
+
+/// Copie un fichier. Une destination existante n'est remplacée qu'une fois la nouvelle copie complète : `CopyFileExW`
+/// efface sa destination quand la copie est annulée ou échoue, l'ancienne version serait perdue.
 fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Result<()> {
+    let replacing = std::fs::symlink_metadata(long_path(dst)).is_ok();
+    let target = if replacing { temp_name(dst) } else { dst.to_path_buf() };
+    if replacing {
+        remove_forced(&target);
+    }
     let s = wide(long_path(src).as_os_str());
-    let d = wide(long_path(dst).as_os_str());
+    let d = wide(long_path(&target).as_os_str());
     let flags = COPY_FILE_ALLOW_DECRYPTED_DESTINATION | if size >= NO_BUFFERING_MIN { COPY_FILE_NO_BUFFERING } else { 0 };
     let mut ctx = CopyCtx { shared, last: 0 };
     for attempt in 0..2 {
@@ -345,6 +398,13 @@ fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Res
             if ctx.last < size as i64 {
                 shared.done_bytes.fetch_add((size as i64 - ctx.last) as u64, Relaxed);
             }
+            if replacing {
+                if let Err(e) = replace_file(&target, dst) {
+                    remove_forced(&target);
+                    shared.done_bytes.fetch_sub(size, Relaxed);
+                    return Err(e);
+                }
+            }
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
@@ -352,12 +412,15 @@ fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Res
         if ctx.last > 0 {
             shared.done_bytes.fetch_sub(ctx.last as u64, Relaxed);
         }
+        if replacing {
+            remove_forced(&target);
+        }
         // 32/33 = fichier ouvert par une autre application : lecture en partage complet
         if matches!(err.raw_os_error(), Some(32) | Some(33)) {
             return copy_shared(src, dst, shared).or(Err(err));
         }
         // 5 = accès refusé : destination en lecture seule → on retire l'attribut et on réessaie
-        if attempt == 0 && err.raw_os_error() == Some(5) && dst.exists() {
+        if attempt == 0 && err.raw_os_error() == Some(5) && target.exists() {
             unsafe { SetFileAttributesW(d.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
             continue;
         }
@@ -370,8 +433,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, shared: &Shared) -> std::io::Res
 /// lecture avec partage lecture/écriture/suppression, ce que `CopyFileExW` n'autorise pas.
 /// Écrite dans un fichier temporaire puis renommée : une copie interrompue n'abîme pas la version précédente.
 fn copy_shared(src: &Path, dst: &Path, shared: &Shared) -> std::io::Result<()> {
-    let name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = dst.with_file_name(format!("{name}.winbackup.tmp"));
+    let tmp = temp_name(dst);
     let mut written = 0u64;
     let res = copy_shared_to(src, &tmp, shared, &mut written).and_then(|()| replace_file(&tmp, dst));
     if res.is_err() {
@@ -984,6 +1046,53 @@ mod tests {
         assert!(dst.join("Default/History.sqlite-wal").exists(), "WAL conservé");
         assert!(!dst.join("Default/History.sqlite-shm").exists());
         assert!(!dst.join("Default/lockfile").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancelled_copy_keeps_previous_version() {
+        let base = tmp("cancel");
+        let (s, d) = (base.join("nouveau.txt"), base.join("ancien.txt"));
+        fs::write(&s, "nouvelle version").unwrap();
+        fs::write(&d, "ancienne version").unwrap();
+        let shared = Shared::default();
+        shared.cancel.store(true, Relaxed);
+        assert!(copy_file(&s, &d, 16, &shared).is_err());
+        assert_eq!(fs::read_to_string(&d).unwrap(), "ancienne version", "annulée : l'ancienne version reste en place");
+        assert!(!temp_name(&d).exists());
+        shared.cancel.store(false, Relaxed);
+        copy_file(&s, &d, 16, &shared).unwrap();
+        assert_eq!(fs::read_to_string(&d).unwrap(), "nouvelle version");
+        assert!(!temp_name(&d).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_sqlite_journals_are_found() {
+        let base = tmp("journal");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        for d in [&src, &dst] {
+            fs::create_dir_all(d.join("Default")).unwrap();
+        }
+        // Base modifiée depuis la copie précédente, journal disparu de la source : celui de la destination est périmé
+        fs::write(src.join("Default/History"), "base récente").unwrap();
+        fs::write(dst.join("Default/History"), "ancienne").unwrap();
+        fs::write(dst.join("Default/History-wal"), "x").unwrap();
+        // Journal encore présent à la source : remplacé par la copie
+        fs::write(src.join("places.sqlite"), "b").unwrap();
+        fs::write(src.join("places.sqlite-wal"), "w").unwrap();
+        fs::write(dst.join("places.sqlite-wal"), "x").unwrap();
+        // Base inchangée : son journal est laissé tel quel
+        fs::write(src.join("Cookies"), "c").unwrap();
+        let shared = Arc::new(Shared::default());
+        let f = Arc::new(Filter::profile());
+        run(vec![Task::new("c", src.join("Cookies"), dst.clone(), f.clone())], Mode::Copy, &opts(), &shared);
+        fs::write(dst.join("Cookies-journal"), "x").unwrap();
+        // Journal sans base à la source : ignoré
+        fs::write(dst.join("Orphelin-wal"), "x").unwrap();
+        assert_eq!(stale_journals(&src, &dst, &f), vec![dst.join("Default").join("History-wal")]);
+        assert_eq!(journal_base("History-journal"), Some("History"));
+        assert_eq!(journal_base("-wal"), None);
         let _ = fs::remove_dir_all(&base);
     }
 

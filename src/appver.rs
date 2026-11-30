@@ -204,11 +204,6 @@ fn verdict(app: &str, old: Option<&str>, now: Option<&str>) -> (bool, String) {
 
 // ───────────────────────── État affiché ─────────────────────────
 
-/// Dernière version publiée, d'après le site de l'éditeur.
-pub fn latest(app: &str, inst: &Installed) -> Option<String> {
-    crate::official::latest(app, inst)
-}
-
 /// Version d'une application sur ce poste, pour l'affichage.
 #[derive(Clone, Debug, Default)]
 pub struct AppState {
@@ -313,7 +308,7 @@ mod tests {
     fn live_versions() {
         for p in profiles::all_profiles() {
             let i = installed(p.name);
-            let l = i.as_ref().and_then(|i| latest(p.name, i));
+            let l = i.as_ref().and_then(|i| crate::official::latest(p.name, i));
             println!("{} {i:?} éditeur {l:?}", p.name);
         }
     }

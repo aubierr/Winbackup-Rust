@@ -1,6 +1,5 @@
 //! Auto-test : sauvegarde puis restaure de fausses données (dossiers, navigateurs, messagerie) dans un dossier
-//! temporaire et compare. Compilé seulement pour `cargo test` ou avec `--features selftest` :
-//! absent de l'exécutable normal.
+//! temporaire et compare. Compilé seulement pour `cargo test` : absent de l'exécutable.
 
 use crate::config::Settings;
 use crate::copy::Shared;

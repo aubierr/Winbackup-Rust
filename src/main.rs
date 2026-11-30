@@ -1,7 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod appver;
-mod cli;
 mod config;
 mod copy;
 mod desktop;
@@ -12,7 +11,7 @@ mod ops;
 mod paths;
 mod printers;
 mod profiles;
-#[cfg(any(test, feature = "selftest"))]
+#[cfg(test)]
 mod selftest;
 mod storage;
 mod style;
@@ -30,11 +29,10 @@ fn install_crash_report() {
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "erreur inconnue".into());
         let text = format!(
-            "\u{feff}WinBackup {} — plantage le {}\r\nPoste : {}\r\nErreur : {what}\r\nEmplacement : {location}\r\nArguments : {:?}\r\n",
+            "\u{feff}WinBackup {} — plantage le {}\r\nPoste : {}\r\nErreur : {what}\r\nEmplacement : {location}\r\n",
             env!("CARGO_PKG_VERSION"),
             util::now_stamp(),
             util::machine_name(),
-            std::env::args().skip(1).collect::<Vec<_>>(),
         );
         let beside_exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("crash.txt")));
         let local = paths::local_app_data().join("WinBackup").join("crash.txt");
@@ -46,11 +44,6 @@ fn install_crash_report() {
             "WinBackup s'est arrêté à cause d'une erreur interne :\n{what}\n\nDétails : {}",
             written.map(|p| p.display().to_string()).unwrap_or_else(|| "non enregistrés".into())
         );
-        eprintln!("{msg}");
-        // Mode console (scripts) : pas de fenêtre bloquante, le message en console suffit
-        if std::env::args().count() > 1 {
-            return;
-        }
         let title = util::wide(std::ffi::OsStr::new("WinBackup"));
         let body = util::wide(std::ffi::OsStr::new(&msg));
         unsafe {
@@ -66,10 +59,5 @@ fn install_crash_report() {
 
 fn main() {
     install_crash_report();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        gui::run();
-    } else {
-        std::process::exit(cli::run(&args));
-    }
+    gui::run();
 }

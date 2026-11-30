@@ -16,6 +16,7 @@ pub struct Settings {
     pub verify_after_copy: bool,
     /// Vérification approfondie : relit le contenu des fichiers (plus lent, surtout sur le réseau)
     pub verify_content: bool,
+    /// Partage réseau préféré (`\\nas\partage`) ; vide = aucun, sauvegarde sur le disque local
     pub default_network_path: String,
     pub default_local_path: String,
     /// "Dark" ou "Light"
@@ -31,7 +32,8 @@ impl Default for Settings {
             retry_base_delay_seconds: 1,
             verify_after_copy: true,
             verify_content: false,
-            default_network_path: r"\\192.168.0.210\Public".into(),
+            // Aucun NAS supposé : sur un autre réseau, une adresse fixe pourrait désigner un appareil inconnu
+            default_network_path: String::new(),
             default_local_path: format!(r"C:\{BACKUP_FOLDER}"),
             default_theme: "Dark".into(),
         }
@@ -79,12 +81,18 @@ impl Settings {
 /// Nom du dossier de sauvegarde, sans date.
 pub const BACKUP_FOLDER: &str = "Sauv_WinBackup";
 
-/// Destination par défaut : NAS s'il répond (`<NAS>\Sauv_WinBackup\<poste>`), sinon disque local (`C:\Sauv_WinBackup\<poste>`).
-/// Sans date dans le chemin : un remplacement de poste réparti sur plusieurs jours reste dans un seul dossier
-/// (la copie incrémentale ne recopie que ce qui a changé).
+/// Partage réseau réglé, `None` s'il n'y en a pas.
+pub fn network_path(s: &Settings) -> Option<PathBuf> {
+    let p = s.default_network_path.trim();
+    (!p.is_empty()).then(|| PathBuf::from(p))
+}
+
+/// Destination par défaut : NAS réglé s'il répond (`<NAS>\Sauv_WinBackup\<poste>`), sinon disque local
+/// (`C:\Sauv_WinBackup\<poste>`). Sans date dans le chemin : un remplacement de poste réparti sur plusieurs jours reste
+/// dans un seul dossier (la copie incrémentale ne recopie que ce qui a changé).
 pub fn default_backup_root(s: &Settings) -> PathBuf {
     let machine = crate::util::machine_name();
-    let net = PathBuf::from(&s.default_network_path);
+    let Some(net) = network_path(s) else { return PathBuf::from(&s.default_local_path).join(machine) };
     // Test rapide (le NAS éteint ne doit pas bloquer l'ouverture de l'application)
     let (tx, rx) = std::sync::mpsc::channel();
     let probe = net.clone();
@@ -109,6 +117,9 @@ mod tests {
         assert_eq!(s.default_local_path, r"C:\Sauv_WinBackup");
         let local = default_backup_root(&s);
         assert_eq!(local, PathBuf::from(r"C:\Sauv_WinBackup").join(crate::util::machine_name()));
+        assert!(Settings::default().default_network_path.is_empty(), "aucun NAS par défaut");
+        assert_eq!(default_backup_root(&Settings::default()), local);
+        assert!(network_path(&Settings { default_network_path: "  ".into(), ..Settings::default() }).is_none());
 
         let base = std::env::temp_dir().join(format!("wb_nas_{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();

@@ -3,12 +3,6 @@
 use crate::appver::{compare, Installed};
 use serde_json::Value;
 
-/// curl.exe de Windows (10 1803 et plus), appelé par son chemin complet.
-fn curl() -> String {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    format!(r"{root}\System32\curl.exe")
-}
-
 /// Arguments communs : HTTPS seulement, redirections suivies, échec sur erreur HTTP.
 fn curl_args() -> [&'static str; 6] {
     ["--silent", "--show-error", "--fail", "--location", "--proto", "=https"]
@@ -17,7 +11,8 @@ fn curl_args() -> [&'static str; 6] {
 fn get(url: &str) -> Option<String> {
     let mut args: Vec<&str> = curl_args().to_vec();
     args.extend(["--max-time", "20", "--user-agent", "WinBackup", url]);
-    match crate::util::run_hidden(&curl(), &args) {
+    // curl.exe de Windows (10 1803 et plus), appelé par son chemin complet
+    match crate::util::run_hidden("curl", &args) {
         Ok((true, out)) => Some(out),
         _ => None,
     }

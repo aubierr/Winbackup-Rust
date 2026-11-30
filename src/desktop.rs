@@ -163,6 +163,35 @@ impl Wallpaper {
     }
 }
 
+// ───────────────── Raccourcis (IShellLinkW) ─────────────────
+
+/// Cible et arguments d'un raccourci `.lnk`, lu sans être résolu (cible vide : élément virtuel, application du
+/// Store…). `None` si le fichier n'est pas un raccourci lisible. Nécessite un `ComInit` vivant sur ce thread.
+pub fn shell_link(p: &Path) -> Option<(String, String)> {
+    unsafe {
+        // CLSID_ShellLink → IShellLinkW, puis IPersistFile::Load
+        let link = Com::create(0x00021401_0000_0000_C000_000000000046, CLSCTX_INPROC_SERVER, 0x000214F9_0000_0000_C000_000000000046)?;
+        let file = link.query(0x0000010B_0000_0000_C000_000000000046)?;
+        let w = wide(p.as_os_str());
+        if call!(file, 5, (*const u16, u32), w.as_ptr(), 0) < 0 {
+            return None;
+        }
+        let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]);
+        let mut buf = vec![0u16; 32768];
+        // IShellLinkW::GetPath (S_FALSE et chaîne vide si la cible n'est pas un fichier)
+        if call!(link, 3, (*mut u16, i32, *mut c_void, u32), buf.as_mut_ptr(), buf.len() as i32, null_mut(), 0) < 0 {
+            return None;
+        }
+        let path = text(&buf);
+        buf.fill(0);
+        // IShellLinkW::GetArguments
+        if call!(link, 10, (*mut u16, i32), buf.as_mut_ptr(), buf.len() as i32) < 0 {
+            return None;
+        }
+        Some((path, text(&buf)))
+    }
+}
+
 /// Extension d'après le contenu : Windows garde souvent le fond sous un nom sans extension.
 pub fn image_ext(head: &[u8]) -> Option<&'static str> {
     match head {

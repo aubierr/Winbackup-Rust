@@ -119,20 +119,6 @@ pub fn close_processes(names: &[&str]) -> Vec<String> {
     open
 }
 
-/// Rappel à afficher avant la sauvegarde : les mots de passe des navigateurs Chromium ne sont pas repris
-/// (chiffrés avec le compte Windows). `None` si aucun navigateur concerné n'est sélectionné.
-pub fn password_reminder(selected: &[Profile]) -> Option<String> {
-    let lines: Vec<String> = password_pages(selected).iter().map(|(name, url)| format!("  • {name} : {url}")).collect();
-    if lines.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "Les mots de passe enregistrés dans ces navigateurs ne seront PAS repris sur le nouveau poste (ils sont chiffrés avec votre compte Windows).\n\n\
-         Exportez-les avant de continuer (Paramètres > Gestionnaire de mots de passe > Exporter), ou activez la synchronisation du navigateur :\n\n{}",
-        lines.join("\n")
-    ))
-}
-
 /// Navigateurs sélectionnés dont les mots de passe ne sont pas repris, avec la page d'export de chacun.
 pub fn password_pages(selected: &[Profile]) -> Vec<(&'static str, &'static str)> {
     selected
@@ -485,10 +471,10 @@ mod tests {
     }
 
     #[test]
-    fn password_reminder_lists_chromium_browsers_only() {
+    fn password_pages_list_chromium_browsers_only() {
         let mk = |name: &'static str| Profile { name, display: name, process: "", path: PathBuf::new(), selected: true };
-        assert!(password_reminder(&[mk("Firefox"), mk("Thunderbird")]).is_none());
-        let m = password_reminder(&[mk("Edge"), mk("Firefox"), mk("Chrome")]).unwrap();
-        assert!(m.contains("edge://wallet/passwords") && m.contains("chrome://password-manager/passwords") && !m.contains("Firefox"));
+        assert!(password_pages(&[mk("Firefox"), mk("Thunderbird")]).is_empty());
+        let pages = password_pages(&[mk("Edge"), mk("Firefox"), mk("Chrome")]);
+        assert_eq!(pages, [("Edge", "edge://wallet/passwords"), ("Chrome", "chrome://password-manager/passwords")]);
     }
 }
