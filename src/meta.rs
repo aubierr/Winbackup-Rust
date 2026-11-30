@@ -70,7 +70,7 @@ impl BackupInfo {
 /// format plus récent.
 pub fn read(dir: &Path) -> Option<Result<BackupInfo, String>> {
     let text = std::fs::read_to_string(dir.join(BACKUP_FILE)).ok()?;
-    let info: BackupInfo = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+    let info: BackupInfo = match crate::util::parse_json(&text) {
         Ok(i) => i,
         Err(e) => return Some(Err(format!("{BACKUP_FILE} illisible ({e})"))),
     };

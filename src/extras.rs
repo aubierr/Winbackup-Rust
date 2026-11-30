@@ -2,7 +2,7 @@
 //! paramètres du bureau (fond d'écran, résolution, positions des icônes).
 
 use crate::desktop::{self, ComInit, DesktopView, Grid, Wallpaper, FWF_AUTOARRANGE, FWF_SNAPTOGRID};
-use crate::util::{now_stamp, wide};
+use crate::util::{from_wide_nul, now_stamp, read_json, wide};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::OsStr;
@@ -49,10 +49,7 @@ pub fn save_network_drives(root: &Path, drives: &[NetworkDrive]) -> std::io::Res
 }
 
 pub fn load_network_drives(root: &Path) -> Vec<NetworkDrive> {
-    std::fs::read_to_string(root.join(NETWORK_DIR).join(NETWORK_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+    read_json(&root.join(NETWORK_DIR).join(NETWORK_FILE)).unwrap_or_default()
 }
 
 fn used_letters() -> Vec<char> {
@@ -88,25 +85,13 @@ pub fn restore_network_drives(root: &Path, log: &dyn Fn(String)) -> Vec<NetworkD
             failed.push(d);
             continue;
         }
-        let child = crate::util::command("net")
-            .args(["use", &format!("{letter}:"), d.remote_path.trim(), "/persistent:yes"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let ok = match child {
-            Ok(mut c) => {
-                let start = std::time::Instant::now();
-                loop {
-                    match c.try_wait() {
-                        Ok(Some(s)) => break s.success(),
-                        Ok(None) if start.elapsed().as_secs() < 30 => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        _ => {
-                            let _ = c.kill();
-                            log(format!("Lecteur {letter}: le serveur {} ne répond pas", d.remote_path));
-                            break false;
-                        }
-                    }
-                }
+        let drive = format!("{letter}:");
+        let args = ["use", drive.as_str(), d.remote_path.trim(), "/persistent:yes"];
+        let ok = match crate::util::run_hidden_timeout("net", &args, std::time::Duration::from_secs(30)) {
+            Ok((ok, _)) => ok,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                log(format!("Lecteur {letter}: le serveur {} ne répond pas", d.remote_path));
+                false
             }
             Err(_) => false,
         };
@@ -211,8 +196,7 @@ fn current_wallpaper() -> Option<PathBuf> {
     if ok == 0 {
         return None;
     }
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let s = String::from_utf16_lossy(&buf[..n]);
+    let s = from_wide_nul(&buf);
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
@@ -278,7 +262,7 @@ pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resol
         restore_wallpaper(&dir, log);
     }
     if resolution {
-        if let Some(v) = read_json(&dir.join("screen_resolution.json")) {
+        if let Some(v) = read_json::<Value>(&dir.join("screen_resolution.json")) {
             let (w, h) = (v["Width"].as_i64().unwrap_or(0) as i32, v["Height"].as_i64().unwrap_or(0) as i32);
             if w > 0 && h > 0 {
                 match set_resolution(w, h) {
@@ -289,14 +273,10 @@ pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resol
         }
     }
     if icons {
-        if let Some(v) = read_json(&dir.join("icon_positions.json")) {
+        if let Some(v) = read_json::<Value>(&dir.join("icon_positions.json")) {
             restore_icons(&v, log);
         }
     }
-}
-
-fn read_json(p: &Path) -> Option<Value> {
-    serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok()
 }
 
 const BACKGROUND_FILE: &str = "desktop_background.json";
@@ -371,7 +351,7 @@ fn backup_wallpaper(dir: &Path, log: &dyn Fn(String)) {
 }
 
 fn restore_wallpaper(dir: &Path, log: &dyn Fn(String)) {
-    let info = read_json(&dir.join(BACKGROUND_FILE)).unwrap_or(Value::Null);
+    let info: Value = read_json(&dir.join(BACKGROUND_FILE)).unwrap_or(Value::Null);
     let wp = Wallpaper::open();
     let color = info["Color"].as_u64().map(|c| c as u32);
     if info["Kind"] == "color" {
@@ -556,11 +536,10 @@ fn icon_positions() -> Option<Vec<(String, i32, i32)>> {
             if n <= 0 {
                 continue;
             }
-            let mut name = vec![0u16; 262];
+            let mut name = [0u16; 262];
             let mut read = 0usize;
             ReadProcessMemory(proc, text_remote as *const _, name.as_mut_ptr() as *mut _, 520, &mut read);
-            let len = name.iter().position(|&c| c == 0).unwrap_or(0);
-            let name = String::from_utf16_lossy(&name[..len]);
+            let name = from_wide_nul(&name);
             if send(lv, LVM_GETITEMPOSITION, i as usize, pt_remote as isize).unwrap_or(0) == 0 {
                 continue;
             }
@@ -608,6 +587,7 @@ fn icon_grid() -> Option<Grid> {
 
 /// Attend que l'explorateur ait affiché les icônes attendues (fichiers tout juste copiés) et fini de les disposer.
 fn wait_icons_settled(list: &[(String, i32, i32)]) -> Option<Vec<(String, i32, i32)>> {
+    let wanted: Vec<String> = list.iter().map(|s| s.0.to_lowercase()).collect();
     let t = std::time::Instant::now();
     let (mut prev, mut same_since) = (None, t);
     loop {
@@ -616,7 +596,10 @@ fn wait_icons_settled(list: &[(String, i32, i32)]) -> Option<Vec<(String, i32, i
             same_since = std::time::Instant::now();
             prev = cur;
         }
-        let complete = prev.as_ref().is_some_and(|c| list.iter().all(|s| c.iter().any(|i| i.0.to_lowercase() == s.0.to_lowercase())));
+        let complete = prev.as_ref().is_some_and(|c| {
+            let shown: std::collections::HashSet<String> = c.iter().map(|i| i.0.to_lowercase()).collect();
+            wanted.iter().all(|w| shown.contains(w))
+        });
         let calm = same_since.elapsed().as_millis();
         if (complete && calm >= 600) || (prev.as_ref().is_some_and(|c| !c.is_empty()) && calm >= 2500) || t.elapsed().as_secs() >= 10 {
             return prev;
@@ -917,10 +900,10 @@ fn restore_pinned(src: &Path, dst: &Path, restored: &[PathBuf], log: &dyn Fn(Str
     let Ok(rd) = std::fs::read_dir(src) else { return (0, vec![]) };
     let _ = std::fs::create_dir_all(dst);
     let (mut n, mut refused) = (0, Vec::new());
+    // Contrôlé sur la copie locale, celle qui est posée
+    let tmp = crate::util::temp_dir("pinned");
     for e in rd.flatten().filter(|e| e.path().is_file() && e.file_name().to_string_lossy().to_lowercase().ends_with(".lnk")) {
-        let name = e.file_name().to_string_lossy().to_string();
-        // Contrôlé sur la copie locale, celle qui est posée
-        let tmp = crate::util::temp_dir("pinned");
+        let name = e.file_name().to_string_lossy().into_owned();
         let local = tmp.join(&name);
         let verdict = std::fs::copy(e.path(), &local).map_err(|_| "illisible").and_then(|_| match desktop::shell_link(&local) {
             Some((target, args)) => pinned_is_safe(&target, &args, restored),
@@ -934,8 +917,9 @@ fn restore_pinned(src: &Path, dst: &Path, restored: &[PathBuf], log: &dyn Fn(Str
                 refused.push(name);
             }
         }
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_file(&local);
     }
+    let _ = std::fs::remove_dir_all(&tmp);
     (n, refused)
 }
 

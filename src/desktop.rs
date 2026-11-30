@@ -1,7 +1,7 @@
 //! Bureau Windows : taille et disposition des icônes, fond d'écran (interfaces COM de l'explorateur)
 //! et calcul du placement des icônes.
 
-use crate::util::wide;
+use crate::util::{from_wide_nul, wide};
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -176,19 +176,18 @@ pub fn shell_link(p: &Path) -> Option<(String, String)> {
         if call!(file, 5, (*const u16, u32), w.as_ptr(), 0) < 0 {
             return None;
         }
-        let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]);
         let mut buf = vec![0u16; 32768];
         // IShellLinkW::GetPath (S_FALSE et chaîne vide si la cible n'est pas un fichier)
         if call!(link, 3, (*mut u16, i32, *mut c_void, u32), buf.as_mut_ptr(), buf.len() as i32, null_mut(), 0) < 0 {
             return None;
         }
-        let path = text(&buf);
+        let path = from_wide_nul(&buf);
         buf.fill(0);
         // IShellLinkW::GetArguments
         if call!(link, 10, (*mut u16, i32), buf.as_mut_ptr(), buf.len() as i32) < 0 {
             return None;
         }
-        Some((path, text(&buf)))
+        Some((path, from_wide_nul(&buf)))
     }
 }
 

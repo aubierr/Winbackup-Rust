@@ -446,7 +446,7 @@ impl App {
         });
     }
 
-    fn start_backup(&mut self, _ctx: &egui::Context) {
+    fn start_backup(&mut self) {
         let req = BackupRequest {
             dest: PathBuf::from(self.dest.trim()),
             folders: self.folders.iter().filter(|f| f.selected && f.available()).cloned().collect(),
@@ -469,6 +469,11 @@ impl App {
         self.begin("Sauvegarde");
         self.estimate = estimate;
         self.push_log(Level::Info, format!("Sauvegarde vers {}", req.dest.display()));
+        self.spawn_operation(ctx, move |settings, shared, log| ops::backup(&req, settings, shared, log));
+    }
+
+    /// Exécute une sauvegarde ou une restauration hors du fil de l'interface ; journal et bilan reviennent par messages.
+    fn spawn_operation(&self, ctx: &egui::Context, op: impl FnOnce(&Settings, &Arc<Shared>, ops::LogFn) -> Outcome + Send + 'static) {
         let (tx, ctx, shared, settings) = (self.tx.clone(), ctx.clone(), self.shared.clone(), self.settings.clone());
         std::thread::spawn(move || {
             let (tx2, ctx2) = (tx.clone(), ctx.clone());
@@ -476,7 +481,7 @@ impl App {
                 let _ = tx2.send(Msg::Log(l, m));
                 ctx2.request_repaint();
             };
-            let out = ops::backup(&req, &settings, &shared, &log);
+            let out = op(&settings, &shared, &log);
             let _ = tx.send(Msg::Done(Box::new(out)));
             ctx.request_repaint();
         });
@@ -487,7 +492,7 @@ impl App {
         !self.source.trim().is_empty() && self.source_checked == self.source && !self.source_pending
     }
 
-    fn start_restore(&mut self, _ctx: &egui::Context) {
+    fn start_restore(&mut self) {
         if !self.restore_ready() {
             self.push_log(Level::Warn, "Sauvegarde en cours de vérification : relancez la restauration dans un instant".into());
             return;
@@ -500,17 +505,7 @@ impl App {
     fn run_restore(&mut self, ctx: &egui::Context, req: RestoreRequest) {
         self.begin("Restauration");
         self.push_log(Level::Info, format!("Restauration depuis {}", req.source.display()));
-        let (tx, ctx, shared, settings) = (self.tx.clone(), ctx.clone(), self.shared.clone(), self.settings.clone());
-        std::thread::spawn(move || {
-            let (tx2, ctx2) = (tx.clone(), ctx.clone());
-            let log = move |l: Level, m: String| {
-                let _ = tx2.send(Msg::Log(l, m));
-                ctx2.request_repaint();
-            };
-            let out = ops::restore(&req, &settings, &shared, &log);
-            let _ = tx.send(Msg::Done(Box::new(out)));
-            ctx.request_repaint();
-        });
+        self.spawn_operation(ctx, move |settings, shared, log| ops::restore(&req, settings, shared, log));
     }
 
     /// Versions installées et dernières publiées (sites officiels des éditeurs), en arrière-plan. Rien n'est installé.
@@ -526,17 +521,21 @@ impl App {
                 let _ = tx.send(Msg::AppState(n, s));
                 ctx.request_repaint();
             };
-            let found: Vec<_> = names.iter().map(|n| (*n, appver::installed(n))).collect();
+            let found: Vec<_> = names.iter().copied().zip(appver::installed_all(&names)).collect();
             // Outlook : mise à jour gérée par Office, pas de version publiée à consulter
             let checked = |i: &Option<appver::Installed>| i.as_ref().filter(|i| i.tracked).cloned();
             for (n, i) in &found {
                 send(n, AppState { installed: i.clone(), latest: None, checking: checked(i).is_some() });
             }
-            for (n, i) in &found {
-                if let Some(inst) = checked(i) {
-                    send(n, AppState { installed: i.clone(), latest: crate::official::latest(n, &inst), checking: false });
+            // Un site lent ne retarde pas les autres : chaque réponse est affichée dès qu'elle arrive
+            std::thread::scope(|s| {
+                for (n, i) in &found {
+                    if let Some(inst) = checked(i) {
+                        let send = &send;
+                        s.spawn(move || send(n, AppState { installed: i.clone(), latest: crate::official::latest(n, &inst), checking: false }));
+                    }
                 }
-            }
+            });
             let _ = tx.send(Msg::AppsChecked);
             ctx.request_repaint();
         });
@@ -992,21 +991,15 @@ impl App {
                 });
             });
             ui.add_space(12.0);
-            egui::Frame::new()
-                .fill(pal.field)
-                .stroke(egui::Stroke::new(1.0, pal.card_stroke))
-                .corner_radius(egui::CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::Grid::new("about_grid").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
-                        for (k, v) in [("Version", env!("CARGO_PKG_VERSION")), ("Auteur", env!("CARGO_PKG_AUTHORS")), ("Licence", env!("CARGO_PKG_LICENSE"))] {
-                            ui.label(RichText::new(k).color(pal.weak));
-                            ui.label(RichText::new(v).strong());
-                            ui.end_row();
-                        }
-                    });
+            style::field_frame(ui, dark, egui::Margin::symmetric(14, 10), |ui| {
+                egui::Grid::new("about_grid").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+                    for (k, v) in [("Version", env!("CARGO_PKG_VERSION")), ("Auteur", env!("CARGO_PKG_AUTHORS")), ("Licence", env!("CARGO_PKG_LICENSE"))] {
+                        ui.label(RichText::new(k).color(pal.weak));
+                        ui.label(RichText::new(v).strong());
+                        ui.end_row();
+                    }
                 });
+            });
             ui.add_space(10.0);
             ui.hyperlink_to(RichText::new("Code source et versions sur GitHub").color(style::ACCENT), "https://github.com/aubierr/Winbackup-Rust/releases");
             style::dialog_buttons(ui, dark, |ui| style::plain_button(ui, "Fermer").clicked())
@@ -1043,25 +1036,19 @@ impl App {
                     .wrap(),
                 );
                 ui.add_space(10.0);
-                egui::Frame::new()
-                    .fill(pal.field)
-                    .stroke(egui::Stroke::new(1.0, pal.card_stroke))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        for (name, url) in &pb.passwords {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(*name).strong());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Copier").on_hover_text("Copier l'adresse, à coller dans le navigateur").clicked() {
-                                        ui.ctx().copy_text(url.to_string());
-                                    }
-                                    ui.label(RichText::new(*url).monospace().color(pal.weak));
-                                });
+                style::field_frame(ui, dark, egui::Margin::symmetric(12, 8), |ui| {
+                    for (name, url) in &pb.passwords {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(*name).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Copier").on_hover_text("Copier l'adresse, à coller dans le navigateur").clicked() {
+                                    ui.ctx().copy_text(url.to_string());
+                                }
+                                ui.label(RichText::new(*url).monospace().color(pal.weak));
                             });
-                        }
-                    });
+                        });
+                    }
+                });
                 style::dialog_buttons(ui, dark, |ui| {
                     let go = style::primary_button(ui, style::icon::BACKUP, "Continuer").clicked();
                     let stop = style::plain_button(ui, "Annuler").clicked();
@@ -1100,18 +1087,12 @@ impl App {
             let modal = style::dialog(ctx, "confirm_wifi", dark, head, 470.0, |ui| {
                 ui.label("Ils seront écrits, lisibles, dans :");
                 ui.add_space(4.0);
-                egui::Frame::new()
-                    .fill(pal.field)
-                    .stroke(egui::Stroke::new(1.0, pal.card_stroke))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(style::icon_text(style::icon::FOLDER, 14.0).color(style::ACCENT));
-                            ui.add(egui::Label::new(RichText::new(&dest).monospace()).wrap());
-                        });
+                style::field_frame(ui, dark, egui::Margin::symmetric(12, 8), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(style::icon_text(style::icon::FOLDER, 14.0).color(style::ACCENT));
+                        ui.add(egui::Label::new(RichText::new(&dest).monospace()).wrap());
                     });
+                });
                 ui.add_space(10.0);
                 let warn = if remote {
                     "Dossier réseau : toute personne qui a accès à ce partage pourra les lire. Vérifiez qui peut y accéder."
@@ -1170,21 +1151,15 @@ impl App {
         let head = style::DialogHead { icon: style::icon::RESTORE, tone: style::ACCENT, title: "Restaurer la sauvegarde", subtitle: &subtitle };
         let (source, info) = (self.source.trim().to_string(), self.source_info.clone());
         let modal = style::dialog(ctx, "confirm_restore", dark, head, 480.0, |ui| {
-            egui::Frame::new()
-                .fill(pal.field)
-                .stroke(egui::Stroke::new(1.0, pal.card_stroke))
-                .corner_radius(egui::CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(style::icon_text(style::icon::FOLDER, 14.0).color(style::ACCENT));
-                        ui.add(egui::Label::new(RichText::new(&source).monospace()).wrap());
-                    });
-                    if !info.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(&info).size(12.5).color(pal.weak)).wrap());
-                    }
+            style::field_frame(ui, dark, egui::Margin::symmetric(12, 8), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(style::icon_text(style::icon::FOLDER, 14.0).color(style::ACCENT));
+                    ui.add(egui::Label::new(RichText::new(&source).monospace()).wrap());
                 });
+                if !info.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&info).size(12.5).color(pal.weak)).wrap());
+                }
+            });
             ui.add_space(10.0);
             if let Some(m) = &other {
                 style::notice(ui, dark, style::icon::WARNING, style::WARN, format!("Cette sauvegarde vient d'un autre poste ({m})."));
@@ -1340,13 +1315,13 @@ impl App {
                             self.start_analyze(ctx);
                         }
                         if style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").clicked() {
-                            self.start_backup(ctx);
+                            self.start_backup();
                         }
                     }
                     Tab::Restore => {
                         ui.add_enabled_ui(self.restore_ready(), |ui| {
                             if style::primary_button(ui, style::icon::RESTORE, "Restaurer").clicked() {
-                                self.start_restore(ctx);
+                                self.start_restore();
                             }
                         });
                     }
@@ -1420,16 +1395,18 @@ impl App {
             });
         });
         egui::Frame::new().fill(pal.field).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
             egui::ScrollArea::vertical()
                 .id_salt("log")
                 .max_height(LOG_HEIGHT)
                 .min_scrolled_height(LOG_HEIGHT)
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_rows(ui, row_h, self.log.len(), |ui, rows| {
                     ui.set_width(ui.available_width());
-                    for (l, m) in &self.log {
-                        ui.label(RichText::new(m).color(level_color(*l, dark)).monospace());
+                    // Une ligne par entrée (hauteur fixe) : texte trop long tronqué, complet au survol
+                    for (l, m) in &self.log[rows] {
+                        ui.add(egui::Label::new(RichText::new(m).color(level_color(*l, dark)).monospace()).truncate());
                     }
                 });
         });
@@ -1493,45 +1470,34 @@ impl App {
             rows.sort_by(|a, b| b.available.cmp(&a.available).then(b.size.cmp(&a.size)));
             let max = rows.iter().map(|r| r.size).max().unwrap_or(0).max(1);
             let list_h = (ctx.content_rect().height() - 380.0).clamp(110.0, 300.0);
-            egui::Frame::new()
-                .fill(pal.field)
-                .stroke(egui::Stroke::new(1.0, pal.card_stroke))
-                .corner_radius(egui::CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-                        for x in rows {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
-                            let y = rect.center().y;
-                            let w = rect.width();
-                            let empty = !x.available || x.size == 0;
-                            let col = if empty { pal.weak } else { pal.text };
+            style::field_frame(ui, dark, egui::Margin::symmetric(12, 6), |ui| {
+                egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                    for x in rows {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+                        let y = rect.center().y;
+                        let w = rect.width();
+                        let empty = !x.available || x.size == 0;
+                        let col = if empty { pal.weak } else { pal.text };
+                        let p = ui.painter();
+                        p.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, &x.name, egui::FontId::proportional(13.5), col);
+                        if x.available {
+                            let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + w * 0.40, y - 3.0), egui::vec2(w * 0.28, 6.0));
+                            style::thin_bar(ui, dark, bar, x.size as f32 / max as f32, style::ACCENT);
                             let p = ui.painter();
-                            p.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, &x.name, egui::FontId::proportional(13.5), col);
-                            if x.available {
-                                let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + w * 0.40, y - 3.0), egui::vec2(w * 0.28, 6.0));
-                                style::thin_bar(ui, dark, bar, x.size as f32 / max as f32, style::ACCENT);
-                                let p = ui.painter();
-                                p.text(
-                                    egui::pos2(rect.left() + w * 0.83, y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    format!("{} fich.", group_digits(x.files)),
-                                    egui::FontId::proportional(12.0),
-                                    pal.weak,
-                                );
-                                p.text(
-                                    egui::pos2(rect.right() - 4.0, y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    format_size(x.size),
-                                    egui::FontId::proportional(13.5),
-                                    col,
-                                );
-                            } else {
-                                p.text(egui::pos2(rect.right() - 4.0, y), egui::Align2::RIGHT_CENTER, "absent", egui::FontId::proportional(12.5), style::WARN);
-                            }
+                            p.text(
+                                egui::pos2(rect.left() + w * 0.83, y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("{} fich.", group_digits(x.files)),
+                                egui::FontId::proportional(12.0),
+                                pal.weak,
+                            );
+                            p.text(egui::pos2(rect.right() - 4.0, y), egui::Align2::RIGHT_CENTER, format_size(x.size), egui::FontId::proportional(13.5), col);
+                        } else {
+                            p.text(egui::pos2(rect.right() - 4.0, y), egui::Align2::RIGHT_CENTER, "absent", egui::FontId::proportional(12.5), style::WARN);
                         }
-                    });
+                    }
                 });
+            });
             (close, backup) = style::dialog_buttons(ui, dark, |ui| {
                 let b = style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").clicked();
                 let c = style::plain_button(ui, "Fermer").clicked();
@@ -1547,7 +1513,7 @@ impl App {
             self.show_analysis = false;
         }
         if backup {
-            self.start_backup(ctx);
+            self.start_backup();
         }
     }
 
