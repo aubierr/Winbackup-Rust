@@ -1,6 +1,7 @@
 //! Profils navigateurs, messagerie et paramètres Office ; adaptation de `profiles.ini` (Firefox/Thunderbird).
 
 use crate::paths::{app_data, local_app_data};
+use crate::util::read_json;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -55,8 +56,7 @@ fn processes() -> Vec<(String, u32, u32)> {
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         let mut ok = Process32FirstW(snap, &mut e);
         while ok != 0 {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            let name = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
+            let name = crate::util::from_wide_nul(&e.szExeFile).to_lowercase();
             let mut session = u32::MAX;
             ProcessIdToSessionId(e.th32ProcessID, &mut session);
             v.push((name.strip_suffix(".exe").unwrap_or(&name).to_string(), e.th32ProcessID, session));
@@ -146,10 +146,8 @@ pub fn is_chromium(name: &str) -> bool {
 /// celle du poste actuel est conservée, sinon retirée (le navigateur en recrée une). Sans cela, le navigateur
 /// ne pourrait plus déchiffrer ses propres données sur le nouveau poste.
 pub fn merge_local_state(backup_file: &std::path::Path, dest_file: &std::path::Path) -> Result<(), String> {
-    let read =
-        |p: &std::path::Path| -> Option<serde_json::Value> { serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok() };
-    let mut saved = read(backup_file).ok_or("Local State illisible dans la sauvegarde")?;
-    let current_crypt = read(dest_file).and_then(|v| v.get("os_crypt").cloned());
+    let mut saved: serde_json::Value = read_json(backup_file).ok_or("Local State illisible dans la sauvegarde")?;
+    let current_crypt = read_json::<serde_json::Value>(dest_file).and_then(|mut v| v.get_mut("os_crypt").map(serde_json::Value::take));
     if let Some(obj) = saved.as_object_mut() {
         match current_crypt {
             Some(c) => {
@@ -173,7 +171,7 @@ pub const ENCRYPTED_BOOKMARKS: [&str; 4] = ["EncryptedBookmarks", "EncryptedBook
 /// Même clé de chiffrement des deux côtés (restauration sur le poste d'origine) ?
 pub fn same_crypt_key(backup_file: &std::path::Path, dest_file: &std::path::Path) -> bool {
     let key = |p: &std::path::Path| -> Option<(serde_json::Value, serde_json::Value)> {
-        let v: serde_json::Value = serde_json::from_str(std::fs::read_to_string(p).ok()?.trim_start_matches('\u{feff}')).ok()?;
+        let v: serde_json::Value = read_json(p)?;
         let c = v.get("os_crypt")?;
         Some((c.get("encrypted_key")?.clone(), c.get("app_bound_encrypted_key").cloned().unwrap_or_default()))
     };

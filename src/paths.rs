@@ -1,8 +1,6 @@
 //! Dossiers connus de Windows (via SHGetKnownFolderPath : suit les redirections OneDrive),
 //! dossiers système proposés à la sauvegarde et dossiers publics.
 
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use windows_sys::core::GUID;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -12,19 +10,12 @@ fn known(id: &GUID) -> Option<PathBuf> {
     unsafe {
         let mut p: *mut u16 = std::ptr::null_mut();
         let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p);
-        if hr != 0 || p.is_null() {
-            if !p.is_null() {
-                CoTaskMemFree(p as *const _);
-            }
-            return None;
+        // Chaîne à libérer même en cas d'échec
+        let path = (hr == 0 && !p.is_null()).then(|| PathBuf::from(crate::util::from_wide_ptr(p)));
+        if !p.is_null() {
+            CoTaskMemFree(p as *const _);
         }
-        let mut len = 0;
-        while *p.add(len) != 0 {
-            len += 1;
-        }
-        let s = OsString::from_wide(std::slice::from_raw_parts(p, len));
-        CoTaskMemFree(p as *const _);
-        Some(PathBuf::from(s))
+        path
     }
 }
 
@@ -134,7 +125,7 @@ pub fn default_system_folders() -> Vec<SystemFolder> {
     add("LocalBackup", "Dossier Backup", PathBuf::from(r"C:\Backup"), false);
 
     for p in public_folders() {
-        let leaf = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let leaf = crate::util::file_name(&p);
         add(&format!("Public/{leaf}"), &format!("Public - {leaf}"), p, true);
     }
     v

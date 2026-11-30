@@ -92,7 +92,18 @@ fn entry_matches(app: &str, name: &str) -> bool {
     }
 }
 
+/// Versions installées de plusieurs applications ; la liste des programmes installés (registre) n'est lue qu'une fois.
+pub fn installed_all(apps: &[&str]) -> Vec<Option<Installed>> {
+    let entries = uninstall_entries();
+    apps.iter().map(|app| installed_from(app, &entries)).collect()
+}
+
+#[cfg(test)]
 pub fn installed(app: &str) -> Option<Installed> {
+    installed_from(app, &uninstall_entries())
+}
+
+fn installed_from(app: &str, entries: &[(String, String)]) -> Option<Installed> {
     if app == "Outlook" {
         let k = RegKey::predef(HKEY_LOCAL_MACHINE)
             .open_subkey_with_flags(r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration", KEY_READ | KEY_WOW64_64KEY)
@@ -105,9 +116,9 @@ pub fn installed(app: &str) -> Option<Installed> {
         "Edge" => exe_version("msedge.exe"),
         _ => None,
     };
-    let entry = uninstall_entries().into_iter().filter(|(n, _)| entry_matches(app, n)).max_by(|a, b| compare(&a.1, &b.1));
-    let esr = entry.as_ref().is_some_and(|e| e.0.contains(" ESR"));
-    let version = exe.or(entry.map(|e| e.1))?;
+    let entry = entries.iter().filter(|(n, _)| entry_matches(app, n)).max_by(|a, b| compare(&a.1, &b.1));
+    let esr = entry.is_some_and(|e| e.0.contains(" ESR"));
+    let version = exe.or_else(|| entry.map(|e| e.1.clone()))?;
     Some(Installed { version, tracked: crate::official::is_tracked(app), esr })
 }
 
@@ -137,8 +148,10 @@ type Log<'a> = &'a dyn Fn(Level, String);
 /// Sauvegarde : relève les versions (`versions` : nom → version, celles d'une sauvegarde précédente conservées pour
 /// les applications non reprises cette fois).
 pub fn before_backup(apps: &[&Profile], versions: &mut BTreeMap<String, String>, log: Log) {
-    for p in apps.iter().filter(|p| has_version(p)) {
-        match installed(p.name) {
+    let apps: Vec<&Profile> = apps.iter().copied().filter(|p| has_version(p)).collect();
+    let found = installed_all(&apps.iter().map(|p| p.name).collect::<Vec<_>>());
+    for (p, found) in apps.into_iter().zip(found) {
+        match found {
             Some(i) => {
                 log(Level::Info, format!("Version de {} : {}", p.display, i.version));
                 versions.insert(p.name.into(), i.version);
@@ -153,8 +166,10 @@ pub fn before_backup(apps: &[&Profile], versions: &mut BTreeMap<String, String>,
 /// Restauration : signale les écarts de version entre l'ancien poste et celui-ci (à mettre à jour à la main).
 pub fn before_restore(apps: &[&Profile], saved: &BTreeMap<String, String>, log: Log) -> Vec<String> {
     let mut warnings = Vec::new();
-    for p in apps.iter().filter(|p| has_version(p)) {
-        let now = installed(p.name).map(|i| i.version);
+    let apps: Vec<&Profile> = apps.iter().copied().filter(|p| has_version(p)).collect();
+    let found = installed_all(&apps.iter().map(|p| p.name).collect::<Vec<_>>());
+    for (p, found) in apps.into_iter().zip(found) {
+        let now = found.map(|i| i.version);
         let (warn, msg) = verdict(p.display, saved.get(p.name).map(String::as_str), now.as_deref());
         if warn {
             warnings.push(msg);

@@ -53,17 +53,9 @@ enum Kind {
     Other,
 }
 
+/// Chaîne d'une structure du spouleur (pointeur dans le tampon d'énumération).
 pub(crate) fn pwstr(p: *mut u16) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    unsafe {
-        let mut n = 0;
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
-    }
+    unsafe { crate::util::from_wide_ptr(p) }.to_string_lossy().into_owned()
 }
 
 /// Appel en deux temps des API d'énumération du spouleur (taille puis données).
@@ -99,8 +91,7 @@ fn default_printer() -> String {
     if unsafe { GetDefaultPrinterW(buf.as_mut_ptr(), &mut n) } == 0 {
         return String::new();
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len])
+    crate::util::from_wide_nul(&buf)
 }
 
 /// Adresse d'un port TCP/IP standard (lue dans le registre, sans droits administrateur).
@@ -228,8 +219,7 @@ pub fn backup(root: &Path, log: &dyn Fn(String)) -> std::io::Result<usize> {
     let drivers = installed_drivers();
     for p in printers.iter_mut().filter(|p| p.kind() == Kind::Ip) {
         let Some(pkg) = drivers.iter().find(|(n, _)| n == &p.driver).and_then(|(_, inf)| driver_package_dir(inf)) else { continue };
-        let name = pkg.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let rel = format!(r"Drivers\{name}");
+        let rel = format!(r"Drivers\{}", crate::util::file_name(&pkg));
         if !dir.join(&rel).is_dir() {
             match copy_dir(&pkg, &dir.join(&rel)) {
                 Ok(bytes) => log(format!("Pilote « {} » sauvegardé ({})", p.driver, crate::util::format_size(bytes))),
@@ -246,10 +236,7 @@ pub fn backup(root: &Path, log: &dyn Fn(String)) -> std::io::Result<usize> {
 }
 
 fn load(root: &Path) -> Vec<Printer> {
-    std::fs::read_to_string(root.join(PRINTERS_DIR).join(PRINTERS_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+    crate::util::read_json(&root.join(PRINTERS_DIR).join(PRINTERS_FILE)).unwrap_or_default()
 }
 
 /// Reconnexion d'une imprimante partagée ; un serveur éteint ne doit pas bloquer la restauration.

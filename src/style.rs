@@ -80,9 +80,6 @@ fn load_system_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(b)));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "segoe".into());
     }
-    if let Some(b) = read("segoeuib.ttf") {
-        fonts.font_data.insert("segoe-bold".into(), Arc::new(FontData::from_owned(b)));
-    }
     let icon_font = read("segmdl2.ttf").or_else(|| read("SegoeIcons.ttf"));
     if let Some(b) = icon_font {
         fonts.font_data.insert("mdl2".into(), Arc::new(FontData::from_owned(b)));
@@ -351,17 +348,28 @@ pub fn plain_button(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(text).size(14.0)).min_size(Vec2::new(90.0, 36.0)))
 }
 
+/// Encadré discret à l'intérieur d'une carte ou d'une fenêtre (chemin, liste, chiffre clé), sur toute la largeur.
+pub fn field_frame<R>(ui: &mut Ui, dark: bool, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(dark);
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(1.0, p.card_stroke))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
 /// Encadré de chiffre clé : petit libellé, grande valeur colorée.
 pub fn stat_tile(ui: &mut Ui, dark: bool, label: &str, value: &str, color: Color32) {
-    let p = palette(dark);
-    egui::Frame::new().fill(p.field).stroke(Stroke::new(1.0, p.card_stroke)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 9)).show(
-        ui,
-        |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(label).size(11.5).color(p.weak));
-            ui.label(RichText::new(value).size(19.0).strong().color(color));
-        },
-    );
+    let weak = palette(dark).weak;
+    field_frame(ui, dark, Margin::symmetric(12, 9), |ui| {
+        ui.label(RichText::new(label).size(11.5).color(weak));
+        ui.label(RichText::new(value).size(19.0).strong().color(color));
+    });
 }
 
 /// Encadré d'information coloré (avertissement, remarque) avec icône.

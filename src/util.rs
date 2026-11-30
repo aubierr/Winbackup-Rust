@@ -44,6 +44,41 @@ pub fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// Tampon UTF-16 rempli par une API Win32 : texte jusqu'au premier zéro.
+pub fn from_wide_nul(buf: &[u16]) -> String {
+    String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())])
+}
+
+/// Chaîne UTF-16 terminée par un zéro, allouée par Windows (vide si le pointeur est nul).
+///
+/// # Safety
+/// `p` est nul ou pointe vers une chaîne UTF-16 terminée par un zéro, valide pendant l'appel.
+pub unsafe fn from_wide_ptr(p: *const u16) -> OsString {
+    if p.is_null() {
+        return OsString::new();
+    }
+    let mut n = 0;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    OsString::from_wide(std::slice::from_raw_parts(p, n))
+}
+
+/// Nom du dernier élément d'un chemin (vide s'il n'y en a pas).
+pub fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// JSON lu depuis un texte, BOM UTF-8 éventuel ignoré (fichiers écrits par le Bloc-notes ou PowerShell).
+pub fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<T> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+}
+
+/// Fichier JSON ; `None` s'il est absent ou illisible.
+pub fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
+    parse_json(&std::fs::read_to_string(p).ok()?).ok()
+}
+
 /// Chemin au format « verbatim » (`\\?\`) pour dépasser la limite de 260 caractères.
 /// Les chemins courts, relatifs, déjà préfixés ou contenant `.`/`..` sont laissés tels quels
 /// (le préfixe `\\?\` désactive la normalisation : `.` et `..` deviendraient des noms).
@@ -156,11 +191,13 @@ pub fn program_path(name: &str) -> PathBuf {
 /// Commande sans fenêtre, outil Windows appelé par son chemin complet.
 pub fn command(program: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
-    let mut c = std::process::Command::new(program_path(program));
+    let path = program_path(program);
+    // Lancé depuis PowerShell 7, WinBackup hérite de ses chemins de modules : Windows PowerShell 5.1 y chargerait des
+    // modules incompatibles (Get-AuthenticodeSignature, PrintManagement introuvables). Sans la variable, il prend les siens.
+    let powershell = path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("powershell"));
+    let mut c = std::process::Command::new(path);
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                                   // Lancé depuis PowerShell 7, WinBackup hérite de ses chemins de modules : Windows PowerShell 5.1 y chargerait des
-                                   // modules incompatibles (Get-AuthenticodeSignature, PrintManagement introuvables). Sans la variable, il prend les siens.
-    if program_path(program).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("powershell")) {
+    if powershell {
         c.env_remove("PSModulePath");
     }
     c
@@ -289,7 +326,7 @@ pub fn authenticode(file: &Path) -> Result<String, String> {
 
 /// Premier nom libre pour mettre un fichier de côté : `nom.avant_winbackup`, puis `nom.avant_winbackup.2`…
 pub fn aside_path(p: &Path) -> PathBuf {
-    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = file_name(p);
     (1..)
         .map(|i| p.with_file_name(if i == 1 { format!("{name}.avant_winbackup") } else { format!("{name}.avant_winbackup.{i}") }))
         .find(|c| !c.exists())
@@ -321,8 +358,7 @@ pub fn copy_aside(p: &Path) -> std::io::Result<Option<PathBuf>> {
 /// fichier tronqué.
 pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = path.with_file_name(format!("{name}.winbackup.tmp"));
+    let tmp = path.with_file_name(format!("{}.winbackup.tmp", file_name(path)));
     let res = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data.as_ref())?;

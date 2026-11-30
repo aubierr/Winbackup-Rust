@@ -9,7 +9,7 @@ use crate::paths::{self, SystemFolder};
 use crate::printers;
 use crate::profiles::{self, Profile};
 use crate::storage;
-use crate::util::{format_duration, format_size, machine_name, now_stamp, user_name};
+use crate::util::{format_duration, format_size, long_path, machine_name, norm_key, now_stamp, overlaps, user_name};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[
     let mut covered: HashSet<String> = HashSet::new();
     for f in folders {
         let p = f.path.to_string_lossy().to_string();
-        covered.insert(crate::util::norm_key(&f.path));
+        covered.insert(norm_key(&f.path));
         taken.insert(lower(f.name.split('/').next().unwrap_or(&f.name)));
         maps.push(Folder {
             name: f.name.clone(),
@@ -88,7 +88,7 @@ pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[
         });
     }
     for c in custom {
-        let key = crate::util::norm_key(c);
+        let key = norm_key(c);
         if !covered.insert(key.clone()) {
             continue;
         }
@@ -96,7 +96,7 @@ pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[
             .iter()
             .find(|m| {
                 m.kind == FolderKind::Custom
-                    && crate::util::norm_key(Path::new(&m.source_path)) == key
+                    && norm_key(Path::new(&m.source_path)) == key
                     && safe_backup_name(&m.name)
                     && !SYSTEM_NAMES.iter().any(|n| n.eq_ignore_ascii_case(&m.name))
                     && !maps.iter().any(|x| x.name.eq_ignore_ascii_case(&m.name))
@@ -204,7 +204,7 @@ pub fn validate_restore_target(dst: &Path, src: &Path) -> Result<(), String> {
     if autostart.iter().any(|d| crate::util::is_within(&c, d)) {
         return Err(format!("Restauration refusée dans le menu Démarrer / Démarrage : {}", dst.display()));
     }
-    if crate::util::overlaps(&c, &comparable(src)) {
+    if overlaps(&c, &comparable(src)) {
         return Err(format!("Restauration refusée : {} contient la sauvegarde", dst.display()));
     }
     Ok(())
@@ -233,16 +233,17 @@ impl FoundBackup {
 /// Sauvegarde WinBackup lisible dans `dir` (`backup.json` présent et pris en charge).
 fn read_backup(dir: &Path) -> Option<FoundBackup> {
     let info = meta::read(dir)?.ok()?;
-    let machine = if info.machine.is_empty() { dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { info.machine };
+    let machine = if info.machine.is_empty() { crate::util::file_name(dir) } else { info.machine };
     Some(FoundBackup { path: dir.to_path_buf(), date: info.date, machine, user: info.user, incomplete: info.incomplete })
 }
 
-/// Exécute `f` sur chaque élément avec au plus 8 threads (les accès réseau se chevauchent au lieu de s'additionner).
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+/// Exécute `f` sur chaque élément avec au plus `threads` threads, résultats dans l'ordre des éléments
+/// (les accès réseau se chevauchent au lieu de s'additionner).
+fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(Vec::with_capacity(items.len()));
     std::thread::scope(|s| {
-        for _ in 0..items.len().min(8) {
+        for _ in 0..items.len().min(threads) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(item) = items.get(i) else { break };
@@ -252,7 +253,7 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
         }
     });
     let mut v = out.into_inner().unwrap();
-    v.sort_by_key(|(i, _)| *i);
+    v.sort_unstable_by_key(|(i, _)| *i);
     v.into_iter().map(|(_, r)| r).collect()
 }
 
@@ -275,17 +276,14 @@ pub fn find_backups_in(root: &Path, prefix: &str) -> Vec<FoundBackup> {
     let prefix = prefix.to_lowercase();
     let dirs: Vec<PathBuf> =
         rd.flatten().filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix)).map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    par_map(&dirs, |d| backups_in_dir(d)).into_iter().flatten().collect()
+    par_map(&dirs, 8, |d| backups_in_dir(d)).into_iter().flatten().collect()
 }
 
 /// Ce poste d'abord (le nom du poste est conservé après remplacement), puis du plus récent au plus ancien.
 pub fn sort_found(found: &mut Vec<FoundBackup>) {
-    let me = machine_name().to_lowercase();
-    found.sort_by(|a, b| {
-        let (ma, mb) = (a.machine.to_lowercase() == me, b.machine.to_lowercase() == me);
-        mb.cmp(&ma).then_with(|| b.date.cmp(&a.date))
-    });
-    found.dedup_by(|a, b| crate::util::norm_key(&a.path) == crate::util::norm_key(&b.path));
+    let me = machine_name();
+    found.sort_by_cached_key(|b| (!b.machine.eq_ignore_ascii_case(&me), std::cmp::Reverse(b.date.clone())));
+    found.dedup_by(|a, b| norm_key(&a.path) == norm_key(&b.path));
 }
 
 /// Recherche aux emplacements par défaut ; le disque local et le NAS sont explorés en même temps et chaque
@@ -331,27 +329,18 @@ pub struct SourceStat {
 /// (caches, composants…), donc à la taille réellement copiée.
 pub fn analyze(sources: &[(String, PathBuf, bool)], shared: &Shared) -> Vec<SourceStat> {
     let (standard, profile) = (Filter::standard(), Filter::profile());
-    let results = std::sync::Mutex::new(Vec::new());
-    // Au plus 4 parcours simultanés : l'analyse ne doit pas saturer un petit poste
-    let queue = std::sync::Mutex::new(sources.iter().enumerate().collect::<Vec<_>>());
-    let (standard, profile, queue_ref, results_ref) = (&standard, &profile, &queue, &results);
-    std::thread::scope(|s| {
-        for _ in 0..4.min(sources.len().max(1)) {
-            s.spawn(move || loop {
-                let next = queue_ref.lock().unwrap().pop();
-                let Some((i, (name, path, is_profile))) = next else { break };
-                if shared.cancelled() {
-                    break;
-                }
-                let available = path.exists();
-                let (size, files) = if available { copy::measure(path, if *is_profile { profile } else { standard }, &shared.cancel) } else { (0, 0) };
-                results_ref.lock().unwrap().push((i, SourceStat { name: name.clone(), path: path.clone(), size, files, available }));
-            });
+    // Au plus 4 parcours simultanés : l'analyse ne doit pas saturer un petit poste. Annulée : sources restantes omises.
+    par_map(sources, 4, |(name, path, is_profile)| {
+        if shared.cancelled() {
+            return None;
         }
-    });
-    let mut v = results.into_inner().unwrap();
-    v.sort_by_key(|(i, _)| *i);
-    v.into_iter().map(|(_, s)| s).collect()
+        let available = path.exists();
+        let (size, files) = if available { copy::measure(path, if *is_profile { &profile } else { &standard }, &shared.cancel) } else { (0, 0) };
+        Some(SourceStat { name: name.clone(), path: path.clone(), size, files, available })
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 // ───────────────────────── Options & résultat ─────────────────────────
@@ -422,11 +411,32 @@ pub struct RestoreRequest {
     pub restore_profiles: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Kind {
+    #[default]
+    Backup,
+    Restore,
+}
+
+impl Kind {
+    fn title(self) -> &'static str {
+        match self {
+            Kind::Backup => "SAUVEGARDE",
+            Kind::Restore => "RESTAURATION",
+        }
+    }
+    fn verb(self) -> &'static str {
+        match self {
+            Kind::Backup => "Sauvegarde",
+            Kind::Restore => "Restauration",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Outcome {
-    pub kind: &'static str,
+    pub kind: Kind,
     pub failed_sources: usize,
-    pub total_sources: usize,
     pub warnings: usize,
     pub errors: usize,
     pub copied_files: u64,
@@ -450,25 +460,113 @@ impl Outcome {
     }
 }
 
-struct Timings(Vec<(String, Duration)>);
-impl Timings {
-    fn measure<T>(&mut self, label: &str, f: impl FnOnce() -> T) -> T {
-        let t = Instant::now();
-        let r = f();
-        self.0.push((label.to_string(), t.elapsed()));
-        r
-    }
-    fn line(&self) -> String {
-        self.0.iter().map(|(l, d)| format!("{l} {}", format_duration(*d))).collect::<Vec<_>>().join(" · ")
-    }
+/// Déroulement d'une opération : journal envoyé à l'interface, avertissements et erreurs retenus pour le rapport,
+/// durée de chaque étape.
+struct Run<'a> {
+    kind: Kind,
+    log: LogFn<'a>,
+    notes: Vec<(Level, String)>,
+    start: Instant,
+    steps: Vec<(&'static str, Duration)>,
+    plan_text: String,
 }
 
-fn run_options(settings: &Settings, plan: storage::Plan) -> RunOptions {
-    RunOptions {
-        plan,
-        retries: settings.max_retry_attempts,
-        retry_delay: Duration::from_secs(settings.retry_delay_seconds.max(1)),
-        verify_content: settings.verify_content,
+impl<'a> Run<'a> {
+    fn new(kind: Kind, log: LogFn<'a>) -> Self {
+        Run { kind, log, notes: Vec::new(), start: Instant::now(), steps: Vec::new(), plan_text: String::new() }
+    }
+
+    fn info(&self, m: String) {
+        (self.log)(Level::Info, m);
+    }
+
+    /// Avertissement ou erreur : affiché et repris dans le rapport.
+    fn note(&mut self, level: Level, m: String) {
+        (self.log)(level, m.clone());
+        self.notes.push((level, m));
+    }
+
+    fn warn(&mut self, m: String) {
+        self.note(Level::Warn, m);
+    }
+
+    fn error(&mut self, m: String) {
+        self.note(Level::Error, m);
+    }
+
+    /// Fichiers OneDrive « disponibles en ligne uniquement » : laissés de côté (les copier les téléchargerait tous),
+    /// signalés pour que l'utilisateur les rende disponibles sur le poste s'il veut les emporter.
+    fn note_online_only(&mut self, results: &[TaskResult]) {
+        for r in results.iter().filter(|r| r.online_only > 0) {
+            self.warn(format!(
+                "{} : {} fichier(s) disponible(s) en ligne uniquement (OneDrive) non copié(s) ; pour les inclure, clic droit > « Toujours conserver sur cet appareil » puis relancer la sauvegarde",
+                r.label, r.online_only
+            ));
+        }
+    }
+
+    /// Opération impossible avant même de commencer.
+    fn abort(&self, logged: String, summary: String) -> Outcome {
+        (self.log)(Level::Error, logged);
+        Outcome { kind: self.kind, errors: 1, summary, ..Default::default() }
+    }
+
+    fn measure<T>(&mut self, label: &'static str, f: impl FnOnce(&mut Self) -> T) -> T {
+        let t = Instant::now();
+        let r = f(self);
+        self.steps.push((label, t.elapsed()));
+        r
+    }
+
+    fn step(&self, label: &str) -> Duration {
+        self.steps.iter().filter(|(l, _)| *l == label).map(|(_, d)| *d).sum()
+    }
+
+    /// Plan matériel de la copie, annoncé dans le journal et le rapport.
+    fn plan(&mut self, paths: &[&Path], task_count: usize, settings: &Settings) -> RunOptions {
+        let hw = storage::probe(paths);
+        let plan = storage::make_plan(&hw, task_count, settings.parallel_sources, settings.copy_threads);
+        self.plan_text = describe_plan(&hw, &plan);
+        self.info(format!("Plan de copie : {}", self.plan_text));
+        RunOptions {
+            plan,
+            retries: settings.max_retry_attempts,
+            retry_delay: Duration::from_secs(settings.retry_delay_seconds.max(1)),
+            verify_content: settings.verify_content,
+        }
+    }
+
+    /// Vérifie les tâches copiées (sources présentes seulement).
+    fn verify(&mut self, tasks: &[Task], results: &[TaskResult], opts: &RunOptions, shared: &Arc<Shared>, message: &str) -> Vec<TaskResult> {
+        let vtasks: Vec<Task> = tasks.iter().zip(results).filter(|(_, r)| !r.source_missing).map(|(t, _)| t.clone()).collect();
+        shared.reset();
+        shared.set_current("Vérification…");
+        self.info(message.to_string());
+        self.measure("Vérification", |_| copy::run(&vtasks, Mode::Verify, opts, shared))
+    }
+
+    /// Bilan, durées, rapport et résumé : fin commune de la sauvegarde et de la restauration.
+    fn finish(self, root: &Path, results: &[TaskResult], verify: &[TaskResult], cancelled: bool) -> Outcome {
+        let mut out = Outcome { kind: self.kind, cancelled, ..Default::default() };
+        for r in results {
+            out.copied_files += r.copied;
+            out.skipped_files += r.skipped;
+            out.kept_newer += r.kept_newer;
+            out.copied_bytes += r.bytes;
+            if !r.ok() && !cancelled {
+                out.failed_sources += 1;
+            }
+        }
+        out.mismatches = verify.iter().map(|r| r.mismatch_count).sum();
+        out.warnings = self.notes.iter().filter(|(l, _)| *l == Level::Warn).count();
+        out.errors = self.notes.iter().filter(|(l, _)| *l == Level::Error).count();
+        let steps = self.steps.iter().map(|(l, d)| format!("{l} {}", format_duration(*d))).collect::<Vec<_>>().join(" · ");
+        let timing_line = format!("⏱ {steps} (copie des dossiers : {})", format_duration(self.step("Copie")));
+        self.info(timing_line.clone());
+        out.elapsed = self.start.elapsed();
+        out.report = write_report(&out, root, results, verify, &self.notes, &self.plan_text, &timing_line);
+        out.summary = summary_text(&out);
+        out
     }
 }
 
@@ -484,17 +582,16 @@ fn describe_plan(hw: &storage::Hardware, plan: &storage::Plan) -> String {
 
 /// Copie + mesure du volume total en parallèle (parcours des métadonnées seulement) : donne à l'interface
 /// une progression et un temps restant, et permet d'alerter tôt si la destination est trop petite.
-fn copy_with_estimate(tasks: Vec<Task>, opts: &RunOptions, shared: &Arc<Shared>, on_total: &(dyn Fn(u64) + Sync)) -> Vec<TaskResult> {
+fn copy_with_estimate(tasks: &[Task], opts: &RunOptions, shared: &Arc<Shared>, on_total: &(dyn Fn(u64) + Sync)) -> Vec<TaskResult> {
     shared.expected_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
-    let specs: Vec<(PathBuf, Arc<Filter>)> = tasks.iter().map(|t| (t.src.clone(), t.filter.clone())).collect();
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut total = 0;
-            for (src, filter) in &specs {
+            for t in tasks {
                 if shared.cancelled() {
                     return;
                 }
-                total += copy::measure(src, filter, &shared.cancel).0;
+                total += copy::measure(&t.src, &t.filter, &shared.cancel).0;
             }
             if !shared.cancelled() {
                 shared.expected_bytes.store(total.max(1), std::sync::atomic::Ordering::Relaxed);
@@ -508,16 +605,11 @@ fn copy_with_estimate(tasks: Vec<Task>, opts: &RunOptions, shared: &Arc<Shared>,
 // ───────────────────────── Sauvegarde ─────────────────────────
 
 pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn) -> Outcome {
-    let start = Instant::now();
-    let mut out = Outcome { kind: "SAUVEGARDE", ..Default::default() };
-    let mut timings = Timings(Vec::new());
+    let mut run = Run::new(Kind::Backup, log);
     shared.reset();
 
     if let Err(e) = validate_destination(&req.dest) {
-        log(Level::Error, e.clone());
-        out.errors = 1;
-        out.summary = format!("Destination invalide : {e}");
-        return out;
+        return run.abort(e.clone(), format!("Destination invalide : {e}"));
     }
     // Sauvegarde neuve : tout sera copié, on peut comparer le volume à l'espace libre.
     // Après une sauvegarde interrompue, une partie est déjà là : simple avertissement.
@@ -532,42 +624,33 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
     let fresh = !req.dest.join(meta::BACKUP_FILE).exists();
     let resumed = previous_info.as_ref().is_some_and(|i| i.incomplete);
     let (previous, previous_apps) = previous_info.map(|i| (i.folders, i.apps)).unwrap_or_default();
-    if let Err(e) = std::fs::create_dir_all(crate::util::long_path(&req.dest)) {
-        log(Level::Error, format!("Création de la destination impossible : {e}"));
-        out.errors = 1;
-        out.summary = format!("Destination inaccessible : {e}");
-        return out;
+    if let Err(e) = std::fs::create_dir_all(long_path(&req.dest)) {
+        return run.abort(format!("Création de la destination impossible : {e}"), format!("Destination inaccessible : {e}"));
     }
 
     // 1. Fermer les applications dont les profils sont copiés
     if req.options.close_apps && !req.profiles.is_empty() {
         let names: Vec<&str> = req.profiles.iter().map(|p| p.process).collect();
-        let closed = timings.measure("Fermeture des applications", || profiles::close_processes(&names));
+        let closed = run.measure("Fermeture des applications", |_| profiles::close_processes(&names));
         if !closed.is_empty() {
-            log(Level::Info, format!("Applications fermées : {}", closed.join(", ")));
+            run.info(format!("Applications fermées : {}", closed.join(", ")));
         }
     }
 
     // 2. Sources : mappings + filtrage des sources vides
     let mut mappings = build_mappings(&req.folders, &req.custom, &previous);
-    let mut notes: Vec<(Level, String)> = Vec::new();
     mappings.retain(|m| {
         let p = Path::new(&m.source_path);
         if !p.exists() {
-            let msg = format!("Source introuvable, ignorée : {}", m.source_path);
-            log(Level::Warn, msg.clone());
-            notes.push((Level::Warn, msg));
+            run.warn(format!("Source introuvable, ignorée : {}", m.source_path));
             return false;
         }
-        if crate::util::overlaps(&backup_subpath(&req.dest, &m.name), p) {
-            let msg = format!("{} ignoré : la destination est dans la source (copie infinie)", m.name);
-            log(Level::Error, msg.clone());
-            notes.push((Level::Error, msg));
+        if overlaps(&backup_subpath(&req.dest, &m.name), p) {
+            run.error(format!("{} ignoré : la destination est dans la source (copie infinie)", m.name));
             return false;
         }
-        let filt = filter_for(m);
-        if !copy::has_content(p, &filt) {
-            log(Level::Info, format!("Source vide ignorée : {}", m.name));
+        if !copy::has_content(p, &filter_for(m)) {
+            run.info(format!("Source vide ignorée : {}", m.name));
             return false;
         }
         true
@@ -577,118 +660,97 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         mappings.iter().map(|m| Task::new(m.name.clone(), PathBuf::from(&m.source_path), backup_subpath(&req.dest, &m.name), filter_for(m))).collect();
     // Dossiers des sauvegardes précédentes non repris cette fois : leurs données restent dans la sauvegarde,
     // ils restent donc restaurables
+    let mapped_keys: HashSet<String> = mappings.iter().map(|m| norm_key(Path::new(&m.source_path))).collect();
     let kept: Vec<Folder> = previous
         .iter()
         .filter(|p| {
-            let key = crate::util::norm_key(Path::new(&p.source_path));
             safe_backup_name(&p.name)
-                && !mappings.iter().any(|m| m.name.eq_ignore_ascii_case(&p.name) || crate::util::norm_key(Path::new(&m.source_path)) == key)
+                && !mapped_keys.contains(&norm_key(Path::new(&p.source_path)))
+                && !mappings.iter().any(|m| m.name.eq_ignore_ascii_case(&p.name))
                 && backup_subpath(&req.dest, &p.name).is_dir()
         })
         .cloned()
         .collect();
     for k in &kept {
-        log(Level::Info, format!("{} : copie d'une sauvegarde précédente conservée (restaurable)", k.name));
+        run.info(format!("{} : copie d'une sauvegarde précédente conservée (restaurable)", k.name));
     }
     let profiles_root = req.dest.join(PROFILES_DIR);
     let usable_profiles: Vec<&Profile> = req
         .profiles
         .iter()
         .filter(|p| {
-            if p.available() {
-                true
-            } else {
+            let ok = p.available();
+            if !ok {
                 log(Level::Warn, format!("Profil {} non disponible, ignoré", p.display));
-                false
             }
+            ok
         })
         .collect();
     let mut apps = previous_apps;
     if !usable_profiles.is_empty() {
         shared.set_current("Versions des applications…");
-        timings.measure("Versions des applications", || appver::before_backup(&usable_profiles, &mut apps, log));
+        run.measure("Versions des applications", |r| appver::before_backup(&usable_profiles, &mut apps, r.log));
     }
     for p in &usable_profiles {
         if profiles::is_chromium(p.name) && profiles::has_only_encrypted_bookmarks(&p.path) {
-            let m = format!("Favoris de {} : certains n'existent que chiffrés pour ce poste ; les exporter en HTML (gestionnaire de favoris) ou synchroniser le compte avant de changer de poste", p.display);
-            log(Level::Warn, m.clone());
-            notes.push((Level::Warn, m));
+            run.warn(format!("Favoris de {} : certains n'existent que chiffrés pour ce poste ; les exporter en HTML (gestionnaire de favoris) ou synchroniser le compte avant de changer de poste", p.display));
         }
         tasks.push(Task::new(format!("Profil {}", p.display), p.path.clone(), profiles_root.join(p.name), Arc::new(Filter::profile())));
     }
     // Journaux SQLite d'une sauvegarde précédente devenus périmés : supprimés de la sauvegarde
     for t in &tasks[mappings.len()..] {
         for j in copy::stale_journals(&t.src, &t.dst, &t.filter) {
-            if let Err(e) = std::fs::remove_file(crate::util::long_path(&j)) {
-                let m = format!("[{}] journal périmé non supprimé de la sauvegarde ({e}) : {}", t.label, j.display());
-                log(Level::Warn, m.clone());
-                notes.push((Level::Warn, m));
+            if let Err(e) = std::fs::remove_file(long_path(&j)) {
+                run.warn(format!("[{}] journal périmé non supprimé de la sauvegarde ({e}) : {}", t.label, j.display()));
             }
         }
     }
 
     // 3. Plan matériel + copie
     let hw_paths: Vec<&Path> = tasks.iter().map(|t| t.src.as_path()).chain(std::iter::once(req.dest.as_path())).collect();
-    let hw = storage::probe(&hw_paths);
-    let plan = storage::make_plan(&hw, tasks.len(), settings.parallel_sources, settings.copy_threads);
-    let plan_text = describe_plan(&hw, &plan);
-    log(Level::Info, format!("Plan de copie : {plan_text}"));
-
-    let verify_specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>, bool)> =
-        tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone(), t.keep_newer)).collect();
-    let copy_start = Instant::now();
+    let opts = run.plan(&hw_paths, tasks.len(), settings);
     let space_note: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let check_space = |total: u64| {
         if total == 0 {
             return;
         }
-        let msg = match crate::util::free_space(&req.dest) {
+        match crate::util::free_space(&req.dest) {
             Some(free) if fresh && total > free => {
-                format!("Espace insuffisant à destination : {} à copier, {} libres", format_size(total), format_size(free))
+                let msg = format!("Espace insuffisant à destination : {} à copier, {} libres", format_size(total), format_size(free));
+                log(Level::Error, msg.clone());
+                *space_note.lock().unwrap() = Some(msg);
             }
-            Some(free) if resumed && total > free => {
-                log(
-                    Level::Warn,
-                    format!(
-                        "Espace peut-être insuffisant : {} à sauvegarder, {} libres (une partie est déjà copiée par la sauvegarde interrompue)",
-                        format_size(total),
-                        format_size(free)
-                    ),
-                );
-                return;
-            }
-            Some(free) => {
-                log(Level::Info, format!("Volume à sauvegarder : {} ({} libres à destination)", format_size(total), format_size(free)));
-                return;
-            }
-            None => {
-                log(Level::Info, format!("Volume à sauvegarder : {}", format_size(total)));
-                return;
-            }
-        };
-        log(Level::Error, msg.clone());
-        *space_note.lock().unwrap() = Some(msg);
+            Some(free) if resumed && total > free => log(
+                Level::Warn,
+                format!(
+                    "Espace peut-être insuffisant : {} à sauvegarder, {} libres (une partie est déjà copiée par la sauvegarde interrompue)",
+                    format_size(total),
+                    format_size(free)
+                ),
+            ),
+            Some(free) => log(Level::Info, format!("Volume à sauvegarder : {} ({} libres à destination)", format_size(total), format_size(free))),
+            None => log(Level::Info, format!("Volume à sauvegarder : {}", format_size(total))),
+        }
     };
-    let results = timings.measure("Copie", || {
+    let results = run.measure("Copie", |_| {
         shared.set_current("Copie en cours…");
-        copy_with_estimate(tasks, &run_options(settings, plan), shared, &check_space)
+        copy_with_estimate(&tasks, &opts, shared, &check_space)
     });
-    let copy_elapsed = copy_start.elapsed();
+    run.note_online_only(&results);
     if let Some(m) = space_note.into_inner().unwrap() {
-        notes.push((Level::Error, m));
+        run.notes.push((Level::Error, m));
     }
 
     // 4. Fichiers de configuration Firefox / Thunderbird
     for p in usable_profiles.iter().filter(|p| p.is_mozilla()) {
-        if let Some(parent) = p.path.parent() {
-            let cfg = profiles_root.join("Config");
-            let _ = std::fs::create_dir_all(&cfg);
-            for f in MOZILLA_CONFIG_FILES {
-                let s = parent.join(f);
-                if s.is_file() {
-                    if let Err(e) = std::fs::copy(&s, cfg.join(format!("{}_{}", p.name, f))) {
-                        log(Level::Warn, format!("{f} de {} non sauvegardé : {e}", p.display));
-                    }
+        let Some(parent) = p.path.parent() else { continue };
+        let cfg = profiles_root.join("Config");
+        let _ = std::fs::create_dir_all(&cfg);
+        for f in MOZILLA_CONFIG_FILES {
+            let s = parent.join(f);
+            if s.is_file() {
+                if let Err(e) = std::fs::copy(&s, cfg.join(format!("{}_{}", p.name, f))) {
+                    log(Level::Warn, format!("{f} de {} non sauvegardé : {e}", p.display));
                 }
             }
         }
@@ -696,59 +758,22 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
 
     // 5. Exports
     let o = &req.options;
-    timings.measure("Export", || {
-        let say = |m: String| log(Level::Info, m);
-        if o.wallpaper || o.icons || o.resolution {
-            extras::backup_desktop_settings(&req.dest, o.wallpaper, o.icons, o.resolution, &say);
-        }
-        if o.network_drives {
-            let d = extras::read_network_drives();
-            match extras::save_network_drives(&req.dest, &d) {
-                Ok(()) => log(Level::Info, format!("{} lecteur(s) réseau enregistré(s) (sans identifiants)", d.len())),
-                Err(e) => log(Level::Warn, format!("Lecteurs réseau non enregistrés : {e}")),
-            }
-        }
-        if o.printers {
-            match extras::export_printers(&req.dest) {
-                Ok(n) => log(Level::Info, format!("{n} imprimante(s) exportée(s)")),
-                Err(e) => log(Level::Warn, format!("Export des imprimantes impossible : {e}")),
-            }
-            match printers::backup(&req.dest, &say) {
-                Ok(0) => {}
-                Ok(n) => log(Level::Info, format!("{n} imprimante(s) réseau prête(s) à être réinstallée(s)")),
-                Err(e) => log(Level::Warn, format!("Imprimantes réseau non sauvegardées : {e}")),
-            }
-        }
-        if o.wifi {
-            extras::backup_wifi(&req.dest, &say);
-        }
-        if o.taskbar {
-            extras::backup_taskbar(&req.dest, &say);
-        }
-        if o.programs {
-            match extras::export_programs(&req.dest) {
-                Ok(n) => log(Level::Info, format!("{n} programme(s) exporté(s)")),
-                Err(e) => log(Level::Warn, format!("Export des programmes impossible : {e}")),
-            }
-        }
-    });
+    run.measure("Export", |_| export_settings(&req.dest, o, log));
 
     // 6. Description de la sauvegarde (avant la vérification, réécrite s'il y a des écarts)
     let mut info = BackupInfo::new();
-    info.folders = mappings.iter().chain(kept.iter()).cloned().collect();
+    info.folders = mappings.into_iter().chain(kept).collect();
     info.apps = apps;
     // Interrompue, avec des fichiers non copiés ou des écarts à la vérification : signalée comme incomplète
     info.incomplete = shared.cancelled() || results.iter().any(|r| !r.ok());
-    let write_info = |i: &BackupInfo| {
-        let r = meta::write(&req.dest, i);
-        if let Err(e) = &r {
-            log(Level::Error, format!("Écriture de {} impossible : {e}", meta::BACKUP_FILE));
+    let write_info = |run: &mut Run, i: &BackupInfo| match meta::write(&req.dest, i) {
+        Ok(()) => true,
+        Err(e) => {
+            run.error(format!("Écriture de {} impossible : {e}", meta::BACKUP_FILE));
+            false
         }
-        r.is_ok()
     };
-    if !write_info(&info) {
-        out.errors += 1;
-    } else {
+    if write_info(&mut run, &info) {
         // Fichiers de description des versions précédentes : remplacés par backup.json et les dossiers « _… »
         for f in meta::LEGACY_FILES {
             let _ = std::fs::remove_file(req.dest.join(f));
@@ -756,35 +781,56 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
     }
 
     // 7. Vérification
-    let mut verify_results: Vec<TaskResult> = Vec::new();
+    let mut verify_results = Vec::new();
     if req.options.verify && !shared.cancelled() {
-        let vtasks: Vec<Task> = verify_specs
-            .into_iter()
-            .zip(results.iter())
-            .filter(|(_, r)| !r.source_missing)
-            .map(|((label, src, dst, filter, keep_newer), _)| Task { label, src, dst, filter, keep_newer })
-            .collect();
-        shared.reset();
-        shared.set_current("Vérification…");
-        log(Level::Info, "Vérification de la copie…".to_string());
-        verify_results = timings.measure("Vérification", || copy::run(vtasks, Mode::Verify, &run_options(settings, plan), shared));
+        verify_results = run.verify(&tasks, &results, &opts, shared, "Vérification de la copie…");
         // Écarts à la vérification : la sauvegarde est aussi marquée incomplète
         if !info.incomplete && verify_results.iter().any(|r| r.mismatch_count > 0) {
             info.incomplete = true;
-            if !write_info(&info) {
-                out.errors += 1;
-            }
+            write_info(&mut run, &info);
         }
     }
 
-    finish(&mut out, "SAUVEGARDE", &req.dest, &results, &verify_results, &notes, shared.cancelled());
-    out.total_sources = results.len();
-    let timing_line = format!("⏱ {} (copie des dossiers : {})", timings.line(), format_duration(copy_elapsed));
-    log(Level::Info, timing_line.clone());
-    out.elapsed = start.elapsed();
-    out.report = write_report(&mut out, &req.dest, &results, &verify_results, &notes, &plan_text, &timing_line);
-    out.summary = summary_text(&out);
-    out
+    run.finish(&req.dest, &results, &verify_results, shared.cancelled())
+}
+
+/// Paramètres « hors fichiers » enregistrés avec la sauvegarde : bureau, lecteurs réseau, imprimantes, Wi-Fi,
+/// épinglés, liste des programmes.
+fn export_settings(dest: &Path, o: &Options, log: LogFn) {
+    let say = |m: String| log(Level::Info, m);
+    if o.wallpaper || o.icons || o.resolution {
+        extras::backup_desktop_settings(dest, o.wallpaper, o.icons, o.resolution, &say);
+    }
+    if o.network_drives {
+        let d = extras::read_network_drives();
+        match extras::save_network_drives(dest, &d) {
+            Ok(()) => log(Level::Info, format!("{} lecteur(s) réseau enregistré(s) (sans identifiants)", d.len())),
+            Err(e) => log(Level::Warn, format!("Lecteurs réseau non enregistrés : {e}")),
+        }
+    }
+    if o.printers {
+        match extras::export_printers(dest) {
+            Ok(n) => log(Level::Info, format!("{n} imprimante(s) exportée(s)")),
+            Err(e) => log(Level::Warn, format!("Export des imprimantes impossible : {e}")),
+        }
+        match printers::backup(dest, &say) {
+            Ok(0) => {}
+            Ok(n) => log(Level::Info, format!("{n} imprimante(s) réseau prête(s) à être réinstallée(s)")),
+            Err(e) => log(Level::Warn, format!("Imprimantes réseau non sauvegardées : {e}")),
+        }
+    }
+    if o.wifi {
+        extras::backup_wifi(dest, &say);
+    }
+    if o.taskbar {
+        extras::backup_taskbar(dest, &say);
+    }
+    if o.programs {
+        match extras::export_programs(dest) {
+            Ok(n) => log(Level::Info, format!("{n} programme(s) exporté(s)")),
+            Err(e) => log(Level::Warn, format!("Export des programmes impossible : {e}")),
+        }
+    }
 }
 
 // ───────────────────────── Restauration ─────────────────────────
@@ -795,96 +841,73 @@ pub fn restore(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, 
 
 /// Restauration avec une liste de profils connus fournie (permet de tester sans toucher aux vrais profils).
 pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn, known_profiles: Vec<Profile>) -> Outcome {
-    let start = Instant::now();
     let root = &req.source;
-    let mut out = Outcome { kind: "RESTAURATION", ..Default::default() };
-    let mut timings = Timings(Vec::new());
-    let mut notes: Vec<(Level, String)> = Vec::new();
+    let mut run = Run::new(Kind::Restore, log);
     shared.reset();
 
     if !root.is_dir() {
-        out.errors = 1;
-        out.summary = format!("Dossier de sauvegarde introuvable : {}", root.display());
-        log(Level::Error, out.summary.clone());
-        return out;
+        let m = format!("Dossier de sauvegarde introuvable : {}", root.display());
+        return run.abort(m.clone(), m);
     }
 
     // Description de la sauvegarde : obligatoire (sans elle, on ne sait pas où restaurer)
     let info = match meta::read(root) {
         Some(Ok(i)) => i,
         Some(Err(e)) => {
-            out.errors = 1;
-            out.summary = format!("Restauration impossible : {e}");
-            log(Level::Error, out.summary.clone());
-            return out;
+            let m = format!("Restauration impossible : {e}");
+            return run.abort(m.clone(), m);
         }
         None => {
-            out.errors = 1;
-            out.summary = format!("Pas une sauvegarde WinBackup ({} absent) : {}", meta::BACKUP_FILE, root.display());
-            log(Level::Error, out.summary.clone());
-            return out;
+            let m = format!("Pas une sauvegarde WinBackup ({} absent) : {}", meta::BACKUP_FILE, root.display());
+            return run.abort(m.clone(), m);
         }
     };
     if info.incomplete {
-        let m = "Sauvegarde incomplète (interrompue, avec des fichiers non copiés ou des écarts) : certains fichiers peuvent manquer".to_string();
-        log(Level::Warn, m.clone());
-        notes.push((Level::Warn, m));
+        run.warn("Sauvegarde incomplète (interrompue, avec des fichiers non copiés ou des écarts) : certains fichiers peuvent manquer".into());
     }
-    let mappings = &info.folders;
 
     // Profils présents dans la sauvegarde
-    let all = known_profiles;
     let profiles_root = root.join(PROFILES_DIR);
-    let mut restore_profiles: Vec<Profile> = Vec::new();
-    if req.restore_profiles && profiles_root.is_dir() {
-        for p in all {
-            if profiles_root.join(p.name).is_dir() {
-                restore_profiles.push(p);
-            }
-        }
-    }
+    let restore_profiles: Vec<Profile> = if req.restore_profiles && profiles_root.is_dir() {
+        known_profiles.into_iter().filter(|p| profiles_root.join(p.name).is_dir()).collect()
+    } else {
+        Vec::new()
+    };
     if req.options.close_apps && !restore_profiles.is_empty() {
         let names: Vec<&str> = restore_profiles.iter().map(|p| p.process).collect();
-        timings.measure("Fermeture des applications", || profiles::close_processes(&names));
+        run.measure("Fermeture des applications", |_| profiles::close_processes(&names));
     }
 
     if !restore_profiles.is_empty() {
         shared.set_current("Versions des applications…");
         let apps: Vec<&Profile> = restore_profiles.iter().collect();
-        let warnings = timings.measure("Versions des applications", || appver::before_restore(&apps, &info.apps, log));
+        let warnings = run.measure("Versions des applications", |r| appver::before_restore(&apps, &info.apps, r.log));
         for m in warnings {
-            log(Level::Warn, m.clone());
-            notes.push((Level::Warn, m));
+            run.warn(m);
         }
     }
 
     let mut tasks: Vec<Task> = Vec::new();
-    for m in mappings {
+    for m in &info.folders {
         // Le contenu de la sauvegarde n'est pas digne de confiance (partage réseau accessible à d'autres)
         if !safe_backup_name(&m.name) {
-            let msg = format!("Nom de dossier invalide dans {}, ignoré : {}", meta::BACKUP_FILE, m.name);
-            log(Level::Error, msg.clone());
-            notes.push((Level::Error, msg));
+            run.error(format!("Nom de dossier invalide dans {}, ignoré : {}", meta::BACKUP_FILE, m.name));
             continue;
         }
         let src = backup_subpath(root, &m.name);
         if !src.exists() {
-            let msg = format!("Dossier « {} » décrit dans {} mais absent de la sauvegarde", m.name, meta::BACKUP_FILE);
-            log(Level::Error, msg.clone());
-            notes.push((Level::Error, msg));
+            run.error(format!("Dossier « {} » décrit dans {} mais absent de la sauvegarde", m.name, meta::BACKUP_FILE));
             continue;
         }
         let dst = resolve_restore_path(m);
         if let Err(e) = validate_restore_target(&dst, &src) {
-            let msg = format!("{} non restauré : {e}", m.name);
-            log(Level::Error, msg.clone());
-            notes.push((Level::Error, msg));
+            run.error(format!("{} non restauré : {e}", m.name));
             continue;
         }
         // Un fichier modifié sur ce poste depuis la sauvegarde est conservé
         tasks.push(Task { keep_newer: true, ..Task::new(m.name.clone(), src, dst, filter_for(m)) });
     }
-    let mut foreign_key: Vec<Profile> = Vec::new();
+    let mut foreign_key: Vec<&Profile> = Vec::new();
     for p in &restore_profiles {
         // Chromium : « Local State » est fusionné à part (clé de chiffrement du poste conservée)
         let saved = profiles_root.join(p.name);
@@ -896,25 +919,19 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
                 for f in profiles::ENCRYPTED_BOOKMARKS {
                     filter = filter.without_file(f);
                 }
-                foreign_key.push(p.clone());
+                foreign_key.push(p);
                 if profiles::has_only_encrypted_bookmarks(&saved) {
-                    let m = format!("Favoris de {} : certains sont chiffrés par l'ancien poste et ne peuvent pas être restaurés (importer un export HTML ou synchroniser le compte)", p.display);
-                    log(Level::Warn, m.clone());
-                    notes.push((Level::Warn, m));
+                    run.warn(format!("Favoris de {} : certains sont chiffrés par l'ancien poste et ne peuvent pas être restaurés (importer un export HTML ou synchroniser le compte)", p.display));
                 }
             }
         }
-        let task = Task::new(format!("Profil {}", p.display), profiles_root.join(p.name), p.path.clone(), Arc::new(filter));
+        let task = Task::new(format!("Profil {}", p.display), saved, p.path.clone(), Arc::new(filter));
         // Journaux SQLite de ce poste qui ne correspondront plus aux bases restaurées : mis de côté (sinon rejoués
         // sur la base restaurée, ils la corrompraient)
         for j in copy::stale_journals(&task.src, &task.dst, &task.filter) {
             match crate::util::keep_aside(&j) {
-                Ok(_) => log(Level::Info, format!("[{}] journal de ce poste mis de côté : {}", task.label, j.display())),
-                Err(e) => {
-                    let m = format!("[{}] journal {} non mis de côté ({e}) : base restaurée peut-être illisible", task.label, j.display());
-                    log(Level::Warn, m.clone());
-                    notes.push((Level::Warn, m));
-                }
+                Ok(_) => run.info(format!("[{}] journal de ce poste mis de côté : {}", task.label, j.display())),
+                Err(e) => run.warn(format!("[{}] journal {} non mis de côté ({e}) : base restaurée peut-être illisible", task.label, j.display())),
             }
         }
         tasks.push(task);
@@ -923,29 +940,17 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     let restored_dirs: Vec<PathBuf> = tasks.iter().map(|t| t.dst.clone()).collect();
 
     let hw_paths: Vec<&Path> = tasks.iter().map(|t| t.dst.as_path()).chain(std::iter::once(root.as_path())).collect();
-    let hw = storage::probe(&hw_paths);
-    let plan = storage::make_plan(&hw, tasks.len(), settings.parallel_sources, settings.copy_threads);
-    let plan_text = describe_plan(&hw, &plan);
-    log(Level::Info, format!("Plan de copie : {plan_text}"));
-
-    let specs: Vec<(String, PathBuf, PathBuf, Arc<Filter>, bool)> =
-        tasks.iter().map(|t| (t.label.clone(), t.src.clone(), t.dst.clone(), t.filter.clone(), t.keep_newer)).collect();
-    let copy_start = Instant::now();
-    let results = timings.measure("Copie", || {
+    let opts = run.plan(&hw_paths, tasks.len(), settings);
+    let results = run.measure("Copie", |_| {
         shared.set_current("Restauration en cours…");
-        copy_with_estimate(tasks, &run_options(settings, plan), shared, &|_| {})
+        copy_with_estimate(&tasks, &opts, shared, &|_| {})
     });
-    let copy_elapsed = copy_start.elapsed();
 
     for p in &foreign_key {
         match profiles::adopt_clear_bookmarks(&profiles_root.join(p.name), &p.path) {
             Ok(0) => {}
-            Ok(_) => log(Level::Info, format!("Favoris de {} : version en clair reprise, rechiffrée par le navigateur au prochain lancement", p.display)),
-            Err(e) => {
-                let m = format!("Favoris chiffrés de {} non remplacés : {e}", p.display);
-                log(Level::Warn, m.clone());
-                notes.push((Level::Warn, m));
-            }
+            Ok(_) => run.info(format!("Favoris de {} : version en clair reprise, rechiffrée par le navigateur au prochain lancement", p.display)),
+            Err(e) => run.warn(format!("Favoris chiffrés de {} non remplacés : {e}", p.display)),
         }
     }
 
@@ -954,60 +959,26 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
         let saved = profiles_root.join(p.name).join("Local State");
         if saved.is_file() {
             match profiles::merge_local_state(&saved, &p.path.join("Local State")) {
-                Ok(()) => log(Level::Info, format!("Local State de {} fusionné (clé de chiffrement du poste conservée)", p.display)),
-                Err(e) => {
-                    let m = format!("Local State de {} non restauré : {e}", p.display);
-                    log(Level::Warn, m.clone());
-                    notes.push((Level::Warn, m));
-                }
+                Ok(()) => run.info(format!("Local State de {} fusionné (clé de chiffrement du poste conservée)", p.display)),
+                Err(e) => run.warn(format!("Local State de {} non restauré : {e}", p.display)),
             }
         }
     }
 
     // profiles.ini de Firefox / Thunderbird adapté à ce poste
     for p in restore_profiles.iter().filter(|p| p.is_mozilla()) {
-        let Some(parent) = p.path.parent() else { continue };
-        let saved = profiles_root.join("Config").join(format!("{}_profiles.ini", p.name));
-        let content = match std::fs::read_to_string(&saved) {
-            Ok(c) => Some(sanitize_or(c)),
-            Err(_) => {
-                let folders: Vec<String> = std::fs::read_dir(profiles_root.join(p.name))
-                    .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect())
-                    .unwrap_or_default();
-                let b = profiles::build_profiles_ini(&folders);
-                if b.is_some() {
-                    log(Level::Warn, format!("profiles.ini absent pour {}, reconstruit à partir des dossiers", p.display));
-                }
-                b
-            }
-        };
-        if let Some(c) = content {
-            let _ = std::fs::create_dir_all(parent);
-            let ini = parent.join("profiles.ini");
-            // Rien n'est supprimé : l'ancien profiles.ini et installs.ini de ce poste sont mis de côté
-            let written = crate::util::copy_aside(&ini).map_err(|e| e.to_string()).and_then(|_| crate::util::write_atomic(&ini, c).map_err(|e| e.to_string()));
-            match written {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(parent.join("profiles.ini.lock")); // verrou, recréé par l'application
-                    if let Err(e) = crate::util::keep_aside(&parent.join("installs.ini")) {
-                        log(Level::Warn, format!("installs.ini de {} non mis de côté : {e}", p.display));
-                    }
-                    log(Level::Info, format!("profiles.ini restauré et adapté pour {} (ancien fichier mis de côté)", p.display));
-                }
-                Err(e) => log(Level::Warn, format!("profiles.ini non restauré pour {} : {e}", p.display)),
-            }
-        }
+        restore_profiles_ini(p, &profiles_root, log);
     }
 
     // Paramètres : bureau, lecteurs réseau
     let o = &req.options;
-    timings.measure("Paramètres", || {
+    run.measure("Paramètres", |run| {
         let say = |m: String| log(Level::Info, m);
         // Avant le bureau : le redémarrage de l'explorateur remettrait les icônes en place
         if o.taskbar {
             let refused = extras::restore_taskbar(root, &restored_dirs, &say);
             if !refused.is_empty() {
-                notes.push((Level::Warn, format!("Épinglé(s) de la sauvegarde refusé(s) : {}", refused.join(", "))));
+                run.notes.push((Level::Warn, format!("Épinglé(s) de la sauvegarde refusé(s) : {}", refused.join(", "))));
             }
         }
         if o.wallpaper || o.icons || o.resolution {
@@ -1016,76 +987,66 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
         if o.wifi {
             let failed = extras::restore_wifi(root, &say);
             if !failed.is_empty() {
-                notes.push((Level::Warn, format!("{} réseau(x) Wi-Fi non restauré(s)", failed.len())));
+                run.notes.push((Level::Warn, format!("{} réseau(x) Wi-Fi non restauré(s)", failed.len())));
             }
         }
         if o.printers {
             let failed = printers::restore(root, &say);
             if !failed.is_empty() {
-                notes.push((Level::Warn, format!("Imprimante(s) à réinstaller manuellement : {}", failed.join(", "))));
+                run.notes.push((Level::Warn, format!("Imprimante(s) à réinstaller manuellement : {}", failed.join(", "))));
             }
         }
         if o.network_drives {
             let failed = extras::restore_network_drives(root, &say);
             if !failed.is_empty() {
-                notes.push((Level::Warn, format!("{} lecteur(s) réseau à remapper manuellement", failed.len())));
+                run.notes.push((Level::Warn, format!("{} lecteur(s) réseau à remapper manuellement", failed.len())));
             }
         }
     });
 
     let mut verify_results = Vec::new();
     if req.options.verify && !shared.cancelled() {
-        let vtasks: Vec<Task> = specs
-            .into_iter()
-            .zip(results.iter())
-            .filter(|(_, r)| !r.source_missing)
-            .map(|((label, src, dst, filter, keep_newer), _)| Task { label, src, dst, filter, keep_newer })
-            .collect();
-        shared.reset();
-        shared.set_current("Vérification…");
-        log(Level::Info, "Vérification de la restauration…".to_string());
-        verify_results = timings.measure("Vérification", || copy::run(vtasks, Mode::Verify, &run_options(settings, plan), shared));
+        verify_results = run.verify(&tasks, &results, &opts, shared, "Vérification de la restauration…");
     }
 
-    finish(&mut out, "RESTAURATION", root, &results, &verify_results, &notes, shared.cancelled());
-    out.total_sources = results.len();
-    let timing_line = format!("⏱ {} (copie des dossiers : {})", timings.line(), format_duration(copy_elapsed));
-    log(Level::Info, timing_line.clone());
-    out.elapsed = start.elapsed();
-    out.report = write_report(&mut out, root, &results, &verify_results, &notes, &plan_text, &timing_line);
-    out.summary = summary_text(&out);
-    out
+    run.finish(root, &results, &verify_results, shared.cancelled())
 }
 
-fn sanitize_or(c: String) -> String {
-    profiles::sanitize_profiles_ini(&c)
+/// `profiles.ini` de Firefox / Thunderbird : celui de la sauvegarde adapté à ce poste, sinon reconstruit à partir
+/// des dossiers de profil. Rien n'est supprimé : l'ancien `profiles.ini` et `installs.ini` sont mis de côté.
+fn restore_profiles_ini(p: &Profile, profiles_root: &Path, log: LogFn) {
+    let Some(parent) = p.path.parent() else { return };
+    let saved = profiles_root.join("Config").join(format!("{}_profiles.ini", p.name));
+    let content = match std::fs::read_to_string(&saved) {
+        Ok(c) => profiles::sanitize_profiles_ini(&c),
+        Err(_) => {
+            let folders: Vec<String> = std::fs::read_dir(profiles_root.join(p.name))
+                .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            let Some(built) = profiles::build_profiles_ini(&folders) else { return };
+            log(Level::Warn, format!("profiles.ini absent pour {}, reconstruit à partir des dossiers", p.display));
+            built
+        }
+    };
+    let _ = std::fs::create_dir_all(parent);
+    let ini = parent.join("profiles.ini");
+    let written = crate::util::copy_aside(&ini).and_then(|_| crate::util::write_atomic(&ini, content));
+    match written {
+        Ok(()) => {
+            let _ = std::fs::remove_file(parent.join("profiles.ini.lock")); // verrou, recréé par l'application
+            if let Err(e) = crate::util::keep_aside(&parent.join("installs.ini")) {
+                log(Level::Warn, format!("installs.ini de {} non mis de côté : {e}", p.display));
+            }
+            log(Level::Info, format!("profiles.ini restauré et adapté pour {} (ancien fichier mis de côté)", p.display));
+        }
+        Err(e) => log(Level::Warn, format!("profiles.ini non restauré pour {} : {e}", p.display)),
+    }
 }
 
 // ───────────────────────── Bilan & rapport ─────────────────────────
 
-fn finish(out: &mut Outcome, _kind: &str, _root: &Path, results: &[TaskResult], verify: &[TaskResult], notes: &[(Level, String)], cancelled: bool) {
-    out.cancelled = cancelled;
-    for r in results {
-        out.copied_files += r.copied;
-        out.skipped_files += r.skipped;
-        out.kept_newer += r.kept_newer;
-        out.copied_bytes += r.bytes;
-        if !r.ok() && !cancelled {
-            out.failed_sources += 1;
-        }
-    }
-    out.mismatches = verify.iter().map(|r| r.mismatch_count).sum();
-    for (lvl, _) in notes {
-        match lvl {
-            Level::Warn => out.warnings += 1,
-            Level::Error => out.errors += 1,
-            Level::Info => {}
-        }
-    }
-}
-
 fn summary_text(o: &Outcome) -> String {
-    let verb = if o.kind == "SAUVEGARDE" { "Sauvegarde" } else { "Restauration" };
+    let verb = o.kind.verb();
     if o.cancelled {
         return format!("{verb} annulée");
     }
@@ -1100,7 +1061,7 @@ fn summary_text(o: &Outcome) -> String {
 }
 
 fn write_report(
-    out: &mut Outcome,
+    out: &Outcome,
     root: &Path,
     results: &[TaskResult],
     verify: &[TaskResult],
@@ -1110,7 +1071,7 @@ fn write_report(
 ) -> Option<PathBuf> {
     let mut r = String::new();
     let rule = "=".repeat(70);
-    let _ = writeln!(r, "{rule}\n  RAPPORT DE {} — WinBackup {}\n{rule}", out.kind, env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(r, "{rule}\n  RAPPORT DE {} — WinBackup {}\n{rule}", out.kind.title(), env!("CARGO_PKG_VERSION"));
     let _ = writeln!(r, "Date         : {}", now_stamp());
     let _ = writeln!(r, "Machine      : {}", machine_name());
     let _ = writeln!(r, "Utilisateur  : {}", user_name());
@@ -1175,7 +1136,10 @@ fn write_report(
     let _ = writeln!(r, "\n{rule}");
 
     // Écriture : dans le dossier de sauvegarde, sinon localement (NAS en lecture seule…)
-    let name = if out.kind == "SAUVEGARDE" { REPORT_FILE.to_string() } else { format!("restore_report_{}.txt", machine_name()) };
+    let name = match out.kind {
+        Kind::Backup => REPORT_FILE.to_string(),
+        Kind::Restore => format!("restore_report_{}.txt", machine_name()),
+    };
     // BOM UTF-8 : le Bloc-notes des anciens Windows 10 affiche ainsi correctement les accents
     let r = format!("\u{feff}{r}");
     let primary = root.join(&name);
@@ -1183,7 +1147,7 @@ fn write_report(
         return Some(primary);
     }
     let fallback = paths::local_app_data().join("WinBackup").join(&name);
-    let _ = std::fs::create_dir_all(fallback.parent().unwrap());
+    let _ = std::fs::create_dir_all(fallback.parent()?);
     crate::util::write_atomic(&fallback, r).ok().map(|_| fallback)
 }
 

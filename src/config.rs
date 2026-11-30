@@ -53,14 +53,14 @@ impl Settings {
 
     fn load_from(path: &std::path::Path) -> (Self, Option<String>) {
         let Ok(text) = std::fs::read_to_string(path) else { return (Settings::default(), None) };
-        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        match crate::util::parse_json(&text) {
             Ok(s) => (s, None),
             Err(e) => {
                 let bad = path.with_extension("json.invalide");
                 let kept = std::fs::copy(path, &bad).is_ok();
                 let msg = format!(
                     "{} illisible ({e}) : réglages par défaut utilisés{}",
-                    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                    crate::util::file_name(path),
                     if kept { format!(", fichier d'origine conservé dans {}", bad.display()) } else { String::new() }
                 );
                 (Settings::default(), Some(msg))
