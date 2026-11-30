@@ -6,6 +6,7 @@ mod copy;
 mod desktop;
 mod extras;
 mod gui;
+mod meta;
 mod official;
 mod ops;
 mod paths;

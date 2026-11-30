@@ -46,11 +46,53 @@ Par défaut : `C:\Sauv_WinBackup\<poste>`. Avec un partage réseau réglé (Rég
 n'est réglé d'origine.
 
 **Pas de date dans le chemin** : un remplacement de poste étalé sur plusieurs jours reste dans un seul dossier et la copie
-incrémentale ne recopie que ce qui a changé. La restauration retrouve aussi les sauvegardes plus anciennes : tout dossier
-`Sauv…\<poste>` (par exemple `Sauv_<date>\<poste>`).
+incrémentale ne recopie que ce qui a changé. La restauration cherche dans tout dossier `Sauv…\<poste>` (par exemple
+`Sauv_<date>\<poste>`).
 
-Contenu : `backup_mappings.json`, `backup_manifest.json`, `Profiles\`, `Public\`, `_DesktopSettings\`, `_WiFi\`,
-`_Printers\`, `_Taskbar\`, `network_drives.json`, `programs.txt`, `printers.txt`, `app_versions.json`, `backup_report.txt`.
+### Contenu d'une sauvegarde
+
+```
+<poste>\
+  backup.json                  description de la sauvegarde (seul fichier lu pour restaurer)
+  backup_report.txt            rapport de la dernière sauvegarde
+  restore_report_<poste>.txt   rapport de restauration, sur le poste <poste>
+  Desktop\ Documents\ …        un dossier par source (nom donné dans backup.json)
+  Public\Desktop\ …            dossiers publics
+  Profiles\<appli>\            profils des navigateurs et de la messagerie
+  Profiles\Config\             profiles.ini et installs.ini de Firefox et Thunderbird
+  _DesktopSettings\            fond d'écran, icônes, résolution
+  _WiFi\                       profils Wi-Fi (mots de passe en clair)
+  _Printers\                   printers.json, printers.txt, pilotes
+  _Taskbar\                    épinglés
+  _NetworkDrives\              network_drives.json
+  _Programs\                   programs.txt (liste des programmes installés)
+```
+
+`backup.json` (clés en PascalCase, comme tous les fichiers JSON de WinBackup ; dates locales `AAAA-MM-JJTHH:MM:SS`) :
+
+```json
+{
+  "FormatVersion": 1,
+  "Date": "2026-11-30T10:00:00",
+  "Machine": "PC-COMPTA",
+  "User": "jdupont",
+  "Incomplete": false,
+  "Folders": [
+    { "Name": "Documents", "SourcePath": "C:\\Users\\jdupont\\Documents", "RestorePath": "C:\\Users\\jdupont\\Documents", "Kind": "System" },
+    { "Name": "Données", "SourcePath": "D:\\Données", "RestorePath": "D:\\Données", "Kind": "Custom" }
+  ],
+  "Apps": { "Chrome": "131.0.6778.86", "Firefox": "133.0" }
+}
+```
+
+- `Kind` : `System` (restauré dans le dossier correspondant de ce poste, OneDrive compris), `Public` (dossier public) ou
+  `Custom` (dossier ajouté, restauré à son emplacement d'origine, profil utilisateur adapté).
+- `Incomplete` : sauvegarde interrompue, avec des fichiers non copiés ou des écarts à la vérification.
+- `Apps` : versions des applications dont le profil est sauvegardé, comparées à celles du poste à la restauration.
+- `FormatVersion` : une sauvegarde d'un format plus récent n'est pas restaurée (elle serait mal interprétée). Sans
+  `backup.json`, le dossier n'est pas reconnu comme une sauvegarde : les sauvegardes des versions précédentes
+  (`backup_mappings.json`, `backup_manifest.json`) ne sont pas relues. Une nouvelle sauvegarde dans un tel dossier
+  réutilise les fichiers déjà copiés et retire les anciens fichiers de description.
 
 ### Réglages (`winbackup.json`)
 
@@ -124,7 +166,7 @@ arrêt forcé seulement après 6 s, dans la seule session de l'utilisateur.
 
 Aucune application n'est mise à jour ni installée par WinBackup : les versions sont seulement relevées et comparées.
 
-- **Sauvegarde** : versions des navigateurs, de Thunderbird et d'Outlook notées dans `app_versions.json`.
+- **Sauvegarde** : versions des navigateurs, de Thunderbird et d'Outlook notées dans `backup.json`.
 - **Dernière version publiée** lue sur le site officiel de l'éditeur (Mozilla, Google, Microsoft, GitHub de Brave,
   Vivaldi, Opera) avec `curl.exe` de Windows ; l'interface signale les mises à jour disponibles, à faire soi-même.
 - **Restauration** : une application plus ancienne ou absente sur ce poste est signalée dans le rapport.
@@ -149,11 +191,13 @@ sont listées dans le rapport.
 - **Vérification après copie** (source ↔ destination, tolérance 2 s sur les dates) ; rapport `backup_report.txt` ouvert
   automatiquement en cas de problème. Sauvegarde interrompue, avec des fichiers non copiés ou des écarts à la
   vérification : marquée « incomplète ».
+- **Fichiers de description écrits en entier ou pas du tout** (`backup.json`, rapports, `winbackup.json`…) : écrits à
+  côté puis renommés ; une coupure réseau ou de courant laisse l'ancienne version intacte.
 - **Vérification approfondie** (Réglages, désactivée par défaut) : relit et compare le contenu de chaque fichier ; détecte
   une copie abîmée (NAS instable) au prix d'une relecture complète.
 - **Progression** : pendant la copie, le volume total est mesuré en parallèle (métadonnées seules) : barre de progression,
   temps restant et alerte si la destination d'une première sauvegarde manque de place.
-- **Sauvegarde non digne de confiance** : à la restauration, les chemins lus dans `backup_mappings.json` sont contrôlés
+- **Sauvegarde non digne de confiance** : à la restauration, les chemins lus dans `backup.json` sont contrôlés
   (pas de `..`, ni dossier système, ni menu Démarrer / Démarrage), le `Taskband.reg` n'est importé que s'il ne touche que
   sa clé, les raccourcis épinglés sont contrôlés, les paquets de pilotes doivent avoir un catalogue signé valide, les
   lecteurs réseau sont vérifiés. Les fichiers restaurés eux-mêmes (raccourcis du Bureau, documents) ne sont pas

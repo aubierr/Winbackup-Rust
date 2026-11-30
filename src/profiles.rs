@@ -163,7 +163,7 @@ pub fn merge_local_state(backup_file: &std::path::Path, dest_file: &std::path::P
     let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
     // Le Local State de ce poste est conservé à côté avant d'être remplacé
     crate::util::copy_aside(dest_file).map_err(|e| format!("copie de côté impossible : {e}"))?;
-    std::fs::write(dest_file, json).map_err(|e| e.to_string())
+    crate::util::write_atomic(dest_file, json).map_err(|e| e.to_string())
 }
 
 /// Favoris chiffrés avec la clé du poste (Chromium récent) : illisibles ailleurs. Le navigateur ne revient au fichier

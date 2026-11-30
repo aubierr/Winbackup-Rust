@@ -71,7 +71,7 @@ impl Settings {
     /// Erreur renvoyée (exe dans un dossier protégé, clé USB en lecture seule…) plutôt qu'ignorée.
     pub fn save(&self) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(config_path(), json)
+        crate::util::write_atomic(&config_path(), json)
     }
 
     pub fn dark(&self) -> bool {

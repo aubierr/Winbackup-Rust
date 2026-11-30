@@ -117,24 +117,6 @@ pub fn now_stamp() -> String {
     format_systemtime(&st)
 }
 
-/// Date locale d'un horodatage, même présentation que `now_stamp`.
-pub fn format_local(t: std::time::SystemTime) -> Option<String> {
-    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-    use windows_sys::Win32::System::Time::FileTimeToSystemTime;
-    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
-    let ticks = d.as_secs() * 10_000_000 + d.subsec_nanos() as u64 / 100 + 116_444_736_000_000_000;
-    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
-    let mut local = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
-    unsafe {
-        if FileTimeToLocalFileTime(&ft, &mut local) == 0 || FileTimeToSystemTime(&local, &mut st) == 0 {
-            return None;
-        }
-    }
-    Some(format_systemtime(&st))
-}
-
 pub fn machine_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
 }
@@ -324,6 +306,26 @@ pub fn copy_aside(p: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(Some(to))
 }
 
+/// Écrit un fichier en entier ou pas du tout : le contenu est écrit à côté (`*.winbackup.tmp`), vidé sur le disque,
+/// puis renommé par-dessus l'ancien. Une coupure (réseau, courant) laisse l'ancienne version intacte au lieu d'un
+/// fichier tronqué.
+pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!("{name}.winbackup.tmp"));
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data.as_ref())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// Noms longs (`PROGRA~1` → `Program Files`) pour la partie du chemin qui existe.
 pub fn expand_short_names(p: &Path) -> PathBuf {
     use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
@@ -421,6 +423,24 @@ mod tests {
         assert!(program_path("netsh").is_absolute() && program_path("netsh").ends_with(r"System32\netsh.exe"));
         assert!(program_path("powershell").is_file());
         assert_eq!(program_path(r"C:\x\y.exe"), PathBuf::from(r"C:\x\y.exe"));
+    }
+
+    #[test]
+    fn atomic_write_replaces_or_keeps_the_old_file() {
+        let d = std::env::temp_dir().join(format!("wb_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("backup_mappings.json");
+        write_atomic(&f, "ancien").unwrap();
+        write_atomic(&f, "nouveau").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "nouveau");
+        assert!(!d.join("backup_mappings.json.winbackup.tmp").exists(), "pas de fichier temporaire laissé");
+        // Remplacement impossible (un dossier porte ce nom) : rien d'abîmé, pas de reste
+        let blocked = d.join("bloqué");
+        std::fs::create_dir_all(blocked.join("dedans")).unwrap();
+        assert!(write_atomic(&blocked, "x").is_err());
+        assert!(blocked.join("dedans").is_dir() && !d.join("bloqué.winbackup.tmp").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

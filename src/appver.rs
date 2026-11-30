@@ -4,14 +4,12 @@
 use crate::ops::Level;
 use crate::profiles::{self, Profile};
 use crate::util::wide;
-use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use winreg::enums::*;
 use winreg::RegKey;
-
-pub const VERSIONS_FILE: &str = "app_versions.json";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Installed {
@@ -129,14 +127,6 @@ fn same_major(a: &str, b: &str) -> bool {
     numbers(a).first() == numbers(b).first()
 }
 
-fn read_versions(root: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(root.join(VERSIONS_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
-
 /// Les éléments qui ne sont pas des applications (signatures) n'ont pas de version.
 fn has_version(p: &Profile) -> bool {
     !p.process.is_empty()
@@ -144,40 +134,28 @@ fn has_version(p: &Profile) -> bool {
 
 type Log<'a> = &'a dyn Fn(Level, String);
 
-/// Sauvegarde : note les versions dans la sauvegarde.
-pub fn before_backup(apps: &[&Profile], root: &Path, log: Log) -> Vec<String> {
-    let apps: Vec<&Profile> = apps.iter().copied().filter(|p| has_version(p)).collect();
-    let mut warnings = Vec::new();
-    let mut v = read_versions(root);
-    for p in &apps {
+/// Sauvegarde : relève les versions (`versions` : nom → version, celles d'une sauvegarde précédente conservées pour
+/// les applications non reprises cette fois).
+pub fn before_backup(apps: &[&Profile], versions: &mut BTreeMap<String, String>, log: Log) {
+    for p in apps.iter().filter(|p| has_version(p)) {
         match installed(p.name) {
             Some(i) => {
                 log(Level::Info, format!("Version de {} : {}", p.display, i.version));
-                v.insert(p.name.into(), json!({ "Version": i.version }));
+                versions.insert(p.name.into(), i.version);
             }
             None => {
-                v.remove(p.name);
+                versions.remove(p.name);
             }
         }
     }
-    if !v.is_empty() {
-        let text = serde_json::to_string_pretty(&Value::Object(v)).unwrap_or_default();
-        if let Err(e) = std::fs::write(root.join(VERSIONS_FILE), text) {
-            warnings.push(format!("Versions des applications non enregistrées : {e}"));
-        }
-    }
-    warnings
 }
 
 /// Restauration : signale les écarts de version entre l'ancien poste et celui-ci (à mettre à jour à la main).
-pub fn before_restore(apps: &[&Profile], root: &Path, log: Log) -> Vec<String> {
-    let apps: Vec<&Profile> = apps.iter().copied().filter(|p| has_version(p)).collect();
-    let saved = read_versions(root);
-    let wanted = |n: &str| saved.get(n).and_then(|v| v["Version"].as_str()).map(str::to_string);
+pub fn before_restore(apps: &[&Profile], saved: &BTreeMap<String, String>, log: Log) -> Vec<String> {
     let mut warnings = Vec::new();
-    for p in &apps {
+    for p in apps.iter().filter(|p| has_version(p)) {
         let now = installed(p.name).map(|i| i.version);
-        let (warn, msg) = verdict(p.display, wanted(p.name).as_deref(), now.as_deref());
+        let (warn, msg) = verdict(p.display, saved.get(p.name).map(String::as_str), now.as_deref());
         if warn {
             warnings.push(msg);
         } else {
@@ -254,12 +232,11 @@ pub fn match_mark(old: Option<&str>, now: Option<&str>) -> (Mark, &'static str) 
 }
 
 /// Applications présentes dans une sauvegarde : (nom, affichage, version de l'ancien poste).
-pub fn saved_apps(root: &Path) -> Vec<(&'static str, &'static str, Option<String>)> {
-    let saved = read_versions(root);
+pub fn saved_apps(root: &Path, saved: &BTreeMap<String, String>) -> Vec<(&'static str, &'static str, Option<String>)> {
     profiles::all_profiles()
         .iter()
         .filter(|p| has_version(p) && root.join(crate::ops::PROFILES_DIR).join(p.name).is_dir())
-        .map(|p| (p.name, p.display, saved.get(p.name).and_then(|v| v["Version"].as_str()).map(str::to_string)))
+        .map(|p| (p.name, p.display, saved.get(p.name).cloned()))
         .collect()
 }
 

@@ -241,7 +241,7 @@ pub fn backup(root: &Path, log: &dyn Fn(String)) -> std::io::Result<usize> {
         }
         p.driver_package = rel;
     }
-    std::fs::write(dir.join(PRINTERS_FILE), serde_json::to_string_pretty(&printers).unwrap_or_default())?;
+    crate::util::write_atomic(&dir.join(PRINTERS_FILE), serde_json::to_string_pretty(&printers).unwrap_or_default())?;
     Ok(printers.len())
 }
 

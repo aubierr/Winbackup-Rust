@@ -46,31 +46,31 @@ struct SourceCheck {
 fn inspect_source(source: &str) -> SourceCheck {
     let root = PathBuf::from(source.trim());
     let given = !source.trim().is_empty();
-    let manifest =
-        std::fs::read_to_string(root.join(ops::MANIFEST_FILE)).ok().and_then(|s| serde_json::from_str::<ops::Manifest>(s.trim_start_matches('\u{feff}')).ok());
+    let backup = if given { crate::meta::read(&root) } else { None };
     let info = if !given {
         String::new()
     } else if !root.is_dir() {
         "Dossier introuvable".into()
     } else {
-        match &manifest {
-            Some(m) => format!(
+        match &backup {
+            Some(Ok(b)) => format!(
                 "Sauvegarde du {} — poste {} — utilisateur {} — {} dossier(s){}",
-                m.date,
-                m.machine,
-                m.user,
-                m.folders.len(),
-                if m.incomplete { " — ⚠ incomplète (interrompue ou avec des erreurs)" } else { "" }
+                b.date.replace('T', " "),
+                b.machine,
+                b.user,
+                b.folders.len(),
+                if b.incomplete { " — ⚠ incomplète (interrompue ou avec des erreurs)" } else { "" }
             ),
-            None if root.join(ops::MAPPINGS_FILE).exists() => "Sauvegarde WinBackup (ancienne version, sans manifeste)".into(),
-            None => "⚠ Ce dossier ne ressemble pas à une sauvegarde WinBackup".into(),
+            Some(Err(e)) => format!("⚠ {e}"),
+            None => format!("⚠ Pas une sauvegarde WinBackup ({} absent)", crate::meta::BACKUP_FILE),
         }
     };
+    let backup = backup.and_then(Result::ok);
     SourceCheck {
         source: source.to_string(),
         info,
-        machine: manifest.map(|m| m.machine).filter(|m| !m.is_empty()),
-        saved_apps: if given { appver::saved_apps(&root) } else { Vec::new() },
+        machine: backup.as_ref().map(|b| b.machine.clone()).filter(|m| !m.is_empty()),
+        saved_apps: backup.as_ref().map(|b| appver::saved_apps(&root, &b.apps)).unwrap_or_default(),
         wifi: given && crate::extras::backup_has_wifi(&root),
         drives: given && !crate::extras::load_network_drives(&root).is_empty(),
     }

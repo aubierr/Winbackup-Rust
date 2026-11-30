@@ -4,23 +4,30 @@ use crate::appver;
 use crate::config::Settings;
 use crate::copy::{self, Filter, Mode, RunOptions, Shared, Task, TaskResult};
 use crate::extras;
+use crate::meta::{self, BackupInfo, Folder, FolderKind};
 use crate::paths::{self, SystemFolder};
 use crate::printers;
 use crate::profiles::{self, Profile};
 use crate::storage;
 use crate::util::{format_duration, format_size, machine_name, now_stamp, user_name};
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const MANIFEST_FILE: &str = "backup_manifest.json";
-pub const MAPPINGS_FILE: &str = "backup_mappings.json";
 pub const REPORT_FILE: &str = "backup_report.txt";
 pub const PROFILES_DIR: &str = "Profiles";
-const RESERVED_NAMES: [&str; 6] = ["Profiles", "Public", extras::DESKTOP_SETTINGS_DIR, extras::WIFI_DIR, extras::TASKBAR_DIR, printers::PRINTERS_DIR];
+const RESERVED_NAMES: [&str; 8] = [
+    "Profiles",
+    "Public",
+    extras::DESKTOP_SETTINGS_DIR,
+    extras::WIFI_DIR,
+    extras::TASKBAR_DIR,
+    printers::PRINTERS_DIR,
+    extras::NETWORK_DIR,
+    extras::PROGRAMS_DIR,
+];
 const MOZILLA_CONFIG_FILES: [&str; 4] = ["profiles.ini", "profiles.ini.lock", "profiles.ini.salt", "installs.ini"];
 /// Noms canoniques des dossiers système : jamais attribués à un dossier supplémentaire (la restauration
 /// les envoie vers le dossier système de ce poste).
@@ -35,39 +42,7 @@ pub enum Level {
 
 pub type LogFn<'a> = &'a (dyn Fn(Level, String) + Sync);
 
-// ───────────────────────── Mappings & manifeste ─────────────────────────
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PathMapping {
-    pub source_path: String,
-    pub backup_name: String,
-    pub restore_path: String,
-    #[serde(default)]
-    pub is_system_folder: bool,
-    #[serde(default)]
-    pub is_public_folder: bool,
-}
-
-#[derive(Serialize, Deserialize, Default, Debug)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct Manifest {
-    pub date: String,
-    pub machine: String,
-    pub user: String,
-    pub folders: Vec<String>,
-    /// Sauvegarde interrompue ou avec des fichiers non copiés
-    pub incomplete: bool,
-}
-
-fn read_manifest(dir: &Path) -> Option<Manifest> {
-    std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok().and_then(|s| serde_json::from_str::<Manifest>(s.trim_start_matches('\u{feff}')).ok())
-}
-
-fn read_mappings(dir: &Path) -> Option<Result<Vec<PathMapping>, String>> {
-    let s = std::fs::read_to_string(dir.join(MAPPINGS_FILE)).ok()?;
-    Some(serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| e.to_string()))
-}
+// ───────────────────────── Dossiers de la sauvegarde ─────────────────────────
 
 /// `taken` : noms déjà pris, en minuscules.
 fn unique_name(base: &str, taken: &HashSet<String>) -> String {
@@ -95,22 +70,21 @@ fn leaf_name(p: &Path) -> String {
 /// `previous` : mappings déjà présents dans le dossier de sauvegarde. Un dossier supplémentaire garde son nom
 /// d'une sauvegarde à l'autre, et un nom déjà utilisé n'est jamais réattribué à une autre source (la sauvegarde
 /// incrémentale ne supprime rien : les deux contenus se mélangeraient).
-pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[PathMapping]) -> Vec<PathMapping> {
+pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[Folder]) -> Vec<Folder> {
     let lower = |s: &str| s.to_lowercase();
-    let mut maps: Vec<PathMapping> = Vec::new();
+    let mut maps: Vec<Folder> = Vec::new();
     let mut taken: HashSet<String> = RESERVED_NAMES.iter().chain(SYSTEM_NAMES.iter()).map(|s| lower(s)).collect();
-    taken.extend(previous.iter().map(|m| lower(&m.backup_name)));
+    taken.extend(previous.iter().map(|m| lower(&m.name)));
     let mut covered: HashSet<String> = HashSet::new();
     for f in folders {
         let p = f.path.to_string_lossy().to_string();
         covered.insert(crate::util::norm_key(&f.path));
         taken.insert(lower(f.name.split('/').next().unwrap_or(&f.name)));
-        maps.push(PathMapping {
+        maps.push(Folder {
+            name: f.name.clone(),
             source_path: p.clone(),
-            backup_name: f.name.clone(),
             restore_path: p,
-            is_system_folder: !f.is_public,
-            is_public_folder: f.is_public,
+            kind: if f.is_public { FolderKind::Public } else { FolderKind::System },
         });
     }
     for c in custom {
@@ -121,18 +95,17 @@ pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[
         let reused = previous
             .iter()
             .find(|m| {
-                !m.is_system_folder
-                    && !m.is_public_folder
+                m.kind == FolderKind::Custom
                     && crate::util::norm_key(Path::new(&m.source_path)) == key
-                    && safe_backup_name(&m.backup_name)
-                    && !SYSTEM_NAMES.iter().any(|n| n.eq_ignore_ascii_case(&m.backup_name))
-                    && !maps.iter().any(|x| x.backup_name.eq_ignore_ascii_case(&m.backup_name))
+                    && safe_backup_name(&m.name)
+                    && !SYSTEM_NAMES.iter().any(|n| n.eq_ignore_ascii_case(&m.name))
+                    && !maps.iter().any(|x| x.name.eq_ignore_ascii_case(&m.name))
             })
-            .map(|m| m.backup_name.clone());
+            .map(|m| m.name.clone());
         let name = reused.unwrap_or_else(|| unique_name(&leaf_name(c), &taken));
         taken.insert(lower(&name));
         let p = c.to_string_lossy().to_string();
-        maps.push(PathMapping { source_path: p.clone(), backup_name: name, restore_path: p, is_system_folder: false, is_public_folder: false });
+        maps.push(Folder { name, source_path: p.clone(), restore_path: p, kind: FolderKind::Custom });
     }
     maps
 }
@@ -145,14 +118,14 @@ fn safe_backup_name(name: &str) -> bool {
         })
 }
 
-fn resolve_restore_path(m: &PathMapping) -> PathBuf {
-    if m.is_system_folder {
-        if let Some(p) = paths::current_location_for(&m.backup_name) {
+fn resolve_restore_path(m: &Folder) -> PathBuf {
+    if m.kind == FolderKind::System {
+        if let Some(p) = paths::current_location_for(&m.name) {
             return p;
         }
     }
-    if m.is_public_folder {
-        if let Some(p) = paths::current_public_for(&m.backup_name) {
+    if m.kind == FolderKind::Public {
+        if let Some(p) = paths::current_public_for(&m.name) {
             return p;
         }
     }
@@ -163,9 +136,9 @@ fn backup_subpath(root: &Path, name: &str) -> PathBuf {
     root.join(name.replace('/', "\\"))
 }
 
-fn filter_for(m: &PathMapping) -> Arc<Filter> {
+fn filter_for(m: &Folder) -> Arc<Filter> {
     let f = Filter::standard();
-    Arc::new(if m.is_public_folder { f.with_public_dirs() } else { f })
+    Arc::new(if m.kind == FolderKind::Public { f.with_public_dirs() } else { f })
 }
 
 // ───────────────────────── Validation ─────────────────────────
@@ -257,21 +230,11 @@ impl FoundBackup {
     }
 }
 
+/// Sauvegarde WinBackup lisible dans `dir` (`backup.json` présent et pris en charge).
 fn read_backup(dir: &Path) -> Option<FoundBackup> {
-    let has_mappings = dir.join(MAPPINGS_FILE).is_file();
-    let manifest = read_manifest(dir);
-    if manifest.is_none() && !has_mappings {
-        return None;
-    }
-    let m = manifest.unwrap_or_default();
-    let date = if m.date.is_empty() {
-        // Anciennes sauvegardes sans manifeste : date de modification du fichier de mappings
-        std::fs::metadata(dir.join(MAPPINGS_FILE)).ok().and_then(|x| x.modified().ok()).and_then(crate::util::format_local).unwrap_or_default()
-    } else {
-        m.date
-    };
-    let machine = if m.machine.is_empty() { dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { m.machine };
-    Some(FoundBackup { path: dir.to_path_buf(), date, machine, user: m.user, incomplete: m.incomplete })
+    let info = meta::read(dir)?.ok()?;
+    let machine = if info.machine.is_empty() { dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { info.machine };
+    Some(FoundBackup { path: dir.to_path_buf(), date: info.date, machine, user: info.user, incomplete: info.incomplete })
 }
 
 /// Exécute `f` sur chaque élément avec au plus 8 threads (les accès réseau se chevauchent au lieu de s'additionner).
@@ -558,17 +521,17 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
     }
     // Sauvegarde neuve : tout sera copié, on peut comparer le volume à l'espace libre.
     // Après une sauvegarde interrompue, une partie est déjà là : simple avertissement.
-    let previous_manifest = read_manifest(&req.dest);
-    let fresh = previous_manifest.is_none();
-    let resumed = previous_manifest.as_ref().is_some_and(|m| m.incomplete);
-    let previous: Vec<PathMapping> = match read_mappings(&req.dest) {
-        Some(Ok(m)) => m,
+    let previous_info = match meta::read(&req.dest) {
+        Some(Ok(i)) => Some(i),
         Some(Err(e)) => {
-            log(Level::Warn, format!("{MAPPINGS_FILE} existant illisible ({e}) : noms des dossiers recalculés"));
-            Vec::new()
+            log(Level::Warn, format!("{e} : noms des dossiers recalculés"));
+            None
         }
-        None => Vec::new(),
+        None => None,
     };
+    let fresh = !req.dest.join(meta::BACKUP_FILE).exists();
+    let resumed = previous_info.as_ref().is_some_and(|i| i.incomplete);
+    let (previous, previous_apps) = previous_info.map(|i| (i.folders, i.apps)).unwrap_or_default();
     if let Err(e) = std::fs::create_dir_all(crate::util::long_path(&req.dest)) {
         log(Level::Error, format!("Création de la destination impossible : {e}"));
         out.errors = 1;
@@ -596,39 +559,36 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
             notes.push((Level::Warn, msg));
             return false;
         }
-        if crate::util::overlaps(&backup_subpath(&req.dest, &m.backup_name), p) {
-            let msg = format!("{} ignoré : la destination est dans la source (copie infinie)", m.backup_name);
+        if crate::util::overlaps(&backup_subpath(&req.dest, &m.name), p) {
+            let msg = format!("{} ignoré : la destination est dans la source (copie infinie)", m.name);
             log(Level::Error, msg.clone());
             notes.push((Level::Error, msg));
             return false;
         }
         let filt = filter_for(m);
         if !copy::has_content(p, &filt) {
-            log(Level::Info, format!("Source vide ignorée : {}", m.backup_name));
+            log(Level::Info, format!("Source vide ignorée : {}", m.name));
             return false;
         }
         true
     });
 
-    let mut tasks: Vec<Task> = mappings
-        .iter()
-        .map(|m| Task::new(m.backup_name.clone(), PathBuf::from(&m.source_path), backup_subpath(&req.dest, &m.backup_name), filter_for(m)))
-        .collect();
-    let folder_task_count = tasks.len();
+    let mut tasks: Vec<Task> =
+        mappings.iter().map(|m| Task::new(m.name.clone(), PathBuf::from(&m.source_path), backup_subpath(&req.dest, &m.name), filter_for(m))).collect();
     // Dossiers des sauvegardes précédentes non repris cette fois : leurs données restent dans la sauvegarde,
     // ils restent donc restaurables
-    let kept: Vec<PathMapping> = previous
+    let kept: Vec<Folder> = previous
         .iter()
         .filter(|p| {
             let key = crate::util::norm_key(Path::new(&p.source_path));
-            safe_backup_name(&p.backup_name)
-                && !mappings.iter().any(|m| m.backup_name.eq_ignore_ascii_case(&p.backup_name) || crate::util::norm_key(Path::new(&m.source_path)) == key)
-                && backup_subpath(&req.dest, &p.backup_name).is_dir()
+            safe_backup_name(&p.name)
+                && !mappings.iter().any(|m| m.name.eq_ignore_ascii_case(&p.name) || crate::util::norm_key(Path::new(&m.source_path)) == key)
+                && backup_subpath(&req.dest, &p.name).is_dir()
         })
         .cloned()
         .collect();
     for k in &kept {
-        log(Level::Info, format!("{} : copie d'une sauvegarde précédente conservée (restaurable)", k.backup_name));
+        log(Level::Info, format!("{} : copie d'une sauvegarde précédente conservée (restaurable)", k.name));
     }
     let profiles_root = req.dest.join(PROFILES_DIR);
     let usable_profiles: Vec<&Profile> = req
@@ -643,13 +603,10 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
             }
         })
         .collect();
+    let mut apps = previous_apps;
     if !usable_profiles.is_empty() {
         shared.set_current("Versions des applications…");
-        let warnings = timings.measure("Versions des applications", || appver::before_backup(&usable_profiles, &req.dest, log));
-        for m in warnings {
-            log(Level::Warn, m.clone());
-            notes.push((Level::Warn, m));
-        }
+        timings.measure("Versions des applications", || appver::before_backup(&usable_profiles, &mut apps, log));
     }
     for p in &usable_profiles {
         if profiles::is_chromium(p.name) && profiles::has_only_encrypted_bookmarks(&p.path) {
@@ -660,7 +617,7 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         tasks.push(Task::new(format!("Profil {}", p.display), p.path.clone(), profiles_root.join(p.name), Arc::new(Filter::profile())));
     }
     // Journaux SQLite d'une sauvegarde précédente devenus périmés : supprimés de la sauvegarde
-    for t in &tasks[folder_task_count..] {
+    for t in &tasks[mappings.len()..] {
         for j in copy::stale_journals(&t.src, &t.dst, &t.filter) {
             if let Err(e) = std::fs::remove_file(crate::util::long_path(&j)) {
                 let m = format!("[{}] journal périmé non supprimé de la sauvegarde ({e}) : {}", t.label, j.display());
@@ -776,31 +733,26 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         }
     });
 
-    // 6. Mappings + manifeste (avant la vérification : ils font partie de la sauvegarde ; manifeste réécrit s'il y a des écarts)
-    let all_mappings: Vec<PathMapping> = mappings.iter().chain(kept.iter()).cloned().collect();
-    if let Err(e) = std::fs::write(req.dest.join(MAPPINGS_FILE), serde_json::to_string_pretty(&all_mappings).unwrap()) {
-        log(Level::Error, format!("Écriture de {MAPPINGS_FILE} impossible : {e}"));
-        out.errors += 1;
-    }
+    // 6. Description de la sauvegarde (avant la vérification, réécrite s'il y a des écarts)
+    let mut info = BackupInfo::new();
+    info.folders = mappings.iter().chain(kept.iter()).cloned().collect();
+    info.apps = apps;
     // Interrompue, avec des fichiers non copiés ou des écarts à la vérification : signalée comme incomplète
-    let incomplete = shared.cancelled() || results.iter().any(|r| !r.ok());
-    let mut manifest = Manifest {
-        date: now_stamp(),
-        machine: machine_name(),
-        user: user_name(),
-        folders: results
-            .iter()
-            .take(folder_task_count)
-            .filter(|r| r.ok() || r.copied + r.skipped > 0)
-            .map(|r| r.label.clone())
-            .chain(kept.iter().map(|k| k.backup_name.clone()))
-            .collect(),
-        incomplete,
+    info.incomplete = shared.cancelled() || results.iter().any(|r| !r.ok());
+    let write_info = |i: &BackupInfo| {
+        let r = meta::write(&req.dest, i);
+        if let Err(e) = &r {
+            log(Level::Error, format!("Écriture de {} impossible : {e}", meta::BACKUP_FILE));
+        }
+        r.is_ok()
     };
-    let write_manifest = |m: &Manifest| std::fs::write(req.dest.join(MANIFEST_FILE), serde_json::to_string_pretty(m).unwrap());
-    if let Err(e) = write_manifest(&manifest) {
-        log(Level::Error, format!("Écriture de {MANIFEST_FILE} impossible : {e}"));
+    if !write_info(&info) {
         out.errors += 1;
+    } else {
+        // Fichiers de description des versions précédentes : remplacés par backup.json et les dossiers « _… »
+        for f in meta::LEGACY_FILES {
+            let _ = std::fs::remove_file(req.dest.join(f));
+        }
     }
 
     // 7. Vérification
@@ -817,10 +769,9 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         log(Level::Info, "Vérification de la copie…".to_string());
         verify_results = timings.measure("Vérification", || copy::run(vtasks, Mode::Verify, &run_options(settings, plan), shared));
         // Écarts à la vérification : la sauvegarde est aussi marquée incomplète
-        if !manifest.incomplete && verify_results.iter().any(|r| r.mismatch_count > 0) {
-            manifest.incomplete = true;
-            if let Err(e) = write_manifest(&manifest) {
-                log(Level::Error, format!("Écriture de {MANIFEST_FILE} impossible : {e}"));
+        if !info.incomplete && verify_results.iter().any(|r| r.mismatch_count > 0) {
+            info.incomplete = true;
+            if !write_info(&info) {
                 out.errors += 1;
             }
         }
@@ -858,42 +809,28 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
         return out;
     }
 
-    // Mappings
-    let mappings: Vec<PathMapping> = match read_mappings(root) {
-        Some(Ok(m)) => m,
+    // Description de la sauvegarde : obligatoire (sans elle, on ne sait pas où restaurer)
+    let info = match meta::read(root) {
+        Some(Ok(i)) => i,
         Some(Err(e)) => {
-            let m = format!("{MAPPINGS_FILE} illisible ({e}) : mappings par défaut");
-            log(Level::Warn, m.clone());
-            notes.push((Level::Warn, m));
-            build_mappings(&paths::default_system_folders(), &[], &[])
+            out.errors = 1;
+            out.summary = format!("Restauration impossible : {e}");
+            log(Level::Error, out.summary.clone());
+            return out;
         }
         None => {
-            let m = format!("{MAPPINGS_FILE} absent : mappings par défaut");
-            log(Level::Warn, m.clone());
-            notes.push((Level::Warn, m));
-            build_mappings(&paths::default_system_folders(), &[], &[])
+            out.errors = 1;
+            out.summary = format!("Pas une sauvegarde WinBackup ({} absent) : {}", meta::BACKUP_FILE, root.display());
+            log(Level::Error, out.summary.clone());
+            return out;
         }
     };
-
-    // Contrôle du manifeste
-    if let Some(man) = read_manifest(root) {
-        if man.incomplete {
-            let m = "Sauvegarde incomplète (interrompue ou avec des fichiers non copiés) : certains fichiers peuvent manquer".to_string();
-            log(Level::Warn, m.clone());
-            notes.push((Level::Warn, m));
-        }
-        {
-            for f in man.folders.iter().filter(|f| safe_backup_name(f)) {
-                let name = mappings.iter().find(|m| &m.backup_name == f).map(|m| m.backup_name.clone());
-                let name = name.unwrap_or_else(|| f.clone());
-                if !backup_subpath(root, &name).exists() && !name.starts_with("Profil ") {
-                    let m = format!("Dossier « {f} » listé dans le manifeste mais absent de la sauvegarde");
-                    log(Level::Error, m.clone());
-                    notes.push((Level::Error, m));
-                }
-            }
-        }
+    if info.incomplete {
+        let m = "Sauvegarde incomplète (interrompue, avec des fichiers non copiés ou des écarts) : certains fichiers peuvent manquer".to_string();
+        log(Level::Warn, m.clone());
+        notes.push((Level::Warn, m));
     }
+    let mappings = &info.folders;
 
     // Profils présents dans la sauvegarde
     let all = known_profiles;
@@ -914,7 +851,7 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     if !restore_profiles.is_empty() {
         shared.set_current("Versions des applications…");
         let apps: Vec<&Profile> = restore_profiles.iter().collect();
-        let warnings = timings.measure("Versions des applications", || appver::before_restore(&apps, root, log));
+        let warnings = timings.measure("Versions des applications", || appver::before_restore(&apps, &info.apps, log));
         for m in warnings {
             log(Level::Warn, m.clone());
             notes.push((Level::Warn, m));
@@ -922,30 +859,30 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
     }
 
     let mut tasks: Vec<Task> = Vec::new();
-    for m in &mappings {
+    for m in mappings {
         // Le contenu de la sauvegarde n'est pas digne de confiance (partage réseau accessible à d'autres)
-        if !safe_backup_name(&m.backup_name) {
-            let msg = format!("Nom de dossier invalide dans {MAPPINGS_FILE}, ignoré : {}", m.backup_name);
+        if !safe_backup_name(&m.name) {
+            let msg = format!("Nom de dossier invalide dans {}, ignoré : {}", meta::BACKUP_FILE, m.name);
             log(Level::Error, msg.clone());
             notes.push((Level::Error, msg));
             continue;
         }
-        let src = backup_subpath(root, &m.backup_name);
+        let src = backup_subpath(root, &m.name);
         if !src.exists() {
-            let msg = format!("{} absent de la sauvegarde, ignoré", m.backup_name);
-            log(Level::Warn, msg.clone());
-            notes.push((Level::Warn, msg));
+            let msg = format!("Dossier « {} » décrit dans {} mais absent de la sauvegarde", m.name, meta::BACKUP_FILE);
+            log(Level::Error, msg.clone());
+            notes.push((Level::Error, msg));
             continue;
         }
         let dst = resolve_restore_path(m);
         if let Err(e) = validate_restore_target(&dst, &src) {
-            let msg = format!("{} non restauré : {e}", m.backup_name);
+            let msg = format!("{} non restauré : {e}", m.name);
             log(Level::Error, msg.clone());
             notes.push((Level::Error, msg));
             continue;
         }
         // Un fichier modifié sur ce poste depuis la sauvegarde est conservé
-        tasks.push(Task { keep_newer: true, ..Task::new(m.backup_name.clone(), src, dst, filter_for(m)) });
+        tasks.push(Task { keep_newer: true, ..Task::new(m.name.clone(), src, dst, filter_for(m)) });
     }
     let mut foreign_key: Vec<Profile> = Vec::new();
     for p in &restore_profiles {
@@ -1048,7 +985,7 @@ pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shar
             let _ = std::fs::create_dir_all(parent);
             let ini = parent.join("profiles.ini");
             // Rien n'est supprimé : l'ancien profiles.ini et installs.ini de ce poste sont mis de côté
-            let written = crate::util::copy_aside(&ini).map_err(|e| e.to_string()).and_then(|_| std::fs::write(&ini, c).map_err(|e| e.to_string()));
+            let written = crate::util::copy_aside(&ini).map_err(|e| e.to_string()).and_then(|_| crate::util::write_atomic(&ini, c).map_err(|e| e.to_string()));
             match written {
                 Ok(()) => {
                     let _ = std::fs::remove_file(parent.join("profiles.ini.lock")); // verrou, recréé par l'application
@@ -1242,12 +1179,12 @@ fn write_report(
     // BOM UTF-8 : le Bloc-notes des anciens Windows 10 affiche ainsi correctement les accents
     let r = format!("\u{feff}{r}");
     let primary = root.join(&name);
-    if std::fs::write(&primary, &r).is_ok() {
+    if crate::util::write_atomic(&primary, &r).is_ok() {
         return Some(primary);
     }
     let fallback = paths::local_app_data().join("WinBackup").join(&name);
     let _ = std::fs::create_dir_all(fallback.parent().unwrap());
-    std::fs::write(&fallback, r).ok().map(|_| fallback)
+    crate::util::write_atomic(&fallback, r).ok().map(|_| fallback)
 }
 
 #[cfg(test)]
@@ -1264,7 +1201,7 @@ mod tests {
         let custom =
             vec![PathBuf::from(r"D:\Documents"), PathBuf::from(r"E:\Profiles"), PathBuf::from(r"F:\Documents"), PathBuf::from(r"C:\Users\A\Documents")];
         let m = build_mappings(&folders, &custom, &[]);
-        let names: Vec<_> = m.iter().map(|x| x.backup_name.as_str()).collect();
+        let names: Vec<_> = m.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, ["Documents", "Documents (2)", "Profiles (2)", "Documents (3)"]);
     }
 
@@ -1303,19 +1240,46 @@ mod tests {
     #[test]
     fn names_stay_stable_between_backups() {
         let first = build_mappings(&[], &[PathBuf::from(r"D:\Documents"), PathBuf::from(r"F:\Documents")], &[]);
-        assert_eq!(first.iter().map(|m| m.backup_name.as_str()).collect::<Vec<_>>(), ["Documents (2)", "Documents (3)"]);
+        assert_eq!(first.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Documents (2)", "Documents (3)"]);
         // Deuxième sauvegarde sans D:\Documents : F:\Documents garde son nom, D:\ en reprend un neuf s'il revient
         let second = build_mappings(&[], &[PathBuf::from(r"F:\Documents"), PathBuf::from(r"E:\Documents")], &first);
-        assert_eq!(second.iter().map(|m| m.backup_name.as_str()).collect::<Vec<_>>(), ["Documents (3)", "Documents (4)"]);
+        assert_eq!(second.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Documents (3)", "Documents (4)"]);
         // Un dossier supplémentaire ne prend jamais le nom d'un dossier système
-        assert_eq!(build_mappings(&[], &[PathBuf::from(r"D:\Desktop")], &[])[0].backup_name, "Desktop (2)");
+        assert_eq!(build_mappings(&[], &[PathBuf::from(r"D:\Desktop")], &[])[0].name, "Desktop (2)");
     }
 
     #[test]
-    fn mappings_json_is_camel_case() {
+    fn folders_json_is_pascal_case() {
         let m = build_mappings(&[sf("Documents", r"C:\U\Documents", false)], &[], &[]);
         let j = serde_json::to_string(&m).unwrap();
-        assert!(j.contains("\"backupName\"") && j.contains("\"isSystemFolder\":true"));
+        assert!(j.contains("\"Name\":\"Documents\"") && j.contains("\"Kind\":\"System\""), "{j}");
+    }
+
+    #[test]
+    fn restore_needs_backup_json_and_backup_removes_legacy_files() {
+        let base = std::env::temp_dir().join(format!("winbackup_fmt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, dest) = (base.join("src"), base.join("sauv"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        // Ancien format : non reconnu
+        std::fs::create_dir_all(&dest).unwrap();
+        for f in meta::LEGACY_FILES {
+            std::fs::write(dest.join(f), "[]").unwrap();
+        }
+        let (settings, shared, noop) = (Settings::default(), Arc::new(Shared::default()), |_: Level, _: String| {});
+        let rreq = |d: &Path| RestoreRequest { source: d.to_path_buf(), options: Options::none(), restore_profiles: false };
+        let o = restore(&rreq(&dest), &settings, &shared, &noop);
+        assert!(!o.complete() && o.summary.contains("backup.json"), "{}", o.summary);
+        assert!(read_backup(&dest).is_none());
+        // Nouvelle sauvegarde dans le même dossier : backup.json écrit, anciens fichiers retirés
+        let req = BackupRequest { dest: dest.clone(), folders: vec![], custom: vec![src.clone()], profiles: vec![], options: Options::none() };
+        assert!(backup(&req, &settings, &shared, &noop).complete());
+        let info = meta::read(&dest).unwrap().unwrap();
+        assert_eq!((info.folders.len(), info.folders[0].kind, info.incomplete), (1, FolderKind::Custom, false));
+        assert!(meta::LEGACY_FILES.iter().all(|f| !dest.join(f).exists()));
+        assert!(read_backup(&dest).is_some());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1338,7 +1302,7 @@ mod tests {
         let o = backup(&req, &settings, &shared, &noop);
         assert!(o.complete(), "{}", o.summary);
         assert_eq!(o.copied_files, 12);
-        assert!(dest.join(MAPPINGS_FILE).exists() && dest.join(MANIFEST_FILE).exists() && dest.join(REPORT_FILE).exists());
+        assert!(dest.join(meta::BACKUP_FILE).exists() && dest.join(REPORT_FILE).exists());
 
         for c in &custom {
             std::fs::remove_dir_all(c).unwrap();
@@ -1360,12 +1324,12 @@ mod tests {
         let mk = |rel: &str, date: &str, machine: &str| {
             let d = base.join(rel);
             std::fs::create_dir_all(&d).unwrap();
-            let m = Manifest { date: date.into(), machine: machine.into(), user: "u".into(), folders: vec![], incomplete: false };
-            std::fs::write(d.join(MANIFEST_FILE), serde_json::to_string(&m).unwrap()).unwrap();
+            let info = BackupInfo { date: date.into(), machine: machine.into(), user: "u".into(), ..BackupInfo::new() };
+            meta::write(&d, &info).unwrap();
         };
-        mk("Sauv_2026-01-01/ANCIEN-PC", "2026-01-01 10:00:00", "ANCIEN-PC");
+        mk("Sauv_2026-01-01/ANCIEN-PC", "2026-01-01T10:00:00", "ANCIEN-PC");
         mk("Sauv_2026-03-05/AUTRE-PC", "2026-03-05T09:30:00", "AUTRE-PC");
-        mk("Sauv_2026-02-01", "2026-02-01 08:00:00", "DIRECT"); // sauvegarde directement dans le dossier daté
+        mk("Sauv_2026-02-01", "2026-02-01T08:00:00", "DIRECT"); // sauvegarde directement dans le dossier daté
         std::fs::create_dir_all(base.join("Autre/PC")).unwrap();
         std::fs::create_dir_all(base.join("Sauv_vide/PC")).unwrap();
         let mut f = find_backups_in(&base, "Sauv_");
@@ -1383,12 +1347,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let me = machine_name();
         for (rel, date, machine) in
-            [("Sauv_2026-05-01/AUTRE", "2026-05-01 10:00:00", "AUTRE".to_string()), ("Sauv_2026-02-01/MOI", "2026-02-01 10:00:00", me.clone())]
+            [("Sauv_2026-05-01/AUTRE", "2026-05-01T10:00:00", "AUTRE".to_string()), ("Sauv_2026-02-01/MOI", "2026-02-01T10:00:00", me.clone())]
         {
             let d = base.join(rel);
             std::fs::create_dir_all(&d).unwrap();
-            let m = Manifest { date: date.into(), machine, user: "u".into(), folders: vec![], incomplete: false };
-            std::fs::write(d.join(MANIFEST_FILE), serde_json::to_string(&m).unwrap()).unwrap();
+            let info = BackupInfo { date: date.into(), machine, user: "u".into(), ..BackupInfo::new() };
+            meta::write(&d, &info).unwrap();
         }
         let s = Settings { default_network_path: base.display().to_string(), default_local_path: r"Z:\inexistant\Sauv".into(), ..Settings::default() };
         let f = find_backups(&s);

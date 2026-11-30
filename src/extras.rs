@@ -22,7 +22,9 @@ pub struct NetworkDrive {
     pub remote_path: String,
 }
 
-pub const NETWORK_FILE: &str = "network_drives.json";
+pub const NETWORK_DIR: &str = "_NetworkDrives";
+const NETWORK_FILE: &str = "network_drives.json";
+pub const PROGRAMS_DIR: &str = "_Programs";
 
 pub fn read_network_drives() -> Vec<NetworkDrive> {
     let mut v = Vec::new();
@@ -41,11 +43,16 @@ pub fn read_network_drives() -> Vec<NetworkDrive> {
 }
 
 pub fn save_network_drives(root: &Path, drives: &[NetworkDrive]) -> std::io::Result<()> {
-    std::fs::write(root.join(NETWORK_FILE), serde_json::to_string_pretty(drives).unwrap())
+    let dir = root.join(NETWORK_DIR);
+    std::fs::create_dir_all(&dir)?;
+    crate::util::write_atomic(&dir.join(NETWORK_FILE), serde_json::to_string_pretty(drives).unwrap())
 }
 
 pub fn load_network_drives(root: &Path) -> Vec<NetworkDrive> {
-    std::fs::read_to_string(root.join(NETWORK_FILE)).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+    std::fs::read_to_string(root.join(NETWORK_DIR).join(NETWORK_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
 }
 
 fn used_letters() -> Vec<char> {
@@ -122,8 +129,7 @@ pub fn restore_network_drives(root: &Path, log: &dyn Fn(String)) -> Vec<NetworkD
 
 pub fn export_programs(root: &Path) -> std::io::Result<usize> {
     let mut out = String::new();
-    let _ = writeln!(out, "=== PROGRAMS INSTALLED ===\n\n# WinBackup - Export des programmes");
-    let _ = writeln!(out, "# Machine : {}\n# Date    : {}\n\n{}", crate::util::machine_name(), now_stamp(), "=".repeat(60));
+    let _ = writeln!(out, "=== PROGRAMMES INSTALLÉS ===\n# Poste : {}\n# Date  : {}\n\n{}", crate::util::machine_name(), now_stamp(), "=".repeat(60));
     let mut entries: Vec<(String, String)> = Vec::new();
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         for rel in [r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"] {
@@ -136,10 +142,13 @@ pub fn export_programs(root: &Path) -> std::io::Result<usize> {
                     continue;
                 }
                 let mut e = String::new();
-                let _ = writeln!(e, "Name       : {name}\nVersion    : {}\nPublisher  : {}", g("DisplayVersion"), g("Publisher"));
-                for (label, key) in
-                    [("InstallDate", "InstallDate"), ("Location   ", "InstallLocation"), ("Uninstall  ", "UninstallString"), ("URL        ", "URLInfoAbout")]
-                {
+                let _ = writeln!(e, "Nom            : {name}\nVersion        : {}\nÉditeur        : {}", g("DisplayVersion"), g("Publisher"));
+                for (label, key) in [
+                    ("Installé le    ", "InstallDate"),
+                    ("Dossier        ", "InstallLocation"),
+                    ("Désinstallation", "UninstallString"),
+                    ("Site           ", "URLInfoAbout"),
+                ] {
                     let v = g(key);
                     if !v.trim().is_empty() {
                         let _ = writeln!(e, "{label}: {v}");
@@ -155,8 +164,10 @@ pub fn export_programs(root: &Path) -> std::io::Result<usize> {
     for (_, e) in &entries {
         out.push_str(e);
     }
-    out.push_str("=== END OF LIST ===\n");
-    std::fs::write(root.join("programs.txt"), out)?;
+    out.push_str("=== FIN DE LA LISTE ===\n");
+    let dir = root.join(PROGRAMS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    crate::util::write_atomic(&dir.join("programs.txt"), out)?;
     Ok(entries.len())
 }
 
@@ -166,22 +177,24 @@ pub fn export_printers(root: &Path) -> std::io::Result<usize> {
     use windows_sys::Win32::Graphics::Printing::{EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_2W};
     let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
     let mut out = String::new();
-    let _ = writeln!(out, "=== PRINTERS ===\n# Machine : {}\n# Date    : {}\n", crate::util::machine_name(), now_stamp());
+    let _ = writeln!(out, "=== IMPRIMANTES ===\n# Poste : {}\n# Date  : {}\n", crate::util::machine_name(), now_stamp());
     let (buf, n) = crate::printers::enum_buffer(|b, cb, need, ret| unsafe { EnumPrintersW(flags, std::ptr::null(), 2, b, cb, need, ret) });
     let infos: &[PRINTER_INFO_2W] = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, n) } };
     let s = crate::printers::pwstr;
     for i in infos {
-        let _ = writeln!(out, "Name   : {}", s(i.pPrinterName));
-        let _ = writeln!(out, "Driver : {}", s(i.pDriverName));
-        let _ = writeln!(out, "Port   : {}", s(i.pPortName));
+        let _ = writeln!(out, "Nom     : {}", s(i.pPrinterName));
+        let _ = writeln!(out, "Pilote  : {}", s(i.pDriverName));
+        let _ = writeln!(out, "Port    : {}", s(i.pPortName));
         let share = s(i.pShareName);
         if !share.is_empty() {
-            let _ = writeln!(out, "Share  : {share}");
+            let _ = writeln!(out, "Partage : {share}");
         }
         let _ = writeln!(out, "{}", "-".repeat(60));
     }
-    out.push_str("=== END OF LIST ===\n");
-    std::fs::write(root.join("printers.txt"), out)?;
+    out.push_str("=== FIN DE LA LISTE ===\n");
+    let dir = root.join(crate::printers::PRINTERS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    crate::util::write_atomic(&dir.join("printers.txt"), out)?;
     Ok(infos.len())
 }
 
@@ -220,9 +233,9 @@ pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolu
     }
     let (w, h, multi) = screen_size();
     if resolution {
-        let v = json!({ "Width": w, "Height": h, "IsMultiMonitor": multi, "Note": "Résolution de l'écran principal",
-                        "Timestamp": now_stamp().replace(' ', "T"), "Version": "3.0" });
-        let _ = std::fs::write(dir.join("screen_resolution.json"), serde_json::to_string_pretty(&v).unwrap());
+        // Écran principal
+        let v = json!({ "Width": w, "Height": h, "IsMultiMonitor": multi });
+        let _ = crate::util::write_atomic(&dir.join("screen_resolution.json"), serde_json::to_string_pretty(&v).unwrap());
         log(format!("Résolution sauvegardée : {w}x{h}"));
     }
     if icons {
@@ -235,9 +248,7 @@ pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolu
                                 "NormalizedX": *x as f64 / w.max(1) as f64, "NormalizedY": *y as f64 / h.max(1) as f64 })
                     })
                     .collect();
-                let mut v = json!({ "Icons": list.iter().map(|(n, _, _)| n).collect::<Vec<_>>(),
-                                "IconsWithPositions": items, "IsMultiMonitor": multi,
-                                "Timestamp": now_stamp().replace(' ', "T"), "Version": "3.0" });
+                let mut v = json!({ "IconsWithPositions": items, "IsMultiMonitor": multi });
                 if let Some((cx, cy)) = icon_spacing() {
                     v["SpacingX"] = json!(cx);
                     v["SpacingY"] = json!(cy);
@@ -251,7 +262,7 @@ pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolu
                 if let Some(f) = view.as_ref().and_then(|d| d.flags()) {
                     v["ArrangeFlags"] = json!(f & (FWF_AUTOARRANGE | FWF_SNAPTOGRID));
                 }
-                let _ = std::fs::write(dir.join("icon_positions.json"), serde_json::to_string_pretty(&v).unwrap());
+                let _ = crate::util::write_atomic(&dir.join("icon_positions.json"), serde_json::to_string_pretty(&v).unwrap());
                 let size = size.map_or("taille non disponible".into(), |(_, s)| format!("taille {}", icon_size_name(s)));
                 log(format!("Positions de {} icônes sauvegardées ({size})", list.len()));
             }
@@ -356,7 +367,7 @@ fn backup_wallpaper(dir: &Path, log: &dyn Fn(String)) {
         }
     }
     let v = json!({ "Kind": kind, "Position": wp.as_ref().and_then(|w| w.position()), "Color": wp.as_ref().and_then(|w| w.color()) });
-    let _ = std::fs::write(dir.join(BACKGROUND_FILE), serde_json::to_string_pretty(&v).unwrap());
+    let _ = crate::util::write_atomic(&dir.join(BACKGROUND_FILE), serde_json::to_string_pretty(&v).unwrap());
 }
 
 fn restore_wallpaper(dir: &Path, log: &dyn Fn(String)) {
