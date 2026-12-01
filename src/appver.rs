@@ -23,7 +23,7 @@ pub struct Installed {
 // ───────────────────────── Relevé ─────────────────────────
 
 /// Chemin d'un exécutable d'après « App Paths » (utilisateur d'abord, comme Windows).
-fn app_path(exe: &str) -> Option<PathBuf> {
+pub fn app_path(exe: &str) -> Option<PathBuf> {
     let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
     [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|h| {
         let path: String = RegKey::predef(h).open_subkey(&key).ok()?.get_value("").ok()?;

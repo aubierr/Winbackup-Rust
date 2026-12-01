@@ -11,10 +11,8 @@ jobs:
     permissions:
       contents: write # création de la release sur un tag
     env:
-      # Signature gratuite SignPath Foundation (projets open source) : secret SIGNPATH_API_TOKEN et variables
-      # SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG. Absents : exe non signé.
-      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-      # Ou certificat .pfx (facultatif) : secrets SIGN_CERT_PFX (fichier .pfx en base64) et SIGN_CERT_PASSWORD
+      # Certificat auto-signé (scripts/new-signing-cert.ps1) : secrets SIGN_CERT_PFX (fichier .pfx en base64) et
+      # SIGN_CERT_PASSWORD. Absents : exe non signé.
       SIGN_CERT_PFX: ${{ secrets.SIGN_CERT_PFX }}
       SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
     steps:
@@ -46,11 +44,18 @@ jobs:
         run: |
           $pfx = Join-Path $env:RUNNER_TEMP "sign.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_CERT_PFX))
-          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
-          & $signtool.FullName sign /f $pfx /p $env:SIGN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d WinBackup target\release\winbackup.exe
-          $code = $LASTEXITCODE
-          Remove-Item $pfx
-          if ($code -ne 0) { throw "Signature impossible" }
+          try {
+            # Certificat public joint à la release (à importer sur les postes qui doivent faire confiance à l'exe)
+            $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($pfx, $env:SIGN_CERT_PASSWORD)
+            [IO.File]::WriteAllBytes("winbackup.cer", $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+            & $signtool.FullName sign /f $pfx /p $env:SIGN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d WinBackup /du https://github.com/${{ github.repository }} target\release\winbackup.exe
+elease\winbackup.exe
+elease\winbackup.exe
+            if ($LASTEXITCODE -ne 0) { throw "Signature impossible" }
+          } finally {
+            Remove-Item $pfx
+          }
 
       - uses: actions/upload-artifact@v7
         id: upload
@@ -58,36 +63,21 @@ jobs:
           name: winbackup
           path: target/release/winbackup.exe
 
-      # Versions seulement : chaque demande de signature est approuvée dans SignPath, puis l'exe signé revient ici
-      - name: Signature SignPath
-        if: startsWith(github.ref, 'refs/tags/v') && env.SIGNPATH_API_TOKEN != ''
-        uses: SignPath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: signed
-
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Exe signé par SignPath s'il existe, sinon celui de la compilation (signé par .pfx ou non signé)
-          $exe = if (Test-Path signed/winbackup.exe) { "signed/winbackup.exe" } else { "target/release/winbackup.exe" }
           # Publié sous le nom winbackup_<version>.exe (ex. winbackup_3.4.0.exe)
           $v = "${{ github.ref_name }}".TrimStart("v")
           $named = "winbackup_$v.exe"
-          Copy-Item $exe $named
-          Write-Output "Exe publié : $exe → $named"
-          # Mention exigée par SignPath Foundation sur la page de téléchargement (seulement si l'exe est signé par SignPath)
+          Copy-Item target/release/winbackup.exe $named
+          $files = @($named)
           $notes = ""
-          if (Test-Path signed/winbackup.exe) {
-            $notes = "Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). See the [code signing policy](https://github.com/${{ github.repository }}#code-signing-policy)."
+          if (Test-Path winbackup.cer) {
+            $files += "winbackup.cer"
+            $sig = Get-AuthenticodeSignature $named
+            $notes = "Exécutable signé avec un certificat auto-signé (empreinte SHA1 ``$($sig.SignerCertificate.Thumbprint)``), joint sous le nom ``winbackup.cer``. Voir [Signature du code](https://github.com/${{ github.repository }}#code-signing)."
           }
-          gh release create "${{ github.ref_name }}" $named --title "WinBackup ${{ github.ref_name }}" --notes $notes --generate-notes
+          gh release create "${{ github.ref_name }}" @files --title "WinBackup ${{ github.ref_name }}" --notes $notes --generate-notes

@@ -177,9 +177,29 @@ pub fn rebase_user_profile(path: &str, current_profile: &str) -> String {
     format!("{cur}{rest}")
 }
 
+/// Renommage d'une sauvegarde : chemin `X:\Users\<qui que ce soit>\...` réécrit en `X:\Users\<new>\...`, comme le
+/// fait la restauration (profils Public et Default, et chemins hors profil, gardés tels quels).
+pub fn rename_profile_user(path: &str, new: &str) -> String {
+    let norm = path.replace('/', "\\");
+    let b = norm.as_bytes();
+    if b.len() < 10 || b[1] != b':' || b[2] != b'\\' || !norm[3..].to_lowercase().starts_with("users\\") {
+        return path.to_string();
+    }
+    rebase_user_profile(&norm, &format!("{}{new}", &norm[..9]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_user_in_paths() {
+        assert_eq!(rename_profile_user(r"C:\Users\Kévin\Documents", "p5"), r"C:\Users\p5\Documents");
+        assert_eq!(rename_profile_user(r"C:\Users\Kévin", "p5"), r"C:\Users\p5");
+        assert_eq!(rename_profile_user(r"C:\Users\Public\Desktop", "p5"), r"C:\Users\Public\Desktop");
+        assert_eq!(rename_profile_user(r"D:\Kévin\X", "p5"), r"D:\Kévin\X");
+        assert_eq!(rename_profile_user(r"C:\Users\p5\Docs", "p5"), r"C:\Users\p5\Docs");
+    }
 
     #[test]
     fn rebase_changes_user() {

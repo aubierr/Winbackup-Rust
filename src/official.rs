@@ -44,10 +44,9 @@ pub fn latest(app: &str, inst: &Installed) -> Option<String> {
             let j = get_json("https://product-details.mozilla.org/1.0/thunderbird_versions.json")?;
             thunderbird(&inst.version, j["LATEST_THUNDERBIRD_VERSION"].as_str()?, j["THUNDERBIRD_ESR"].as_str()?)
         }
-        "Chrome" => {
-            let j = get_json("https://versionhistory.googleapis.com/v1/chrome/platforms/win64/channels/stable/versions?pageSize=1")?;
-            j["versions"][0]["version"].as_str()?.to_string()
-        }
+        "Chrome" => chrome_release(&get_json(
+            "https://versionhistory.googleapis.com/v1/chrome/platforms/win64/channels/stable/versions/all/releases?filter=endtime=none",
+        )?)?,
         "Edge" => edge_release(&get_json("https://edgeupdates.microsoft.com/api/products")?)?,
         "Brave" => brave_version(&get_json("https://api.github.com/repos/brave/brave-browser/releases/latest")?)?,
         "Vivaldi" => vivaldi(&get("https://update.vivaldi.com/update/1.0/public/appcast.x64.xml")?)?,
@@ -61,6 +60,21 @@ pub fn latest(app: &str, inst: &Installed) -> Option<String> {
 /// Thunderbird ne distingue pas l'ESR dans son nom : une version installée du numéro de l'ESR (ou avant) suit l'ESR.
 fn thunderbird(installed: &str, release: &str, esr: &str) -> String {
     if major(installed) <= major(esr) { esr } else { release }.to_string()
+}
+
+/// Chrome est déployé progressivement : dans le déploiement en cours (dernier `fractionGroup`), plusieurs versions
+/// sont servies chacune à une part des postes (la plus haute parfois à 0,5 % ou 0 %), et un poste qui a l'une
+/// d'elles est à jour. On retient donc la plus basse version servie à des postes : aucune mise à jour n'est
+/// signalée tant que Chrome lui-même n'en proposerait pas.
+fn chrome_release(j: &Value) -> Option<String> {
+    let served: Vec<(u64, &str)> = j["releases"]
+        .as_array()?
+        .iter()
+        .filter(|r| r["fraction"].as_f64().unwrap_or(0.0) > 0.0)
+        .filter_map(|r| Some((r["fractionGroup"].as_str().and_then(|g| g.parse().ok()).unwrap_or(0), r["version"].as_str()?)))
+        .collect();
+    let group = served.iter().map(|(g, _)| *g).max()?;
+    served.into_iter().filter(|(g, _)| *g == group).map(|(_, v)| v).min_by(|a, b| compare(a, b)).map(str::to_string)
 }
 
 /// Edge stable Windows x64 : dernière version.
@@ -121,6 +135,15 @@ mod tests {
             {"Platform": "Windows", "Architecture": "x64", "ProductVersion": "157.0.1.2"},
             {"Platform": "Windows", "Architecture": "arm64", "ProductVersion": "159.0"}]}]);
         assert_eq!(edge_release(&e).as_deref(), Some("158.0.4370.45"));
+
+        let c = json!({"releases": [
+            {"version": "158.0.8127.37", "fraction": 0.495, "fractionGroup": "156"},
+            {"version": "158.0.8127.88", "fraction": 0.2475, "fractionGroup": "156"},
+            {"version": "159.0.8154.33", "fraction": 0.005, "fractionGroup": "156"},
+            {"version": "159.0.8154.34", "fraction": 0, "fractionGroup": "156"},
+            {"version": "157.0.8103.81", "fraction": 0, "fractionGroup": "156"},
+            {"version": "158.0.8127.89", "fraction": 1, "fractionGroup": "155"}]});
+        assert_eq!(chrome_release(&c).as_deref(), Some("158.0.8127.37"), "un poste servi par le déploiement en cours est à jour");
 
         let x = r#"<enclosure url="https://d/V.1-2.x64.delta.7z.cab" sparkle:deltaFrom="1" sparkle:version="8.3.4191.47"/>
             </sparkle:deltas><enclosure url="https://d/Vivaldi.8.3.4191.47.x64.exe" sparkle:version="8.3.4191.47" length="1"/>"#;

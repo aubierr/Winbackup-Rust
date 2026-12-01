@@ -3,7 +3,8 @@
 //! * un ou plusieurs « scanners » parcourent les dossiers sources et alimentent une file bornée ;
 //! * un pool de threads copie les fichiers avec `CopyFileExW` (copie côté noyau, dates conservées) ;
 //! * copie incrémentale : un fichier déjà identique (taille + date à 2 s près) est ignoré ;
-//! * jamais de suppression à destination (pas de mode miroir) ;
+//! * la copie ne supprime rien à destination ; le miroir (`purge`, fichiers disparus de la source retirés de la
+//!   sauvegarde) est une étape séparée, appelée seulement pour la sauvegarde de sa propre installation de Windows ;
 //! * la même mécanique sert à la vérification (mode `Verify`) : comparaison source ↔ destination.
 
 use crate::storage::Plan;
@@ -342,6 +343,95 @@ pub fn stale_journals(src: &Path, dst: &Path, filter: &Filter) -> Vec<PathBuf> {
         true
     });
     stale
+}
+
+// ───────────────────────── Miroir ─────────────────────────
+
+/// Nombre de fichiers d'un dossier (pour le bilan d'une suppression).
+fn count_files(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(long_path(dir)) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => count_files(&e.path()),
+            Ok(t) if t.is_file() => 1,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Résultat d'un passage miroir.
+#[derive(Default, Debug)]
+pub struct Purged {
+    pub files: u64,
+    pub dirs: u64,
+    pub errors: Vec<String>,
+}
+
+/// Miroir : supprime de la sauvegarde `dst` les fichiers et dossiers qui n'existent plus dans `src`.
+/// Prudent : un dossier source illisible (ou absent) n'entraîne aucune suppression dans le dossier correspondant ;
+/// un élément encore présent dans la source est gardé même s'il n'est pas copié (fichier OneDrive en ligne
+/// seulement, verrouillé, exclu) ; les dossiers exclus par le filtre ne sont pas parcourus.
+pub fn purge(src: &Path, dst: &Path, filter: &Filter, cancel: &AtomicBool) -> Purged {
+    use std::collections::HashMap;
+    let mut out = Purged::default();
+    if !src.is_dir() || !dst.is_dir() {
+        return out;
+    }
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src.to_path_buf(), dst.to_path_buf(), 0)];
+    while let Some((sdir, ddir, depth)) = stack.pop() {
+        if cancel.load(Relaxed) {
+            return out;
+        }
+        // Contenu de la source : nom (minuscules) → est un dossier. Illisible : on ne touche à rien ici.
+        let Ok(rd) = std::fs::read_dir(long_path(&sdir)) else { continue };
+        let mut in_src: HashMap<String, bool> = HashMap::new();
+        let mut complete = true;
+        for e in rd {
+            match e {
+                Ok(e) => {
+                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    in_src.insert(e.file_name().to_string_lossy().to_lowercase(), is_dir);
+                }
+                Err(_) => complete = false,
+            }
+        }
+        if !complete {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(long_path(&ddir)) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name_s = name.to_string_lossy();
+            let Ok(ft) = e.file_type() else { continue };
+            let path = ddir.join(&name);
+            match in_src.get(&name_s.to_lowercase()) {
+                Some(&src_is_dir) => {
+                    if ft.is_dir() && src_is_dir && !filter.skip_dir(&name_s, depth) {
+                        stack.push((sdir.join(&name), path, depth + 1));
+                    }
+                }
+                None if ft.is_dir() => {
+                    let n = count_files(&path);
+                    match std::fs::remove_dir_all(long_path(&path)) {
+                        Ok(()) => {
+                            out.files += n;
+                            out.dirs += 1;
+                        }
+                        Err(err) => out.errors.push(format!("{} non supprimé : {err}", path.display())),
+                    }
+                }
+                None => {
+                    remove_forced(&path);
+                    if long_path(&path).exists() {
+                        out.errors.push(format!("{} non supprimé", path.display()));
+                    } else {
+                        out.files += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 // ───────────────────────── Copie d'un fichier ─────────────────────────
@@ -929,6 +1019,32 @@ mod tests {
         fs::write(root.join("junk.tmp"), "x").unwrap();
         fs::write(root.join("Cache/c.dat"), "x").unwrap();
         fs::write(root.join("mail.ost"), "x").unwrap();
+    }
+
+    #[test]
+    fn purge_removes_only_what_left_the_source() {
+        let base = tmp("purge");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        make_src(&src);
+        let cancel = AtomicBool::new(false);
+        run(&[Task::new("t", src.clone(), dst.clone(), Arc::new(Filter::standard()))], Mode::Copy, &opts(), &Arc::new(Shared::default()));
+        // Disparus de la source : un fichier, un dossier entier (2 fichiers) ; casse différente : gardé
+        fs::remove_file(src.join("x.txt")).unwrap();
+        fs::remove_dir_all(src.join("a/b")).unwrap();
+        fs::write(dst.join("a/b/autre.txt"), "w").unwrap();
+        fs::rename(src.join("a/y.bin"), src.join("a/Y.BIN")).unwrap();
+        // Reste d'une copie interrompue : supprimé aussi
+        fs::write(dst.join("a/y.bin.winbackup.tmp"), "t").unwrap();
+        let p = purge(&src, &dst, &Filter::standard(), &cancel);
+        assert_eq!((p.files, p.dirs), (4, 1), "{p:?}");
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert!(!dst.join("x.txt").exists() && !dst.join("a/b").exists() && !dst.join("a/y.bin.winbackup.tmp").exists());
+        assert!(dst.join("a/y.bin").is_file(), "même nom à la casse près : gardé");
+        // Source absente : rien n'est supprimé
+        let p = purge(&base.join("absente"), &dst, &Filter::standard(), &cancel);
+        assert_eq!(p.files, 0);
+        assert!(dst.join("a/y.bin").is_file());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
