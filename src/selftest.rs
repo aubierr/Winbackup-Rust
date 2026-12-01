@@ -48,7 +48,7 @@ fn profile(name: &'static str, path: PathBuf) -> Profile {
 }
 
 fn run_backup(dest: &Path, custom: Vec<PathBuf>, profiles: Vec<Profile>) -> ops::Outcome {
-    let req = BackupRequest { dest: dest.to_path_buf(), folders: vec![], custom, profiles, options: opts() };
+    let req = BackupRequest { dest: dest.to_path_buf(), folders: vec![], custom, profiles, options: opts(), other_install_ok: false };
     ops::backup(&req, &Settings::default(), &Arc::new(Shared::default()), &|_: Level, _: String| {})
 }
 

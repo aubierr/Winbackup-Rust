@@ -119,8 +119,8 @@ pub fn close_processes(names: &[&str]) -> Vec<String> {
     open
 }
 
-/// Navigateurs sélectionnés dont les mots de passe ne sont pas repris, avec la page d'export de chacun.
-pub fn password_pages(selected: &[Profile]) -> Vec<(&'static str, &'static str)> {
+/// Navigateurs sélectionnés dont les mots de passe ne sont pas repris : (nom, affichage, page d'export).
+pub fn password_pages(selected: &[Profile]) -> Vec<(&'static str, &'static str, &'static str)> {
     selected
         .iter()
         .filter_map(|p| {
@@ -132,9 +132,84 @@ pub fn password_pages(selected: &[Profile]) -> Vec<(&'static str, &'static str)>
                 "Vivaldi" => "vivaldi://password-manager/settings",
                 _ => return None,
             };
-            Some((p.display, url))
+            Some((p.name, p.display, url))
         })
         .collect()
+}
+
+// ───────────────────────── Liens vers les applications ─────────────────────────
+
+/// Page à ouvrir pour l'utilisateur.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Page {
+    /// Page interne d'un navigateur (`chrome://…`), ouverte dans ce navigateur
+    InApp(&'static str),
+    /// Page web de l'éditeur, ouverte dans le navigateur par défaut
+    Web(&'static str),
+}
+
+impl Page {
+    pub fn url(&self) -> &'static str {
+        match self {
+            Page::InApp(u) | Page::Web(u) => u,
+        }
+    }
+}
+
+/// Page de téléchargement de l'éditeur (application absente, ou en secours).
+pub fn download_page(app: &str, esr: bool) -> Option<&'static str> {
+    Some(match app {
+        "Chrome" => "https://www.google.com/chrome/",
+        "Edge" => "https://www.microsoft.com/edge/download",
+        "Firefox" if esr => "https://www.mozilla.org/firefox/enterprise/",
+        "Firefox" => "https://www.mozilla.org/firefox/new/",
+        "Opera" => "https://www.opera.com/download",
+        "Brave" => "https://brave.com/download/",
+        "Vivaldi" => "https://vivaldi.com/download/",
+        "Thunderbird" => "https://www.thunderbird.net/",
+        _ => return None,
+    })
+}
+
+/// Où mettre à jour une application : la page « À propos » des navigateurs Chromium (elle lance la mise à jour),
+/// sinon le site de l'éditeur (Firefox et Thunderbird proposent alors la dernière version).
+pub fn update_page(app: &str, esr: bool) -> Option<Page> {
+    Some(match app {
+        "Chrome" => Page::InApp("chrome://settings/help"),
+        "Edge" => Page::InApp("edge://settings/help"),
+        "Brave" => Page::InApp("brave://settings/help"),
+        "Opera" => Page::InApp("opera://about"),
+        _ => Page::Web(download_page(app, esr)?),
+    })
+}
+
+/// Exécutable d'un navigateur : « App Paths » (comme Windows), sinon ses emplacements d'installation habituels.
+pub fn browser_exe(app: &str) -> Option<PathBuf> {
+    let (exe, dirs): (&str, &[&str]) = match app {
+        "Chrome" => ("chrome.exe", &[r"Google\Chrome\Application"]),
+        "Edge" => ("msedge.exe", &[r"Microsoft\Edge\Application"]),
+        "Brave" => ("brave.exe", &[r"BraveSoftware\Brave-Browser\Application"]),
+        "Vivaldi" => ("vivaldi.exe", &[r"Vivaldi\Application"]),
+        "Opera" => ("opera.exe", &[r"Programs\Opera", "Opera"]),
+        "Firefox" => ("firefox.exe", &[r"Mozilla Firefox"]),
+        "Thunderbird" => ("thunderbird.exe", &[r"Mozilla Thunderbird"]),
+        _ => return None,
+    };
+    if let Some(p) = crate::appver::app_path(exe) {
+        return Some(p);
+    }
+    let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(PathBuf::from).chain([local_app_data()]).collect();
+    roots.iter().flat_map(|r| dirs.iter().map(move |d| r.join(d))).flat_map(|d| [d.join(exe), d.join("launcher.exe")]).find(|p| p.is_file())
+}
+
+/// Ouvre une page web, ou lance le navigateur d'une page interne. Les navigateurs Chromium refusent, par sécurité,
+/// d'ouvrir une adresse `chrome://…` reçue en argument : le navigateur est seulement lancé, l'adresse reste à coller.
+/// Renvoie `false` si rien n'a pu être ouvert.
+pub fn open_page(app: &str, page: Page) -> bool {
+    match page {
+        Page::Web(url) => crate::util::shell_open(url, None),
+        Page::InApp(_) => browser_exe(app).is_some_and(|exe| crate::util::shell_open(&exe.to_string_lossy(), None)),
+    }
 }
 
 /// Navigateurs Chromium : leur `Local State` contient une clé de chiffrement propre au poste.
@@ -473,6 +548,18 @@ mod tests {
         let mk = |name: &'static str| Profile { name, display: name, process: "", path: PathBuf::new(), selected: true };
         assert!(password_pages(&[mk("Firefox"), mk("Thunderbird")]).is_empty());
         let pages = password_pages(&[mk("Edge"), mk("Firefox"), mk("Chrome")]);
-        assert_eq!(pages, [("Edge", "edge://wallet/passwords"), ("Chrome", "chrome://password-manager/passwords")]);
+        assert_eq!(pages, [("Edge", "Edge", "edge://wallet/passwords"), ("Chrome", "Chrome", "chrome://password-manager/passwords")]);
+    }
+
+    #[test]
+    fn update_and_download_pages() {
+        assert_eq!(update_page("Chrome", false), Some(Page::InApp("chrome://settings/help")));
+        assert_eq!(update_page("Firefox", true), Some(Page::Web("https://www.mozilla.org/firefox/enterprise/")));
+        assert_eq!(update_page("Outlook", false), None);
+        for p in all_profiles() {
+            let has = download_page(p.name, false).is_some();
+            assert_eq!(has, !matches!(p.name, "Outlook" | "OutlookSignatures"), "{}", p.name);
+            assert!(download_page(p.name, false).is_none_or(|u| u.starts_with("https://")));
+        }
     }
 }

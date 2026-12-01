@@ -160,6 +160,17 @@ pub fn user_name() -> String {
     std::env::var("USERNAME").unwrap_or_default()
 }
 
+/// Identifiant de cette installation de Windows (`MachineGuid`, créé à l'installation) : distingue l'ancien poste
+/// du nouveau même s'ils portent le même nom. Vide s'il est illisible.
+pub fn machine_id() -> String {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+    winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SOFTWARE\Microsoft\Cryptography", KEY_READ | KEY_WOW64_64KEY)
+        .and_then(|k| k.get_value::<String, _>("MachineGuid"))
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default()
+}
+
 /// Processus lancé avec les droits administrateur ? (mémorisé : appelé à chaque image par l'interface)
 pub fn is_admin() -> bool {
     static ADMIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -185,6 +196,68 @@ pub fn program_path(name: &str) -> PathBuf {
         "powershell" => root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
         "netsh" | "reg" | "taskkill" | "pnputil" | "net" | "notepad" | "curl" | "ping" => root.join("System32").join(format!("{base}.exe")),
         _ => p.to_path_buf(),
+    }
+}
+
+/// Ouvre une adresse web (navigateur par défaut) ou lance un programme avec des arguments, comme un double-clic.
+/// Renvoie `false` si Windows n'a pas pu l'ouvrir.
+pub fn shell_open(file: &str, params: Option<&str>) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let verb = wide(std::ffi::OsStr::new("open"));
+    let file = wide(std::ffi::OsStr::new(file));
+    let params = params.map(|p| wide(std::ffi::OsStr::new(p)));
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Plus de 32 : réussite (valeur historique de HINSTANCE)
+    r as isize > 32
+}
+
+/// Met du texte dans le presse-papiers Windows (eframe est compilé sans sa gestion du presse-papiers).
+pub fn copy_text(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let w = wide(std::ffi::OsStr::new(text));
+    unsafe {
+        // Le presse-papiers peut être occupé un instant par un autre programme
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !opened {
+            return false;
+        }
+        let mut ok = false;
+        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                GlobalUnlock(h);
+                EmptyClipboard();
+                // Réussite : le presse-papiers devient propriétaire de la mémoire
+                ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
+            }
+            if !ok {
+                GlobalFree(h);
+            }
+        }
+        CloseClipboard();
+        ok
     }
 }
 
@@ -416,6 +489,13 @@ pub fn short_path(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Remplace le presse-papiers : cargo test -- --ignored copy_text_live
+    #[test]
+    #[ignore]
+    fn copy_text_live() {
+        assert!(copy_text("WinBackup chrome://password-manager/passwords é"));
+    }
 
     #[test]
     fn powershell_quotes_typographic_apostrophes() {

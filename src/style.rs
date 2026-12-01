@@ -287,6 +287,16 @@ pub fn icon_button(ui: &mut Ui, ic: char, text: &str) -> Response {
     ui.add(egui::Button::new(job).min_size(Vec2::new(0.0, 36.0)))
 }
 
+/// Bouton avec icône sur toute la largeur disponible, contenu aligné à gauche (boutons du bas de la barre latérale).
+pub fn icon_button_full(ui: &mut Ui, ic: char, text: &str) -> Response {
+    let mut job = egui::text::LayoutJob::default();
+    let color = ui.visuals().text_color();
+    job.append(&ic.to_string(), 0.0, egui::TextFormat { font_id: FontId::new(14.0, icons()), color, ..Default::default() });
+    job.append(&format!("  {text}"), 0.0, egui::TextFormat { font_id: FontId::proportional(14.0), color, ..Default::default() });
+    // Espace extensible à droite : le texte reste à gauche quelle que soit la largeur
+    ui.add(egui::Button::new(job).right_text("").min_size(Vec2::new(ui.available_width(), 36.0)))
+}
+
 /// Pastille de statut colorée.
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::new().fill(color.gamma_multiply(0.18)).corner_radius(CornerRadius::same(20)).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {

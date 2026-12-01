@@ -45,6 +45,10 @@ pub struct BackupInfo {
     pub date: String,
     pub machine: String,
     pub user: String,
+    /// Installation de Windows qui a fait la sauvegarde (`MachineGuid`) : l'ancien poste et le nouveau portent souvent
+    /// le même nom, cet identifiant les distingue. Vide : sauvegarde d'une version précédente de WinBackup.
+    #[serde(default)]
+    pub machine_id: String,
     /// Interrompue, avec des fichiers non copiés ou des écarts à la vérification
     pub incomplete: bool,
     pub folders: Vec<Folder>,
@@ -59,6 +63,7 @@ impl BackupInfo {
             date: crate::util::now_stamp().replace(' ', "T"),
             machine: crate::util::machine_name(),
             user: crate::util::user_name(),
+            machine_id: crate::util::machine_id(),
             incomplete: false,
             folders: Vec::new(),
             apps: BTreeMap::new(),
@@ -114,9 +119,15 @@ mod tests {
         assert!(info.date.contains('T') && info.date.len() == 19, "{}", info.date);
 
         let json = std::fs::read_to_string(d.join(BACKUP_FILE)).unwrap();
-        for key in ["\"FormatVersion\": 1", "\"SourcePath\"", "\"Kind\": \"System\"", "\"Apps\""] {
+        for key in ["\"FormatVersion\": 1", "\"SourcePath\"", "\"Kind\": \"System\"", "\"Apps\"", "\"MachineId\""] {
             assert!(json.contains(key), "{key} absent de {json}");
         }
+
+        // Sauvegarde d'une version précédente (sans MachineId) : toujours lisible
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("MachineId");
+        std::fs::write(d.join(BACKUP_FILE), old.to_string()).unwrap();
+        assert_eq!(read(&d).unwrap().unwrap().machine_id, "");
 
         std::fs::write(d.join(BACKUP_FILE), json.replace("\"FormatVersion\": 1", "\"FormatVersion\": 99")).unwrap();
         assert!(read(&d).unwrap().unwrap_err().contains("99"));

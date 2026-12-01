@@ -314,6 +314,67 @@ pub fn find_backups(settings: &Settings) -> Vec<FoundBackup> {
     found
 }
 
+/// Nom de poste ou d'utilisateur utilisable comme nom de dossier Windows.
+fn valid_name(what: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(format!("{what} vide"));
+    }
+    if name.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c)) || name.ends_with(['.', ' ']) || name.starts_with(' ') {
+        return Err(format!("{what} invalide : « {name} » (caractères \\ / : * ? \" < > | interdits)"));
+    }
+    if name.len() > 64 {
+        return Err(format!("{what} trop long (64 caractères au plus)"));
+    }
+    Ok(())
+}
+
+/// Renomme une sauvegarde quand le poste ou l'utilisateur change de nom (ex. POSTE3/p3 devient POSTE5/p5) :
+/// `backup.json` est mis à jour et, si le dossier porte le nom de l'ancien poste, il prend celui du nouveau (la
+/// sauvegarde est alors retrouvée automatiquement sur ce poste), ainsi que les chemins du profil de l'ancien
+/// utilisateur (`C:\Users\<ancien>\...`). Les fichiers sauvegardés ne sont pas touchés. Renvoie le dossier.
+pub fn rename_backup(dir: &Path, machine: &str, user: &str) -> Result<PathBuf, String> {
+    let (machine, user) = (machine.trim(), user.trim());
+    valid_name("Nom du poste", machine)?;
+    valid_name("Nom d'utilisateur", user)?;
+    let mut info = match meta::read(dir) {
+        Some(Ok(i)) => i,
+        Some(Err(e)) => return Err(e),
+        None => return Err(format!("Pas une sauvegarde WinBackup ({} absent)", meta::BACKUP_FILE)),
+    };
+    // Le dossier suit le nom du poste seulement s'il le portait déjà (un dossier nommé autrement est laissé tel quel)
+    let folder = crate::util::file_name(dir);
+    let old_machine = if info.machine.is_empty() { folder.clone() } else { info.machine.clone() };
+    let target = match dir.parent() {
+        Some(parent) if folder.eq_ignore_ascii_case(&old_machine) && folder != machine => parent.join(machine),
+        _ => dir.to_path_buf(),
+    };
+    let moved = target != dir;
+    // Changement de casse seulement (POSTE5 → Poste5) : même dossier pour Windows
+    if moved && target.exists() && !folder.eq_ignore_ascii_case(machine) {
+        return Err(format!("{} existe déjà : renommez-le ou supprimez-le d'abord", target.display()));
+    }
+    if moved {
+        std::fs::rename(dir, &target)
+            .map_err(|e| format!("Renommage de {} impossible ({e}) : un fichier de la sauvegarde est peut-être ouvert", dir.display()))?;
+    }
+    // Chemins des profils (C:\Users\p3\...) au nom du nouvel utilisateur, comme à la restauration ; refait à chaque
+    // renommage, même sans changement de nom (répare une sauvegarde renommée par une version précédente)
+    for f in &mut info.folders {
+        f.source_path = paths::rename_profile_user(&f.source_path, user);
+        f.restore_path = paths::rename_profile_user(&f.restore_path, user);
+    }
+    info.machine = machine.to_string();
+    info.user = user.to_string();
+    if let Err(e) = meta::write(&target, &info) {
+        // Dossier remis en place : la sauvegarde reste cohérente
+        if moved {
+            let _ = std::fs::rename(&target, dir);
+        }
+        return Err(format!("{} non modifiable : {e}", meta::BACKUP_FILE));
+    }
+    Ok(target)
+}
+
 // ───────────────────────── Analyse ─────────────────────────
 
 #[derive(Clone, Debug)]
@@ -403,6 +464,9 @@ pub struct BackupRequest {
     pub custom: Vec<PathBuf>,
     pub profiles: Vec<Profile>,
     pub options: Options,
+    /// La destination contient la sauvegarde d'une autre installation de Windows (l'ancien poste) : sauvegarder
+    /// quand même, confirmé par l'utilisateur. Sans cette confirmation, la sauvegarde est refusée.
+    pub other_install_ok: bool,
 }
 
 pub struct RestoreRequest {
@@ -621,6 +685,25 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
         }
         None => None,
     };
+    // Qui a fait la sauvegarde existante ? Une autre installation de Windows (l'ancien poste, souvent du même nom) :
+    // c'est sans doute une restauration qu'il fallait lancer. La même : sauvegarde miroir (fichiers disparus retirés).
+    let current_id = crate::util::machine_id();
+    let previous_id = previous_info.as_ref().map(|i| i.machine_id.clone()).unwrap_or_default();
+    let other_install = !previous_id.is_empty() && !current_id.is_empty() && previous_id != current_id;
+    if other_install && !req.other_install_ok {
+        let who = previous_info.as_ref().map(|i| format!("{} / {}", i.machine, i.user)).unwrap_or_default();
+        return run.abort(
+            format!("{} contient la sauvegarde d'une autre installation de Windows ({who}) : sauvegarde refusée", req.dest.display()),
+            format!(
+                "Sauvegarde refusée : {} contient la sauvegarde d'un autre poste ({who}). Sur le nouveau poste, lancez une restauration.",
+                req.dest.display()
+            ),
+        );
+    }
+    // Miroir seulement pour sa propre sauvegarde : même installation ET même utilisateur (sur un PC partagé, la
+    // sauvegarde d'un autre compte perdrait ses fichiers)
+    let same_user = previous_info.as_ref().is_some_and(|i| i.user.eq_ignore_ascii_case(&user_name()));
+    let mirror = !previous_id.is_empty() && previous_id == current_id && same_user;
     let fresh = !req.dest.join(meta::BACKUP_FILE).exists();
     let resumed = previous_info.as_ref().is_some_and(|i| i.incomplete);
     let (previous, previous_apps) = previous_info.map(|i| (i.folders, i.apps)).unwrap_or_default();
@@ -739,6 +822,38 @@ pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, lo
     run.note_online_only(&results);
     if let Some(m) = space_note.into_inner().unwrap() {
         run.notes.push((Level::Error, m));
+    }
+
+    // 3 bis. Miroir : fichiers supprimés du poste retirés de la sauvegarde (même installation de Windows seulement)
+    if mirror && !shared.cancelled() {
+        let kept_dirs: Vec<PathBuf> = kept.iter().map(|k| backup_subpath(&req.dest, &k.name)).collect();
+        let purged = run.measure("Miroir", |_| {
+            shared.set_current("Retrait des fichiers supprimés du poste…");
+            let mut total = copy::Purged::default();
+            for (t, r) in tasks.iter().zip(&results) {
+                // Une autre copie écrit dans ce dossier : elle perdrait ses fichiers
+                let nested = tasks.iter().map(|o| &o.dst).chain(&kept_dirs).any(|o| o != &t.dst && crate::util::is_within(o, &t.dst));
+                if r.source_missing || nested || shared.cancelled() {
+                    continue;
+                }
+                let p = copy::purge(&t.src, &t.dst, &t.filter, &shared.cancel);
+                if p.files > 0 || p.dirs > 0 {
+                    log(Level::Info, format!("[{}] {} fichier(s) supprimé(s) du poste retiré(s) de la sauvegarde", t.label, p.files));
+                }
+                total.files += p.files;
+                total.dirs += p.dirs;
+                total.errors.extend(p.errors);
+            }
+            total
+        });
+        if purged.files > 0 || purged.dirs > 0 {
+            run.info(format!("Miroir : {} fichier(s) supprimé(s) du poste retiré(s) de la sauvegarde", purged.files));
+        }
+        for e in purged.errors.iter().take(20) {
+            run.warn(format!("Miroir : {e}"));
+        }
+    } else if !fresh && previous_id.is_empty() {
+        run.info("Sauvegarde d'une version précédente de WinBackup : les fichiers supprimés du poste seront retirés à la prochaine sauvegarde".into());
     }
 
     // 4. Fichiers de configuration Firefox / Thunderbird
@@ -1237,12 +1352,68 @@ mod tests {
         assert!(!o.complete() && o.summary.contains("backup.json"), "{}", o.summary);
         assert!(read_backup(&dest).is_none());
         // Nouvelle sauvegarde dans le même dossier : backup.json écrit, anciens fichiers retirés
-        let req = BackupRequest { dest: dest.clone(), folders: vec![], custom: vec![src.clone()], profiles: vec![], options: Options::none() };
+        let req = BackupRequest {
+            dest: dest.clone(),
+            folders: vec![],
+            custom: vec![src.clone()],
+            profiles: vec![],
+            options: Options::none(),
+            other_install_ok: false,
+        };
         assert!(backup(&req, &settings, &shared, &noop).complete());
         let info = meta::read(&dest).unwrap().unwrap();
         assert_eq!((info.folders.len(), info.folders[0].kind, info.incomplete), (1, FolderKind::Custom, false));
         assert!(meta::LEGACY_FILES.iter().all(|f| !dest.join(f).exists()));
         assert!(read_backup(&dest).is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mirror_on_own_backup_and_refusal_from_another_install() {
+        let base = std::env::temp_dir().join(format!("winbackup_mirror_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, dest) = (base.join("src"), base.join("sauv"));
+        std::fs::create_dir_all(src.join("sous")).unwrap();
+        for f in ["garde.txt", "efface.txt", "sous/x.txt"] {
+            std::fs::write(src.join(f), f).unwrap();
+        }
+        let (settings, shared, noop) = (Settings::default(), Arc::new(Shared::default()), |_: Level, _: String| {});
+        let req = |ok: bool| BackupRequest {
+            dest: dest.clone(),
+            folders: vec![],
+            custom: vec![src.clone()],
+            profiles: vec![],
+            options: Options::none(),
+            other_install_ok: ok,
+        };
+        assert!(backup(&req(false), &settings, &shared, &noop).complete());
+        let saved = backup_subpath(&dest, &meta::read(&dest).unwrap().unwrap().folders[0].name);
+        assert!(saved.join("efface.txt").is_file() && saved.join("sous/x.txt").is_file());
+        assert!(!meta::read(&dest).unwrap().unwrap().machine_id.is_empty());
+
+        // Même installation, même utilisateur : les fichiers supprimés du poste quittent la sauvegarde
+        std::fs::remove_file(src.join("efface.txt")).unwrap();
+        std::fs::remove_dir_all(src.join("sous")).unwrap();
+        assert!(backup(&req(false), &settings, &shared, &noop).complete());
+        assert!(!saved.join("efface.txt").exists() && !saved.join("sous").exists() && saved.join("garde.txt").is_file());
+
+        // Sauvegarde faite par une autre installation (l'ancien poste) : refusée sans confirmation
+        let mut info = meta::read(&dest).unwrap().unwrap();
+        info.machine_id = "ancien-poste".into();
+        meta::write(&dest, &info).unwrap();
+        std::fs::write(saved.join("ancien.txt"), "ancien").unwrap();
+        let o = backup(&req(false), &settings, &shared, &noop);
+        assert!(!o.complete() && o.summary.contains("restauration"), "{}", o.summary);
+        // Confirmée : copie faite, mais rien n'est supprimé de la sauvegarde de l'autre poste
+        assert!(backup(&req(true), &settings, &shared, &noop).complete());
+        assert!(saved.join("ancien.txt").is_file());
+
+        // Autre utilisateur sur la même installation : pas de miroir non plus
+        let mut info = meta::read(&dest).unwrap().unwrap();
+        info.user = "autre-compte".into();
+        meta::write(&dest, &info).unwrap();
+        assert!(backup(&req(false), &settings, &shared, &noop).complete());
+        assert!(saved.join("ancien.txt").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1261,7 +1432,8 @@ mod tests {
         let settings = Settings::default();
         let shared = Arc::new(Shared::default());
         let dest = base.join("sauv");
-        let req = BackupRequest { dest: dest.clone(), folders: vec![], custom: custom.clone(), profiles: vec![], options: Options::none() };
+        let req =
+            BackupRequest { dest: dest.clone(), folders: vec![], custom: custom.clone(), profiles: vec![], options: Options::none(), other_install_ok: false };
         let noop = |_: Level, _: String| {};
         let o = backup(&req, &settings, &shared, &noop);
         assert!(o.complete(), "{}", o.summary);
@@ -1322,6 +1494,50 @@ mod tests {
         let f = find_backups(&s);
         assert_eq!(f.len(), 2);
         assert_eq!(f[0].machine, me, "la sauvegarde de ce poste passe avant une plus récente d'un autre poste");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_backup_updates_json_and_folder() {
+        let base = std::env::temp_dir().join(format!("winbackup_rename_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mk = |rel: &str, machine: &str| {
+            let d = base.join(rel);
+            std::fs::create_dir_all(d.join("Documents")).unwrap();
+            std::fs::write(d.join("Documents").join("a.txt"), "x").unwrap();
+            let folders = vec![meta::Folder {
+                name: "Documents".into(),
+                source_path: r"C:\Users\p3\Documents".into(),
+                restore_path: r"C:\Users\P3\Documents".into(),
+                kind: meta::FolderKind::System,
+            }];
+            meta::write(&d, &BackupInfo { machine: machine.into(), user: "p3".into(), folders, ..BackupInfo::new() }).unwrap();
+            d
+        };
+        // Dossier au nom du poste : renommé avec lui
+        let d = mk("Sauv_WinBackup/POSTE3", "POSTE3");
+        let new = rename_backup(&d, " POSTE5 ", "p5").unwrap();
+        assert_eq!(new, base.join("Sauv_WinBackup/POSTE5"));
+        assert!(!d.exists() && new.join("Documents").join("a.txt").is_file());
+        let info = meta::read(&new).unwrap().unwrap();
+        assert_eq!((info.machine.as_str(), info.user.as_str()), ("POSTE5", "p5"));
+        let f = &info.folders[0];
+        assert_eq!((f.source_path.as_str(), f.restore_path.as_str()), (r"C:\Users\p5\Documents", r"C:\Users\p5\Documents"));
+        // Changement de casse seulement
+        let new2 = rename_backup(&new, "Poste5", "p5").unwrap();
+        assert_eq!(meta::read(&new2).unwrap().unwrap().machine, "Poste5");
+        // Dossier nommé autrement : seul backup.json change
+        let other = mk("Sauv_2026-02-01", "POSTE3");
+        assert_eq!(rename_backup(&other, "POSTE7", "p7").unwrap(), other);
+        assert_eq!(meta::read(&other).unwrap().unwrap().machine, "POSTE7");
+        // Dossier cible déjà présent : refus, rien n'est modifié
+        let a = mk("Sauv_WinBackup/POSTE8", "POSTE8");
+        let err = rename_backup(&a, "Poste5", "p5").unwrap_err();
+        assert!(err.contains("existe déjà"), "{err}");
+        assert_eq!(meta::read(&a).unwrap().unwrap().machine, "POSTE8");
+        // Noms invalides, dossier qui n'est pas une sauvegarde
+        assert!(rename_backup(&a, "PO/STE", "p5").is_err() && rename_backup(&a, "POSTE9", "").is_err());
+        assert!(rename_backup(&base, "POSTE9", "p9").unwrap_err().contains("Pas une sauvegarde"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

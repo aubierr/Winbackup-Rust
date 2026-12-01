@@ -38,6 +38,7 @@ struct SourceCheck {
     source: String,
     info: String,
     machine: Option<String>,
+    user: Option<String>,
     saved_apps: Vec<(&'static str, &'static str, Option<String>)>,
     wifi: bool,
     drives: bool,
@@ -70,10 +71,20 @@ fn inspect_source(source: &str) -> SourceCheck {
         source: source.to_string(),
         info,
         machine: backup.as_ref().map(|b| b.machine.clone()).filter(|m| !m.is_empty()),
+        user: backup.as_ref().map(|b| b.user.clone()).filter(|u| !u.is_empty()),
         saved_apps: backup.as_ref().map(|b| appver::saved_apps(&root, &b.apps)).unwrap_or_default(),
         wifi: given && crate::extras::backup_has_wifi(&root),
         drives: given && !crate::extras::load_network_drives(&root).is_empty(),
     }
+}
+
+/// Renommage d'une sauvegarde (poste ou utilisateur renommé).
+struct RenameForm {
+    dir: PathBuf,
+    old: String,
+    machine: String,
+    user: String,
+    error: String,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -87,8 +98,21 @@ enum Tab {
 struct PendingBackup {
     req: BackupRequest,
     /// Navigateurs dont les mots de passe ne sont pas repris (vide = rien à confirmer)
-    passwords: Vec<(&'static str, &'static str)>,
+    passwords: Vec<(&'static str, &'static str, &'static str)>,
     ask_wifi: bool,
+    /// La destination contient la sauvegarde de quelqu'un d'autre, à confirmer
+    overwrite: Option<Overwrite>,
+    /// Case « je confirme » cochée
+    overwrite_ack: bool,
+}
+
+/// Sauvegarde déjà présente dans la destination, qui n'est pas celle de ce poste et de cet utilisateur.
+struct Overwrite {
+    /// « POSTE / utilisateur » de la sauvegarde existante
+    who: String,
+    date: String,
+    /// Faite par une autre installation de Windows (l'ancien poste ?) : c'est sans doute une restauration qu'il faut
+    other_install: bool,
 }
 
 struct App {
@@ -108,6 +132,7 @@ struct App {
     source: String,
     source_info: String,
     source_machine: Option<String>,
+    source_user: Option<String>,
     source_checked: String,
     /// Contrôle de la sauvegarde choisie en cours (arrière-plan)
     source_pending: bool,
@@ -142,6 +167,8 @@ struct App {
     pending_backup: Option<PendingBackup>,
     /// Restauration demandée, en attente de confirmation
     pending_restore: Option<RestoreRequest>,
+    /// Case « je confirme » cochée (sauvegarde d'un autre poste et d'un autre utilisateur)
+    restore_ack: bool,
     /// Espace libre sur la destination, mesuré avec l'analyse
     analysis_free: Option<u64>,
     restore_profiles: bool,
@@ -151,6 +178,10 @@ struct App {
     estimate: u64,
     /// Fenêtre « À propos » ouverte
     about: bool,
+    /// Fenêtre « Renommer la sauvegarde » ouverte
+    rename: Option<RenameForm>,
+    /// Consigne après l'ouverture d'une page interne de navigateur (adresse copiée, à coller)
+    link_hint: Option<String>,
     shared: Arc<Shared>,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
@@ -312,6 +343,9 @@ impl App {
             dest_auto: true,
             wifi_auto: true,
             source_machine: None,
+            source_user: None,
+            rename: None,
+            link_hint: None,
             source_pending: false,
             source_edited: None,
             settings,
@@ -349,6 +383,7 @@ impl App {
             show_analysis: false,
             pending_backup: None,
             pending_restore: None,
+            restore_ack: false,
             analysis_free: None,
             restore_profiles: true,
             log: Vec::new(),
@@ -404,6 +439,32 @@ impl App {
         }
     }
 
+    /// Ouvre la page d'une application (page interne dans le navigateur concerné, sinon site de l'éditeur). Si
+    /// le navigateur est introuvable, son site de téléchargement est ouvert ; en dernier recours, l'adresse est copiée.
+    fn open_page(&mut self, ctx: &egui::Context, app: &str, display: &str, page: profiles::Page) {
+        // Page interne : le navigateur ne l'ouvre pas lui-même, l'adresse est copiée (avant son ouverture) pour être collée
+        let copied = matches!(page, profiles::Page::InApp(_)) && crate::util::copy_text(page.url());
+        if profiles::open_page(app, page) {
+            if let profiles::Page::InApp(url) = page {
+                let hint = if copied {
+                    format!("{display} ouvert, adresse copiée : dans {display}, Ctrl+L puis Ctrl+V et Entrée")
+                } else {
+                    format!("{display} ouvert : tapez {url} dans la barre d'adresse")
+                };
+                self.push_log(Level::Info, format!("{hint} ({url})"));
+                self.link_hint = Some(hint);
+            }
+            return;
+        }
+        let fallback = matches!(page, profiles::Page::InApp(_)).then(|| profiles::download_page(app, false)).flatten();
+        if let Some(web) = fallback.filter(|w| crate::util::shell_open(w, None)) {
+            self.push_log(Level::Warn, format!("{display} introuvable sur ce poste : site de l'éditeur ouvert ({web})"));
+            return;
+        }
+        ctx.copy_text(page.url().to_string());
+        self.push_log(Level::Warn, format!("Ouverture impossible : adresse copiée, à coller dans {display} ({})", page.url()));
+    }
+
     fn busy(&self) -> bool {
         self.running.is_some()
     }
@@ -453,6 +514,7 @@ impl App {
             custom: self.custom.clone(),
             profiles: self.profiles.iter().filter(|p| p.selected && p.available()).cloned().collect(),
             options: self.options.clone(),
+            other_install_ok: false,
         };
         if req.folders.is_empty() && req.custom.is_empty() && req.profiles.is_empty() {
             self.push_log(Level::Warn, "Rien à sauvegarder : sélectionnez au moins un dossier ou un profil".into());
@@ -461,7 +523,23 @@ impl App {
         // Confirmations dans des fenêtres de l'application (mots de passe des navigateurs, Wi-Fi en clair)
         let passwords = profiles::password_pages(&req.profiles);
         let ask_wifi = req.options.wifi;
-        self.pending_backup = Some(PendingBackup { req, passwords, ask_wifi });
+        let (me, me_user) = (machine_name(), crate::util::user_name());
+        let my_id = crate::util::machine_id();
+        let overwrite = match crate::meta::read(&req.dest) {
+            Some(Ok(b)) => {
+                // Même nom ou pas : une autre installation de Windows, c'est l'ancien poste (ou un autre)
+                let other_install = !b.machine_id.is_empty() && !my_id.is_empty() && b.machine_id != my_id;
+                let other_name = !b.machine.eq_ignore_ascii_case(&me) || !b.user.eq_ignore_ascii_case(&me_user);
+                let date = b.date.replace('T', " ");
+                (other_install || other_name).then(|| Overwrite {
+                    who: format!("{} / {}", b.machine, b.user),
+                    date: date.get(..16).unwrap_or(&date).to_string(),
+                    other_install,
+                })
+            }
+            _ => None,
+        };
+        self.pending_backup = Some(PendingBackup { req, passwords, ask_wifi, overwrite, overwrite_ack: false });
     }
 
     fn run_backup(&mut self, ctx: &egui::Context, req: BackupRequest) {
@@ -498,6 +576,7 @@ impl App {
             return;
         }
         // Restaurer remplace des fichiers de ce poste : toujours confirmé, avec la sauvegarde concernée
+        self.restore_ack = false;
         self.pending_restore =
             Some(RestoreRequest { source: PathBuf::from(self.source.trim()), options: self.restore_options.clone(), restore_profiles: self.restore_profiles });
     }
@@ -574,6 +653,7 @@ impl App {
                         self.source_checked = c.source;
                         self.source_info = c.info;
                         self.source_machine = c.machine;
+                        self.source_user = c.user;
                         self.saved_apps = c.saved_apps;
                     }
                 }
@@ -772,6 +852,21 @@ fn admin_hint(ui: &mut egui::Ui, dark: bool) {
         .on_hover_text("Clic droit sur winbackup.exe → Exécuter en tant qu'administrateur");
 }
 
+/// Consigne affichée après l'ouverture d'une page interne de navigateur.
+fn paste_hint(ui: &mut egui::Ui, dark: bool, hint: &Option<String>) {
+    if let Some(h) = hint {
+        ui.add_space(6.0);
+        style::notice(ui, dark, style::icon::INFO, style::ACCENT, h.as_str());
+    }
+}
+
+/// Ouvre une page web dans le navigateur par défaut ; à défaut, copie son adresse.
+fn open_web(ctx: &egui::Context, url: &str) {
+    if !crate::util::shell_open(url, None) {
+        ctx.copy_text(url.to_string());
+    }
+}
+
 /// Icône et couleur d'un état de version.
 fn mark_icon(m: Mark, dark: bool) -> (char, Color32) {
     match m {
@@ -900,6 +995,23 @@ impl eframe::App for App {
         if self.about {
             self.ui_about(&ctx);
         }
+        if self.rename.is_some() {
+            self.ui_rename(&ctx);
+        }
+        // eframe est compilé sans presse-papiers ni ouverture de liens (fonctions `clipboard` et `links`, qui
+        // alourdiraient l'exe) : ces demandes d'egui (Ctrl+C dans un champ, copier, lien) sont faites ici par Windows.
+        let commands = ctx.output_mut(|o| std::mem::take(&mut o.commands));
+        for c in commands {
+            match c {
+                egui::OutputCommand::CopyText(t) => {
+                    crate::util::copy_text(&t);
+                }
+                egui::OutputCommand::OpenUrl(u) => {
+                    crate::util::shell_open(&u.url, None);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -948,15 +1060,15 @@ impl App {
             }
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            if style::icon_button(ui, style::icon::INFO, "À propos").clicked() {
+            if style::icon_button_full(ui, style::icon::INFO, "À propos").clicked() {
                 self.about = true;
             }
             let hint = if self.show_log { "Masquer le journal" } else { "Afficher le journal" };
-            if style::icon_button(ui, style::icon::REPORT, "Journal").on_hover_text(hint).clicked() {
+            if style::icon_button_full(ui, style::icon::REPORT, "Journal").on_hover_text(hint).clicked() {
                 self.show_log = !self.show_log;
             }
             let (ic, txt) = if self.dark { (style::icon::SUN, "Thème clair") } else { (style::icon::MOON, "Thème sombre") };
-            if style::icon_button(ui, ic, txt).clicked() {
+            if style::icon_button_full(ui, ic, txt).clicked() {
                 let d = !self.dark;
                 self.set_theme(ctx, d);
             }
@@ -973,6 +1085,79 @@ impl App {
         .response
         .rect
         .height()
+    }
+
+    fn open_rename(&mut self) {
+        let dir = PathBuf::from(self.source.trim());
+        match crate::meta::read(&dir) {
+            Some(Ok(b)) => {
+                let machine = if b.machine.is_empty() { crate::util::file_name(&dir) } else { b.machine };
+                let old = format!("{machine} / {}", b.user);
+                self.rename = Some(RenameForm { dir, old, machine, user: b.user, error: String::new() });
+            }
+            Some(Err(e)) => self.push_log(Level::Error, e),
+            None => self.push_log(Level::Error, format!("Pas une sauvegarde WinBackup : {}", dir.display())),
+        }
+    }
+
+    fn ui_rename(&mut self, ctx: &egui::Context) {
+        let (dark, pal) = (self.dark, style::palette(self.dark));
+        let Some(form) = &mut self.rename else { return };
+        let subtitle = format!("Actuellement : {}", form.old);
+        let head = style::DialogHead { icon: style::icon::FOLDER, tone: style::ACCENT, title: "Renommer la sauvegarde", subtitle: &subtitle };
+        let (me, me_user) = (machine_name(), crate::util::user_name());
+        let modal = style::dialog(ctx, "rename_backup", dark, head, 460.0, |ui| {
+            ui.add(
+                egui::Label::new(
+                    "Nouveau nom du poste et de l'utilisateur. Le dossier de la sauvegarde prend le nom du poste s'il portait l'ancien ; son contenu n'est pas modifié.",
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            egui::Grid::new("rename_grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.label("Poste");
+                ui.add(egui::TextEdit::singleline(&mut form.machine).desired_width(220.0).margin(egui::Margin::symmetric(8, 4)));
+                ui.end_row();
+                ui.label("Utilisateur");
+                ui.add(egui::TextEdit::singleline(&mut form.user).desired_width(220.0).margin(egui::Margin::symmetric(8, 4)));
+                ui.end_row();
+            });
+            if ui.small_button(format!("Utiliser ce poste ({me} / {me_user})")).clicked() {
+                form.machine = me.clone();
+                form.user = me_user.clone();
+            }
+            if !form.error.is_empty() {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(&form.error).color(style::ERR)).wrap());
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(form.dir.display().to_string()).size(12.0).monospace().color(pal.weak));
+            style::dialog_buttons(ui, dark, |ui| {
+                let go = style::primary_button(ui, style::icon::CHECK, "Renommer").clicked();
+                let stop = style::plain_button(ui, "Annuler").clicked();
+                (go, stop)
+            })
+        });
+        let (go, stop) = modal.inner;
+        if stop || modal.should_close() {
+            self.rename = None;
+        } else if go {
+            let Some(form) = &mut self.rename else { return };
+            match ops::rename_backup(&form.dir, &form.machine, &form.user) {
+                Ok(new_dir) => {
+                    let msg = format!("Sauvegarde renommée : {} → {} / {} ({})", form.old, form.machine.trim(), form.user.trim(), new_dir.display());
+                    self.rename = None;
+                    self.push_log(Level::Info, msg);
+                    self.source = new_dir.display().to_string();
+                    self.source_changed(false);
+                    // Contrôle refait même si le dossier n'a pas bougé (seul backup.json a changé)
+                    self.source_checked.clear();
+                    // Liste des sauvegardes trouvées à jour (nouveau nom, nouveau dossier)
+                    self.search_backups(ctx);
+                }
+                Err(e) => form.error = e,
+            }
+        }
     }
 
     fn ui_about(&mut self, ctx: &egui::Context) {
@@ -1001,7 +1186,10 @@ impl App {
                 });
             });
             ui.add_space(10.0);
-            ui.hyperlink_to(RichText::new("Code source et versions sur GitHub").color(style::ACCENT), "https://github.com/aubierr/Winbackup-Rust/releases");
+            let url = "https://github.com/aubierr/Winbackup-Rust/releases";
+            if ui.link(RichText::new("Code source et versions sur GitHub").color(style::ACCENT)).on_hover_text(url).clicked() {
+                open_web(ui.ctx(), url);
+            }
             style::dialog_buttons(ui, dark, |ui| style::plain_button(ui, "Fermer").clicked())
         });
         if modal.inner || modal.should_close() {
@@ -1011,7 +1199,80 @@ impl App {
 
     /// Confirmations avant une sauvegarde : mots de passe des navigateurs, puis Wi-Fi en clair.
     fn ui_confirm_backup(&mut self, ctx: &egui::Context) {
-        let (dark, pal) = (self.dark, style::palette(self.dark));
+        let dark = self.dark;
+        // D'abord : la destination contient-elle la sauvegarde de quelqu'un d'autre ?
+        if let Some(pb) = self.pending_backup.as_mut().filter(|pb| pb.overwrite.is_some()) {
+            let Some(Overwrite { who, date, other_install }) = &pb.overwrite else { return };
+            let (who, date, other_install) = (who.clone(), date.clone(), *other_install);
+            let me = format!("{} / {}", machine_name(), crate::util::user_name());
+            let dest = pb.req.dest.display().to_string();
+            let head = if other_install {
+                style::DialogHead {
+                    icon: style::icon::WARNING,
+                    tone: style::ERR,
+                    title: "Sauvegarde de l'ancien poste ?",
+                    subtitle: "Ce dossier a été sauvegardé depuis une autre installation de Windows",
+                }
+            } else {
+                style::DialogHead {
+                    icon: style::icon::WARNING,
+                    tone: style::ERR,
+                    title: "Sauvegarde existante",
+                    subtitle: "Ce dossier contient la sauvegarde d'un autre poste ou utilisateur",
+                }
+            };
+            let text = if other_install {
+                format!(
+                    "Il contient la sauvegarde de {who} du {date}, faite depuis un autre Windows que celui-ci : sans doute \
+                     l'ancien poste. Sur le nouveau poste, c'est une restauration qu'il faut lancer. Sauvegarder ici \
+                     remplacerait ses fichiers et ses profils de navigateurs par ceux de ce poste ({me})."
+                )
+            } else {
+                format!(
+                    "Il contient la sauvegarde de {who} du {date}. Vos fichiers ({me}) y seront ajoutés et remplaceront \
+                     les siens : les deux sauvegardes seront mélangées. Pour les garder séparées, choisissez un autre dossier."
+                )
+            };
+            let ack = &mut pb.overwrite_ack;
+            let modal = style::dialog(ctx, "confirm_overwrite", dark, head, 500.0, |ui| {
+                style::field_frame(ui, dark, egui::Margin::symmetric(12, 8), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&dest).monospace()).wrap());
+                });
+                ui.add_space(10.0);
+                style::notice(ui, dark, style::icon::WARNING, style::ERR, text);
+                ui.add_space(6.0);
+                ui.checkbox(ack, format!("Je confirme sauvegarder ce poste dans le dossier de {who}"));
+                let allowed = *ack;
+                style::dialog_buttons(ui, dark, |ui| {
+                    let (go, restore) = if other_install {
+                        let restore = style::primary_button(ui, style::icon::RESTORE, "Restaurer plutôt").clicked();
+                        (ui.add_enabled_ui(allowed, |ui| style::plain_button(ui, "Sauvegarder quand même")).inner.clicked(), restore)
+                    } else {
+                        (ui.add_enabled_ui(allowed, |ui| style::primary_button(ui, style::icon::BACKUP, "Continuer")).inner.clicked(), false)
+                    };
+                    let stop = style::plain_button(ui, "Annuler").clicked();
+                    (go && allowed, restore, stop)
+                })
+            });
+            let (go, restore, stop) = modal.inner;
+            if restore {
+                // Vers l'onglet Restauration, avec cette sauvegarde choisie
+                self.pending_backup = None;
+                self.tab = Tab::Restore;
+                self.source = dest.clone();
+                self.source_changed(false);
+                self.source_checked.clear();
+                self.push_log(Level::Info, format!("Sauvegarde annulée : restauration de {dest} proposée à la place"));
+            } else if stop || modal.should_close() {
+                self.pending_backup = None;
+                self.push_log(Level::Warn, format!("Sauvegarde annulée : {dest} contient la sauvegarde de {who}"));
+            } else if go {
+                pb.overwrite = None;
+                pb.req.other_install_ok = other_install;
+                self.push_log(Level::Warn, format!("Sauvegarde dans le dossier de {who} confirmée : {dest}"));
+            }
+            return;
+        }
         let Some(pb) = &self.pending_backup else { return };
         enum Answer {
             None,
@@ -1020,6 +1281,7 @@ impl App {
             NoWifi,
         }
         let mut answer = Answer::None;
+        let mut opened = None;
         if !pb.passwords.is_empty() {
             let head = style::DialogHead {
                 icon: style::icon::WARNING,
@@ -1037,29 +1299,38 @@ impl App {
                 );
                 ui.add_space(10.0);
                 style::field_frame(ui, dark, egui::Margin::symmetric(12, 8), |ui| {
-                    for (name, url) in &pb.passwords {
+                    for (app, name, url) in &pb.passwords {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(*name).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Copier").on_hover_text("Copier l'adresse, à coller dans le navigateur").clicked() {
-                                    ui.ctx().copy_text(url.to_string());
+                                let link = ui
+                                    .link(RichText::new(*url).monospace())
+                                    .on_hover_text(format!("Ouvre {name} et copie l'adresse, à coller dans la barre d'adresse"));
+                                if link.clicked() {
+                                    opened = Some((*app, *name, *url));
                                 }
-                                ui.label(RichText::new(*url).monospace().color(pal.weak));
                             });
                         });
                     }
                 });
+                paste_hint(ui, dark, &self.link_hint);
                 style::dialog_buttons(ui, dark, |ui| {
                     let go = style::primary_button(ui, style::icon::BACKUP, "Continuer").clicked();
                     let stop = style::plain_button(ui, "Annuler").clicked();
                     (go, stop)
                 })
             });
+            if let Some((app, name, url)) = opened {
+                self.open_page(ctx, app, name, profiles::Page::InApp(url));
+            }
             let (go, stop) = modal.inner;
             if stop || modal.should_close() {
                 answer = Answer::Cancel;
             } else if go {
                 answer = Answer::Continue;
+            }
+            if !matches!(answer, Answer::None) {
+                self.link_hint = None;
             }
             match answer {
                 Answer::Cancel => {
@@ -1147,6 +1418,13 @@ impl App {
         let (dark, pal) = (self.dark, style::palette(self.dark));
         let me = machine_name();
         let other = self.source_machine.clone().filter(|m| !m.eq_ignore_ascii_case(&me));
+        // Autre poste et autre utilisateur : sans doute pas la bonne sauvegarde, confirmation explicite exigée
+        let me_user = crate::util::user_name();
+        let stranger = match (&other, &self.source_user) {
+            (Some(m), Some(u)) if !u.eq_ignore_ascii_case(&me_user) => Some(format!("{m} / {u}")),
+            _ => None,
+        };
+        let ack = &mut self.restore_ack;
         let subtitle = format!("Sur ce poste : {me}");
         let head = style::DialogHead { icon: style::icon::RESTORE, tone: style::ACCENT, title: "Restaurer la sauvegarde", subtitle: &subtitle };
         let (source, info) = (self.source.trim().to_string(), self.source_info.clone());
@@ -1161,7 +1439,20 @@ impl App {
                 }
             });
             ui.add_space(10.0);
-            if let Some(m) = &other {
+            if let Some(who) = &stranger {
+                style::notice(
+                    ui,
+                    dark,
+                    style::icon::WARNING,
+                    style::ERR,
+                    format!(
+                        "Cette sauvegarde vient d'un autre poste et d'un autre utilisateur ({who}). Ses fichiers, navigateurs et réglages remplaceront les vôtres ({me} / {me_user})."
+                    ),
+                );
+                ui.add_space(6.0);
+                ui.checkbox(ack, format!("Je confirme restaurer la sauvegarde de {who}"));
+                ui.add_space(8.0);
+            } else if let Some(m) = &other {
                 style::notice(ui, dark, style::icon::WARNING, style::WARN, format!("Cette sauvegarde vient d'un autre poste ({m})."));
                 ui.add_space(8.0);
             }
@@ -1172,10 +1463,11 @@ impl App {
                 style::OK,
                 "Les fichiers modifiés sur ce poste depuis la sauvegarde sont conservés ; les autres sont remplacés par ceux de la sauvegarde.",
             );
+            let allowed = stranger.is_none() || *ack;
             style::dialog_buttons(ui, dark, |ui| {
-                let go = style::primary_button(ui, style::icon::RESTORE, "Restaurer").clicked();
+                let go = ui.add_enabled_ui(allowed, |ui| style::primary_button(ui, style::icon::RESTORE, "Restaurer")).inner.clicked();
                 let stop = style::plain_button(ui, "Annuler").clicked();
-                (go, stop)
+                (go && allowed, stop)
             })
         });
         let (go, stop) = modal.inner;
@@ -1520,6 +1812,7 @@ impl App {
     fn ui_backup(&mut self, ui: &mut egui::Ui) {
         let dark = self.dark;
         let mut recheck = false;
+        let mut update = None;
         let pal = style::palette(dark);
 
         style::card_row(ui, dark, style::icon::SAVE, "Destination", |ui| {
@@ -1624,6 +1917,32 @@ impl App {
                         recheck = ui.small_button("Vérifier").clicked();
                     }
                 });
+                // Lien vers la mise à jour de chaque application en retard
+                let outdated: Vec<(&'static str, &'static str, profiles::Page)> = self
+                    .profiles
+                    .iter()
+                    .filter_map(|p| {
+                        let s = apps.get(p.name).filter(|s| appver::update_mark(s).0 == Mark::Update)?;
+                        let esr = s.installed.as_ref().is_some_and(|i| i.esr);
+                        Some((p.name, p.display, profiles::update_page(p.name, esr)?))
+                    })
+                    .collect();
+                if !self.apps_checking && !outdated.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(style::icon_text(style::icon::UPDATE, 13.0).color(style::WARN));
+                        ui.label(RichText::new("Mettre à jour :").size(12.5).color(pal.weak));
+                        for (app, display, page) in outdated {
+                            let tip = match page {
+                                profiles::Page::InApp(u) => format!("Ouvre {display} et copie {u}, à coller dans la barre d'adresse (la mise à jour démarre)"),
+                                profiles::Page::Web(u) => format!("Télécharger la dernière version : {u}"),
+                            };
+                            if ui.link(RichText::new(display).size(12.5)).on_hover_text(tip).clicked() {
+                                update = Some((app, display, page));
+                            }
+                        }
+                    });
+                    paste_hint(ui, dark, &self.link_hint);
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(style::icon_text(style::icon::WARNING, 13.0).color(style::WARN));
                     ui.label(
@@ -1663,6 +1982,10 @@ impl App {
         if recheck {
             let ctx = ui.ctx().clone();
             self.check_apps(&ctx);
+        }
+        if let Some((app, display, page)) = update {
+            let ctx = ui.ctx().clone();
+            self.open_page(&ctx, app, display, page);
         }
     }
 
@@ -1725,10 +2048,18 @@ impl App {
                 });
             } else if !self.source_info.is_empty() {
                 let warn = self.source_info.starts_with('⚠') || self.source_info.starts_with("Dossier introuvable");
-                ui.label(RichText::new(&self.source_info).color(if warn { style::WARN } else { pal.weak }));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&self.source_info).color(if warn { style::WARN } else { pal.weak }));
+                    if !warn
+                        && ui.small_button("Renommer…").on_hover_text("Le poste ou l'utilisateur a changé de nom (ex. POSTE3/p3 devient POSTE5/p5)").clicked()
+                    {
+                        self.open_rename();
+                    }
+                });
             }
         });
         ui.add_space(GAP);
+        let mut open = None;
         if !self.saved_apps.is_empty() {
             style::card(ui, dark, Some(style::icon::APPS), "Versions des applications", |ui| {
                 egui::Grid::new("versions").num_columns(4).spacing([28.0, 4.0]).show(ui, |ui| {
@@ -1746,16 +2077,37 @@ impl App {
                         ui.label(*display);
                         ui.label(old.as_deref().unwrap_or("inconnue"));
                         ui.label(now.unwrap_or("—"));
+                        let esr = state.and_then(|s| s.installed.as_ref()).is_some_and(|i| i.esr);
+                        // Application à mettre à jour ou à installer : l'état mène à la bonne page
+                        let page = match mark {
+                            Mark::Update => profiles::update_page(name, esr),
+                            Mark::Missing => profiles::download_page(name, esr).map(profiles::Page::Web),
+                            _ => None,
+                        };
                         ui.horizontal(|ui| {
                             let (c, color) = mark_icon(mark, dark);
                             ui.label(style::icon_text(c, 13.0).color(color));
-                            ui.label(RichText::new(text).color(color));
+                            match page {
+                                Some(page) => {
+                                    let tip = if mark == Mark::Missing { "Télécharger l'application" } else { "Mettre à jour l'application" };
+                                    if ui.link(RichText::new(text).color(color)).on_hover_text(format!("{tip} : {}", page.url())).clicked() {
+                                        open = Some((*name, *display, page));
+                                    }
+                                }
+                                None => {
+                                    ui.label(RichText::new(text).color(color));
+                                }
+                            }
                         });
                         ui.end_row();
                     }
                 });
+                paste_hint(ui, dark, &self.link_hint);
             });
             ui.add_space(GAP);
+        }
+        if let Some((app, display, page)) = open {
+            self.open_page(ctx, app, display, page);
         }
         let o = &mut self.restore_options;
         style::card(ui, dark, Some(style::icon::SETTINGS), "Éléments à restaurer", |ui| {
