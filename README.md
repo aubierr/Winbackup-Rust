@@ -114,7 +114,9 @@ verification after copy, parallel copies, theme. They are changed in the **Régl
 ## Privacy
 
 WinBackup sends no data and no telemetry. It only connects to the chosen backup folder and, read-only, to vendors'
-official sites to check the latest browser versions.
+official sites to check the latest browser versions. The **Rechercher une mise à jour** (Check for updates) button in
+the **À propos** (About) window checks the latest WinBackup release on GitHub and offers a download link: WinBackup
+never updates itself.
 
 ## Code signing
 
