@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Crée le certificat auto-signé de signature de code de WinBackup (à faire une seule fois).
 
@@ -21,7 +21,9 @@
 param(
     [Parameter(Mandatory)] [string] $OutDir,
     [string] $Subject = "CN=WinBackup (auto-signé), O=aubierr, L=GitHub aubierr/Winbackup-Rust",
-    [int] $Years = 5
+    [int] $Years = 5,
+    # Mot de passe aléatoire écrit dans WinBackup-signing.password.txt (au lieu de le saisir)
+    [switch] $GeneratePassword
 )
 $ErrorActionPreference = "Stop"
 
@@ -30,7 +32,16 @@ $pfx = Join-Path $OutDir "WinBackup-signing.pfx"
 $cer = Join-Path $OutDir "WinBackup-signing.cer"
 if (Test-Path $pfx) { throw "$pfx existe déjà : supprimez-le d'abord si vous voulez vraiment un nouveau certificat." }
 
-$password = Read-Host -AsSecureString "Mot de passe du .pfx"
+if ($GeneratePassword) {
+    $bytes = New-Object byte[] 24
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $plain = [Convert]::ToBase64String($bytes)
+    [IO.File]::WriteAllText((Join-Path $OutDir "WinBackup-signing.password.txt"), $plain)
+    $password = ConvertTo-SecureString $plain -AsPlainText -Force
+    Remove-Variable plain
+} else {
+    $password = Read-Host -AsSecureString "Mot de passe du .pfx"
+}
 
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $Subject `
     -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 `
@@ -52,5 +63,10 @@ Write-Host "  SHA256 du .cer   : $sha256"
 Write-Host ""
 Write-Host "À faire :"
 Write-Host "  1. Secret GitHub SIGN_CERT_PFX      = contenu de $pfx.b64"
-Write-Host "  2. Secret GitHub SIGN_CERT_PASSWORD = le mot de passe saisi"
-Write-Host "  3. Supprimer $pfx.b64 une fois le secret enregistré ; garder $pfx en lieu sûr."
+if ($GeneratePassword) {
+    Write-Host "  2. Secret GitHub SIGN_CERT_PASSWORD = contenu de $(Join-Path $OutDir 'WinBackup-signing.password.txt')"
+    Write-Host "  3. Supprimer $pfx.b64 une fois les secrets enregistrés ; garder $pfx et le mot de passe en lieu sûr."
+} else {
+    Write-Host "  2. Secret GitHub SIGN_CERT_PASSWORD = le mot de passe saisi"
+    Write-Host "  3. Supprimer $pfx.b64 une fois le secret enregistré ; garder $pfx en lieu sûr."
+}
