@@ -50,8 +50,6 @@ jobs:
             [IO.File]::WriteAllBytes("winbackup.cer", $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
             & $signtool.FullName sign /f $pfx /p $env:SIGN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d WinBackup /du https://github.com/${{ github.repository }} target\release\winbackup.exe
-elease\winbackup.exe
-elease\winbackup.exe
             if ($LASTEXITCODE -ne 0) { throw "Signature impossible" }
           } finally {
             Remove-Item $pfx
