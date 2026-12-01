@@ -222,6 +222,19 @@ struct App {
     hwnd: isize,
 }
 
+/// Onglet d'ouverture demandé en ligne de commande : `--onglet restauration` (ou `reglages`, `sauvegarde`). Pratique
+/// pour un raccourci sur le nouveau poste ; un argument inconnu est ignoré.
+fn start_tab(args: impl Iterator<Item = String>) -> Option<Tab> {
+    let args: Vec<String> = args.collect();
+    let name = args.windows(2).find(|w| w[0].eq_ignore_ascii_case("--onglet")).map(|w| w[1].to_lowercase())?;
+    match name.as_str() {
+        "sauvegarde" => Some(Tab::Backup),
+        "restauration" => Some(Tab::Restore),
+        "reglages" | "réglages" => Some(Tab::Settings),
+        _ => None,
+    }
+}
+
 pub fn run() {
     let (settings, settings_warning) = Settings::load_checked();
     let fit = fit_to_screen();
@@ -242,6 +255,9 @@ pub fn run() {
         Box::new(move |cc| {
             let mut app = App::new(cc, settings);
             app.screen = fit.screen;
+            if let Some(tab) = start_tab(std::env::args().skip(1)) {
+                app.tab = tab;
+            }
             cc.egui_ctx.set_zoom_factor(fit.zoom);
             if let Some(w) = settings_warning {
                 app.push_log(Level::Warn, w);
@@ -2298,7 +2314,15 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_in, load_icon, remaining, start_zoom};
+    use super::{fit_in, load_icon, remaining, start_tab, start_zoom, Tab};
+
+    #[test]
+    fn start_tab_from_command_line() {
+        let t = |a: &[&str]| start_tab(a.iter().map(|s| s.to_string()));
+        assert!(t(&["--onglet", "Restauration"]) == Some(Tab::Restore));
+        assert!(t(&["x", "--ONGLET", "réglages"]) == Some(Tab::Settings));
+        assert!(t(&["--onglet", "inconnu"]).is_none() && t(&["--onglet"]).is_none() && t(&[]).is_none());
+    }
 
     #[test]
     fn window_icon_decodes() {
