@@ -26,6 +26,10 @@
 
 ---
 
+<p align="center">
+  <img src="assets/screenshots/sauvegarde.png" width="820" alt="Onglet Sauvegarde : dossiers, navigateurs et éléments du système à sauvegarder">
+</p>
+
 ## Comment ça marche
 
 1. **Sur l'ancien poste**, dans la session de l'utilisateur : lancer `winbackup.exe` (depuis une clé USB ou un partage
@@ -39,8 +43,18 @@ La sauvegarde va dans `C:\Sauv_WinBackup\<poste>`, ou sur le partage réseau ré
 (`<partage>\Sauv_WinBackup\<poste>`). Tout est coché par défaut, sauf le Wi-Fi et les lecteurs réseau. Rien ne se lance
 sans clic sur le bouton, et aucun choix n'est mémorisé d'une fois sur l'autre.
 
+Astuce : `winbackup.exe --onglet restauration` ouvre directement l'onglet Restauration (pratique en raccourci sur le
+nouveau poste) ; `--onglet reglages` fonctionne aussi.
+
 Configuration requise : Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'à réinstaller les imprimantes
 IP.
+
+## Aperçu
+
+| Restauration | Réglages |
+|---|---|
+| <img src="assets/screenshots/restauration.png" alt="Onglet Restauration : sauvegarde trouvée, versions des applications comparées à l'ancien poste"> | <img src="assets/screenshots/reglages.png" alt="Onglet Réglages : performance et destination par défaut"> |
+| La sauvegarde du poste est trouvée toute seule ; les versions des applications sont comparées à l'ancien poste. | Partage réseau, dossier local et vérification, enregistrés à côté de l'exe. |
 
 ## Ce qui est repris
 

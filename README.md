@@ -26,6 +26,10 @@
 
 ---
 
+<p align="center">
+  <img src="assets/screenshots/sauvegarde.png" width="820" alt="Backup tab: folders, browsers and system items to back up">
+</p>
+
 > The interface is in French. Button labels are given in French, followed by their meaning.
 
 ## How it works
@@ -40,7 +44,17 @@ The backup goes to `C:\Sauv_WinBackup\<computer>`, or to the network share set i
 (`<share>\Sauv_WinBackup\<computer>`). Everything is checked by default, except Wi-Fi and network drives. Nothing starts
 without clicking the button, and no selection is remembered between runs.
 
+Tip: `winbackup.exe --onglet restauration` opens the Restore tab directly (handy as a shortcut on the new computer);
+`--onglet reglages` opens Settings.
+
 Requirements: 64-bit Windows 10 or 11. Administrator rights are only needed to reinstall IP printers.
+
+## Screenshots
+
+| Restore (Restauration) | Settings (Réglages) |
+|---|---|
+| <img src="assets/screenshots/restauration.png" alt="Restore tab: backup found, application versions compared with the old computer"> | <img src="assets/screenshots/reglages.png" alt="Settings tab: performance and default destination"> |
+| The computer's backup is found automatically; application versions are compared with the old computer. | Network share, local folder and verification, saved next to the exe. |
 
 ## What is carried over
 
