@@ -30,7 +30,19 @@ enum Msg {
     /// Destination par défaut, une fois le NAS testé (jusqu'à 2 s, hors du fil de l'interface)
     DefaultDest(String),
     SourceChecked(Box<SourceCheck>),
+    /// Dernière version publiée de WinBackup : (version, page), `None` si injoignable
+    SelfUpdate(Option<(String, String)>),
     Done(Box<Outcome>),
+}
+
+/// Recherche d'une nouvelle version de WinBackup (fenêtre « À propos »).
+#[derive(Clone, PartialEq)]
+enum SelfUpdate {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available { version: String, url: String },
+    Failed,
 }
 
 /// Ce qu'on sait d'un dossier de sauvegarde (lu en arrière-plan : un NAS éteint ne doit pas figer l'interface).
@@ -108,11 +120,24 @@ struct PendingBackup {
 
 /// Sauvegarde déjà présente dans la destination, qui n'est pas celle de ce poste et de cet utilisateur.
 struct Overwrite {
-    /// « POSTE / utilisateur » de la sauvegarde existante
+    /// « POSTE / utilisateur » de la sauvegarde existante (vide si ce n'est pas une sauvegarde WinBackup)
     who: String,
     date: String,
-    /// Faite par une autre installation de Windows (l'ancien poste ?) : c'est sans doute une restauration qu'il faut
-    other_install: bool,
+    kind: Existing,
+}
+
+/// Ce que contient déjà le dossier de destination.
+#[derive(Clone, Copy, PartialEq)]
+enum Existing {
+    /// Sauvegarde faite par une autre installation de Windows (l'ancien poste ?) : c'est sans doute une restauration
+    /// qu'il faut
+    OtherInstall,
+    /// Sauvegarde d'un autre poste ou d'un autre utilisateur
+    OtherOwner,
+    /// Sa propre sauvegarde : mise à jour ; `mirror` : les fichiers supprimés du poste en seront retirés
+    Own { mirror: bool },
+    /// Des fichiers qui ne sont pas une sauvegarde WinBackup (ou une sauvegarde illisible)
+    Foreign,
 }
 
 struct App {
@@ -178,6 +203,7 @@ struct App {
     estimate: u64,
     /// Fenêtre « À propos » ouverte
     about: bool,
+    self_update: SelfUpdate,
     /// Fenêtre « Renommer la sauvegarde » ouverte
     rename: Option<RenameForm>,
     /// Consigne après l'ouverture d'une page interne de navigateur (adresse copiée, à coller)
@@ -390,6 +416,7 @@ impl App {
             stats: Vec::new(),
             estimate: 0,
             about: false,
+            self_update: SelfUpdate::Idle,
             shared: Arc::new(Shared::default()),
             rx,
             tx,
@@ -525,19 +552,27 @@ impl App {
         let ask_wifi = req.options.wifi;
         let (me, me_user) = (machine_name(), crate::util::user_name());
         let my_id = crate::util::machine_id();
+        // Dossier de destination déjà rempli : toujours confirmé, avec ce qu'il contient
+        let has_files = std::fs::read_dir(&req.dest).is_ok_and(|mut d| d.next().is_some());
         let overwrite = match crate::meta::read(&req.dest) {
             Some(Ok(b)) => {
                 // Même nom ou pas : une autre installation de Windows, c'est l'ancien poste (ou un autre)
                 let other_install = !b.machine_id.is_empty() && !my_id.is_empty() && b.machine_id != my_id;
                 let other_name = !b.machine.eq_ignore_ascii_case(&me) || !b.user.eq_ignore_ascii_case(&me_user);
+                let kind = if other_install {
+                    Existing::OtherInstall
+                } else if other_name {
+                    Existing::OtherOwner
+                } else {
+                    // Même règle que la sauvegarde : miroir pour la même installation et le même utilisateur
+                    Existing::Own { mirror: !b.machine_id.is_empty() && b.machine_id == my_id }
+                };
                 let date = b.date.replace('T', " ");
-                (other_install || other_name).then(|| Overwrite {
-                    who: format!("{} / {}", b.machine, b.user),
-                    date: date.get(..16).unwrap_or(&date).to_string(),
-                    other_install,
-                })
+                Some(Overwrite { who: format!("{} / {}", b.machine, b.user), date: date.get(..16).unwrap_or(&date).to_string(), kind })
             }
-            _ => None,
+            Some(Err(_)) => Some(Overwrite { who: String::new(), date: String::new(), kind: Existing::Foreign }),
+            None if has_files => Some(Overwrite { who: String::new(), date: String::new(), kind: Existing::Foreign }),
+            None => None,
         };
         self.pending_backup = Some(PendingBackup { req, passwords, ask_wifi, overwrite, overwrite_ack: false });
     }
@@ -658,6 +693,17 @@ impl App {
                     }
                 }
                 Msg::AppsChecked => self.apps_checking = false,
+                Msg::SelfUpdate(r) => {
+                    let current = env!("CARGO_PKG_VERSION");
+                    self.self_update = match r {
+                        None => SelfUpdate::Failed,
+                        Some((v, url)) if appver::compare(&v, current) == std::cmp::Ordering::Greater => {
+                            self.push_log(Level::Info, format!("WinBackup {v} est disponible (version actuelle {current}) : {url}"));
+                            SelfUpdate::Available { version: v, url }
+                        }
+                        Some((v, _)) => SelfUpdate::UpToDate(v),
+                    };
+                }
                 Msg::FoundPart(part) => {
                     self.found.extend(part);
                     ops::sort_found(&mut self.found);
@@ -1160,10 +1206,24 @@ impl App {
         }
     }
 
+    /// Dernière version de WinBackup, en arrière-plan (réseau lent ou absent : l'interface ne se fige pas).
+    fn check_self_update(&mut self, ctx: &egui::Context) {
+        if self.self_update == SelfUpdate::Checking {
+            return;
+        }
+        self.self_update = SelfUpdate::Checking;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::SelfUpdate(crate::official::latest_winbackup()));
+            ctx.request_repaint();
+        });
+    }
+
     fn ui_about(&mut self, ctx: &egui::Context) {
         let (dark, pal) = (self.dark, style::palette(self.dark));
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         let head = style::DialogHead { icon: style::icon::INFO, tone: style::ACCENT, title: "À propos de WinBackup", subtitle: &version };
+        let mut check_update = false;
         let modal = style::dialog(ctx, "about", dark, head, 400.0, |ui| {
             ui.horizontal(|ui| {
                 if let Some(logo) = &self.logo {
@@ -1190,8 +1250,41 @@ impl App {
             if ui.link(RichText::new("Code source et versions sur GitHub").color(style::ACCENT)).on_hover_text(url).clicked() {
                 open_web(ui.ctx(), url);
             }
+            ui.add_space(8.0);
+            // Mise à jour de WinBackup : rien n'est téléchargé ni remplacé, un lien mène à la nouvelle version
+            ui.horizontal_wrapped(|ui| match &self.self_update {
+                SelfUpdate::Checking => {
+                    ui.spinner();
+                    ui.label(RichText::new("Recherche d'une mise à jour…").color(pal.weak));
+                }
+                SelfUpdate::Idle => {
+                    if style::icon_button(ui, style::icon::UPDATE, "Rechercher une mise à jour").clicked() {
+                        check_update = true;
+                    }
+                }
+                SelfUpdate::UpToDate(v) => {
+                    ui.label(style::icon_text(style::icon::CHECK, 13.0).color(style::OK));
+                    ui.label(RichText::new(format!("WinBackup est à jour (dernière version : {v})")).color(style::OK));
+                    check_update = ui.small_button("Revérifier").clicked();
+                }
+                SelfUpdate::Available { version, url } => {
+                    ui.label(style::icon_text(style::icon::UPDATE, 13.0).color(style::WARN));
+                    ui.label(RichText::new(format!("Version {version} disponible")).color(style::WARN));
+                    if ui.link(RichText::new("Télécharger").strong()).on_hover_text(url.as_str()).clicked() {
+                        open_web(ui.ctx(), url);
+                    }
+                }
+                SelfUpdate::Failed => {
+                    ui.label(style::icon_text(style::icon::WARNING, 13.0).color(style::WARN));
+                    ui.label(RichText::new("Recherche impossible (hors ligne ?)").color(style::WARN));
+                    check_update = ui.small_button("Réessayer").clicked();
+                }
+            });
             style::dialog_buttons(ui, dark, |ui| style::plain_button(ui, "Fermer").clicked())
         });
+        if check_update {
+            self.check_self_update(ctx);
+        }
         if modal.inner || modal.should_close() {
             self.about = false;
         }
@@ -1200,48 +1293,62 @@ impl App {
     /// Confirmations avant une sauvegarde : mots de passe des navigateurs, puis Wi-Fi en clair.
     fn ui_confirm_backup(&mut self, ctx: &egui::Context) {
         let dark = self.dark;
-        // D'abord : la destination contient-elle la sauvegarde de quelqu'un d'autre ?
+        // D'abord : la destination est-elle déjà remplie (sauvegarde existante ou autres fichiers) ?
         if let Some(pb) = self.pending_backup.as_mut().filter(|pb| pb.overwrite.is_some()) {
-            let Some(Overwrite { who, date, other_install }) = &pb.overwrite else { return };
-            let (who, date, other_install) = (who.clone(), date.clone(), *other_install);
+            let Some(Overwrite { who, date, kind }) = &pb.overwrite else { return };
+            let (who, date, kind) = (who.clone(), date.clone(), *kind);
+            let other_install = kind == Existing::OtherInstall;
             let me = format!("{} / {}", machine_name(), crate::util::user_name());
             let dest = pb.req.dest.display().to_string();
-            let head = if other_install {
-                style::DialogHead {
-                    icon: style::icon::WARNING,
-                    tone: style::ERR,
-                    title: "Sauvegarde de l'ancien poste ?",
-                    subtitle: "Ce dossier a été sauvegardé depuis une autre installation de Windows",
+            let (icon, tone, title, subtitle) = match kind {
+                Existing::OtherInstall => {
+                    (style::icon::WARNING, style::ERR, "Sauvegarde de l'ancien poste ?", "Ce dossier a été sauvegardé depuis une autre installation de Windows")
                 }
-            } else {
-                style::DialogHead {
-                    icon: style::icon::WARNING,
-                    tone: style::ERR,
-                    title: "Sauvegarde existante",
-                    subtitle: "Ce dossier contient la sauvegarde d'un autre poste ou utilisateur",
+                Existing::OtherOwner => {
+                    (style::icon::WARNING, style::ERR, "Sauvegarde existante", "Ce dossier contient la sauvegarde d'un autre poste ou utilisateur")
                 }
+                Existing::Own { .. } => (style::icon::BACKUP, style::ACCENT, "Mettre à jour la sauvegarde", "Ce dossier contient déjà votre sauvegarde"),
+                Existing::Foreign => (style::icon::WARNING, style::WARN, "Dossier déjà rempli", "Ce dossier contient déjà des fichiers"),
             };
-            let text = if other_install {
-                format!(
+            let head = style::DialogHead { icon, tone, title, subtitle };
+            let text = match kind {
+                Existing::OtherInstall => format!(
                     "Il contient la sauvegarde de {who} du {date}, faite depuis un autre Windows que celui-ci : sans doute \
                      l'ancien poste. Sur le nouveau poste, c'est une restauration qu'il faut lancer. Sauvegarder ici \
                      remplacerait ses fichiers et ses profils de navigateurs par ceux de ce poste ({me})."
-                )
-            } else {
-                format!(
+                ),
+                Existing::OtherOwner => format!(
                     "Il contient la sauvegarde de {who} du {date}. Vos fichiers ({me}) y seront ajoutés et remplaceront \
                      les siens : les deux sauvegardes seront mélangées. Pour les garder séparées, choisissez un autre dossier."
-                )
+                ),
+                Existing::Own { mirror: true } => format!(
+                    "Votre sauvegarde du {date} sera mise à jour : les fichiers modifiés depuis seront recopiés, et les \
+                     fichiers supprimés de ce poste depuis seront retirés de la sauvegarde."
+                ),
+                Existing::Own { mirror: false } => format!(
+                    "Votre sauvegarde du {date} sera mise à jour : les fichiers modifiés depuis seront recopiés. Elle a été \
+                     faite par une version précédente de WinBackup : rien n'en sera retiré cette fois."
+                ),
+                Existing::Foreign => "Il contient des fichiers qui ne sont pas une sauvegarde WinBackup. La sauvegarde y sera \
+                     ajoutée : rien n'est supprimé, mais un fichier ou dossier de même nom (Documents, Desktop…) serait \
+                     complété ou remplacé. Choisissez de préférence un dossier vide."
+                    .to_string(),
             };
+            let confirm = match kind {
+                Existing::OtherInstall | Existing::OtherOwner => format!("Je confirme sauvegarder ce poste dans le dossier de {who}"),
+                Existing::Own { .. } => "Je confirme mettre à jour cette sauvegarde".to_string(),
+                Existing::Foreign => "Je confirme sauvegarder dans ce dossier déjà rempli".to_string(),
+            };
+            let notice_icon = if matches!(kind, Existing::Own { .. }) { style::icon::INFO } else { style::icon::WARNING };
             let ack = &mut pb.overwrite_ack;
             let modal = style::dialog(ctx, "confirm_overwrite", dark, head, 500.0, |ui| {
                 style::field_frame(ui, dark, egui::Margin::symmetric(12, 8), |ui| {
                     ui.add(egui::Label::new(RichText::new(&dest).monospace()).wrap());
                 });
                 ui.add_space(10.0);
-                style::notice(ui, dark, style::icon::WARNING, style::ERR, text);
+                style::notice(ui, dark, notice_icon, tone, text);
                 ui.add_space(6.0);
-                ui.checkbox(ack, format!("Je confirme sauvegarder ce poste dans le dossier de {who}"));
+                ui.checkbox(ack, confirm);
                 let allowed = *ack;
                 style::dialog_buttons(ui, dark, |ui| {
                     let (go, restore) = if other_install {
@@ -1265,11 +1372,16 @@ impl App {
                 self.push_log(Level::Info, format!("Sauvegarde annulée : restauration de {dest} proposée à la place"));
             } else if stop || modal.should_close() {
                 self.pending_backup = None;
-                self.push_log(Level::Warn, format!("Sauvegarde annulée : {dest} contient la sauvegarde de {who}"));
+                self.push_log(Level::Info, format!("Sauvegarde annulée ({dest} déjà rempli)"));
             } else if go {
                 pb.overwrite = None;
                 pb.req.other_install_ok = other_install;
-                self.push_log(Level::Warn, format!("Sauvegarde dans le dossier de {who} confirmée : {dest}"));
+                let (level, msg) = match kind {
+                    Existing::Own { .. } => (Level::Info, format!("Mise à jour de la sauvegarde confirmée : {dest}")),
+                    Existing::Foreign => (Level::Warn, format!("Sauvegarde dans un dossier déjà rempli confirmée : {dest}")),
+                    _ => (Level::Warn, format!("Sauvegarde dans le dossier de {who} confirmée : {dest}")),
+                };
+                self.push_log(level, msg);
             }
             return;
         }

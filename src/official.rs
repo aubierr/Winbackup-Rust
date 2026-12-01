@@ -57,6 +57,25 @@ pub fn latest(app: &str, inst: &Installed) -> Option<String> {
     v.starts_with(|c: char| c.is_ascii_digit()).then_some(v)
 }
 
+/// Page des versions de WinBackup.
+pub const WINBACKUP_RELEASES: &str = "https://github.com/aubierr/Winbackup-Rust/releases/latest";
+
+/// Dernière version publiée de WinBackup : (version, page de la release). Rien n'est téléchargé.
+pub fn latest_winbackup() -> Option<(String, String)> {
+    winbackup_release(&get_json("https://api.github.com/repos/aubierr/Winbackup-Rust/releases/latest")?)
+}
+
+/// Release GitHub (`releases/latest` : ni brouillon ni préversion) → (« 4.1.0 », page de la release).
+fn winbackup_release(j: &Value) -> Option<(String, String)> {
+    if j["draft"].as_bool() == Some(true) || j["prerelease"].as_bool() == Some(true) {
+        return None;
+    }
+    let v = j["tag_name"].as_str()?.trim_start_matches('v').to_string();
+    v.starts_with(|c: char| c.is_ascii_digit()).then_some(())?;
+    let url = j["html_url"].as_str().filter(|u| u.starts_with("https://github.com/")).unwrap_or(WINBACKUP_RELEASES);
+    Some((v, url.to_string()))
+}
+
 /// Thunderbird ne distingue pas l'ESR dans son nom : une version installée du numéro de l'ESR (ou avant) suit l'ESR.
 fn thunderbird(installed: &str, release: &str, esr: &str) -> String {
     if major(installed) <= major(esr) { esr } else { release }.to_string()
@@ -156,12 +175,22 @@ mod tests {
         assert_eq!(thunderbird("153.2.0", "161.0", "153.8.0esr"), "153.8.0esr");
         assert_eq!(thunderbird("160.0", "161.0", "153.8.0esr"), "161.0");
         assert!(is_tracked("Opera") && !is_tracked("Outlook"));
+
+        let r = json!({"tag_name": "v4.2.0", "draft": false, "prerelease": false,
+            "html_url": "https://github.com/aubierr/Winbackup-Rust/releases/tag/v4.2.0"});
+        assert_eq!(winbackup_release(&r), Some(("4.2.0".into(), "https://github.com/aubierr/Winbackup-Rust/releases/tag/v4.2.0".into())));
+        assert_eq!(winbackup_release(&json!({"tag_name": "v5.0.0-beta", "prerelease": true})), None);
+        // Adresse inattendue : page des versions par défaut
+        assert_eq!(winbackup_release(&json!({"tag_name": "4.1.1", "html_url": "https://ailleurs.example"})).unwrap().1, WINBACKUP_RELEASES);
     }
 
     /// Lecture seule, réseau : cargo test -- --ignored live_official --nocapture
     #[test]
     #[ignore]
     fn live_official() {
+        let w = latest_winbackup();
+        println!("WinBackup : {w:?}");
+        assert!(w.is_some(), "WinBackup");
         for (app, esr, v) in [("Firefox", false, "1.0"), ("Firefox", true, "1.0"), ("Thunderbird", false, "160.0")]
             .into_iter()
             .chain(["Chrome", "Edge", "Brave", "Vivaldi", "Opera"].map(|a| (a, false, "1.0")))

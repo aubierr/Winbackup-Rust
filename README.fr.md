@@ -115,7 +115,9 @@ vérification après copie, nombre de copies en parallèle, thème. Ils se modif
 ## Confidentialité
 
 WinBackup n'envoie aucune donnée ni télémétrie. Il ne se connecte qu'au dossier de sauvegarde choisi et, en lecture
-seule, aux sites officiels des éditeurs pour connaître la dernière version des navigateurs.
+seule, aux sites officiels des éditeurs pour connaître la dernière version des navigateurs. Le bouton **Rechercher une
+mise à jour** (fenêtre **À propos**) consulte la dernière version de WinBackup sur GitHub et propose un lien pour la
+télécharger : WinBackup ne se met jamais à jour tout seul.
 
 ## Signature du code
 
