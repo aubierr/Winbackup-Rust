@@ -43,7 +43,8 @@ jobs:
         shell: pwsh
         run: |
           $pfx = Join-Path $env:RUNNER_TEMP "sign.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_CERT_PFX))
+          # Espaces et retours à la ligne retirés (secret collé sur plusieurs lignes)
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String(($env:SIGN_CERT_PFX -replace '\s', '')))
           try {
             # Certificat public joint à la release (à importer sur les postes qui doivent faire confiance à l'exe)
             $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($pfx, $env:SIGN_CERT_PASSWORD)
