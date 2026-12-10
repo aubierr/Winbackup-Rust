@@ -802,6 +802,16 @@ pub enum Mode {
     Verify,
 }
 
+impl Mode {
+    /// Préfixe des lignes du journal détaillé : la vérification ne se confond pas avec la copie
+    fn trace_tag(self) -> &'static str {
+        match self {
+            Mode::Copy => "COPIE",
+            Mode::Verify => "VÉRIFICATION",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Task {
     pub label: String,
@@ -855,6 +865,8 @@ struct TaskState {
     missing: AtomicBool,
     mismatch_count: AtomicU64,
     online_only: AtomicU64,
+    /// Vérification : fichiers contrôlés (pour le journal détaillé)
+    checked: AtomicU64,
     errors: Mutex<Vec<String>>,
     mismatches: Mutex<Vec<String>>,
 }
@@ -920,6 +932,7 @@ pub fn run(tasks: &[Task], mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) 
                 missing: AtomicBool::new(false),
                 mismatch_count: AtomicU64::new(0),
                 online_only: AtomicU64::new(0),
+                checked: AtomicU64::new(0),
                 errors: Mutex::new(Vec::new()),
                 mismatches: Mutex::new(Vec::new()),
             })
@@ -928,8 +941,8 @@ pub fn run(tasks: &[Task], mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) 
 
     if crate::trace::enabled() {
         crate::trace!(
-            "=== {:?} : {} tâche(s), {} dossier(s) en parallèle, {} threads, {} nouvel(s) essai(s) espacés de {:?}, vérification du contenu : {} ===",
-            mode,
+            "=== {} : {} tâche(s), {} dossier(s) en parallèle, {} threads, {} nouvel(s) essai(s) espacés de {:?}, vérification du contenu : {} ===",
+            mode.trace_tag(),
             tasks.len(),
             opts.plan.parallel_sources,
             opts.plan.threads,
@@ -994,8 +1007,22 @@ pub fn run(tasks: &[Task], mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) 
 
     let cancelled = shared.cancelled();
     for s in &states {
+        if mode == Mode::Verify {
+            let checked = s.checked.load(Relaxed);
+            let mismatches = s.mismatch_count.load(Relaxed);
+            crate::trace!(
+                "BILAN VÉRIFICATION « {} » : contrôlés {}, conformes {}, écarts {}, en ligne uniquement {}, source absente {}",
+                s.label,
+                checked,
+                checked.saturating_sub(mismatches),
+                mismatches,
+                s.online_only.load(Relaxed),
+                s.missing.load(Relaxed)
+            );
+            continue;
+        }
         crate::trace!(
-            "BILAN « {} » : copiés {}, à jour {}, plus récents conservés {}, échecs {}, écarts {}, en ligne uniquement {}, source absente {}",
+            "BILAN COPIE « {} » : copiés {}, à jour {}, plus récents conservés {}, échecs {}, écarts {}, en ligne uniquement {}, source absente {}",
             s.label,
             s.copied.load(Relaxed),
             s.skipped.load(Relaxed),
@@ -1027,7 +1054,7 @@ pub fn run(tasks: &[Task], mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) 
 
 fn scan_task(task: &Task, st: &Arc<TaskState>, mode: Mode, tx: &std::sync::mpsc::SyncSender<Job>, shared: &Arc<Shared>) {
     shared.set_current(&task.label);
-    crate::trace!("DÉBUT « {} »", task.label);
+    crate::trace!("DÉBUT {} « {} »", mode.trace_tag(), task.label);
     if !task.src.exists() {
         crate::trace!("SOURCE INTROUVABLE « {} » : {}", task.label, task.src.display());
         st.missing.store(true, Relaxed);
@@ -1047,7 +1074,7 @@ fn scan_task(task: &Task, st: &Arc<TaskState>, mode: Mode, tx: &std::sync::mpsc:
         !shared.cancelled()
     });
     st.online_only.store(online_only, Relaxed);
-    crate::trace!("PARCOURS TERMINÉ « {} » : {} erreur(s) de parcours, {} en ligne uniquement", task.label, errors.len(), online_only);
+    crate::trace!("PARCOURS TERMINÉ {} « {} » : {} erreur(s) de parcours, {} en ligne uniquement", mode.trace_tag(), task.label, errors.len(), online_only);
     for e in errors {
         crate::trace!("ERREUR PARCOURS « {} » : {e}", task.label);
         st.push_error(e);
@@ -1062,6 +1089,7 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
     }
     match mode {
         Mode::Verify => {
+            st.checked.fetch_add(1, Relaxed);
             let state = dst_state(&job.dst, job.size, job.mtime);
             // Fichier plus récent conservé volontairement : pas un écart
             let kept = st.keep_newer && state == DstState::Newer;
@@ -1246,7 +1274,9 @@ mod tests {
         assert!(text.contains("COPIÉ en"), "{text}");
         assert!(text.contains(&format!("EXCLU (nom exclu : « desktop.ini ») {}", src.join("desktop.ini").display())), "{text}");
         assert!(text.contains(&format!("EXCLU (extension exclue : « .tmp ») {}", src.join("junk.tmp").display())), "{text}");
-        assert!(text.contains("ÉCART (Different)") && text.contains("BILAN « t »"), "{text}");
+        assert!(text.contains("ÉCART (Different)") && text.contains("BILAN COPIE « t » : copiés"), "{text}");
+        assert!(text.contains("DÉBUT VÉRIFICATION « t »") && text.contains("BILAN VÉRIFICATION « t » : contrôlés"), "{text}");
+        assert!(text.contains("=== COPIE : ") && text.contains("=== VÉRIFICATION : "), "{text}");
         assert!(!text.contains("DESTINATION DIFFÉRENTE APRÈS COPIE"), "{text}");
     }
 
