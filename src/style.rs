@@ -353,6 +353,55 @@ pub fn dialog_buttons<R>(ui: &mut Ui, dark: bool, add: impl FnOnce(&mut Ui) -> R
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
 }
 
+/// Champ numérique avec boutons − et + de part et d'autre. La valeur reste modifiable au clavier
+/// (clic dans le champ) ; les boutons sont grisés aux limites de la plage.
+pub fn stepper<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>) -> Response {
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let size = Vec2::splat(30.0);
+        let v = value.to_f64();
+        let minus = ui.add_enabled(v > lo, egui::Button::new(RichText::new("−").size(16.0)).min_size(size)).on_hover_text("Diminuer");
+        let mut field = ui.add_sized([48.0, 30.0], egui::DragValue::new(value).range(range).speed(0.05));
+        let plus = ui.add_enabled(v < hi, egui::Button::new(RichText::new("+").size(16.0)).min_size(size)).on_hover_text("Augmenter");
+        let step = if minus.clicked() {
+            -1.0
+        } else if plus.clicked() {
+            1.0
+        } else {
+            0.0
+        };
+        if step != 0.0 {
+            *value = T::from_f64((v + step).clamp(lo, hi));
+            field.mark_changed();
+        }
+        field | minus | plus
+    })
+    .inner
+}
+
+/// Largeur d'une colonne de libellés, mesurée sur les libellés eux-mêmes : avec `label_row`, un libellé long
+/// ne peut pas passer sous son champ (ce que faisait `egui::Grid`).
+pub fn label_width(ui: &Ui, labels: &[&str]) -> f32 {
+    labels
+        .iter()
+        .map(|l| egui::WidgetText::from(*l).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Body).size().x)
+        .fold(0.0, f32::max)
+        + 16.0
+}
+
+/// Ligne « libellé : champ », le libellé dans une colonne de largeur `width` (voir `label_width`).
+pub fn label_row<R>(ui: &mut Ui, width: f32, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(Vec2::new(width, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(label).wrap_mode(egui::TextWrapMode::Extend));
+        });
+        add(ui)
+    })
+    .inner
+}
+
 /// Bouton secondaire sans icône, même hauteur que les autres.
 pub fn plain_button(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(text).size(14.0)).min_size(Vec2::new(90.0, 36.0)))

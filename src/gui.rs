@@ -2280,17 +2280,16 @@ impl App {
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         let dark = self.dark;
         style::card(ui, dark, Some(style::icon::SYSTEM), "Performance", |ui| {
-            egui::Grid::new("perf").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-                ui.label("Dossiers copiés en parallèle (0 = auto)");
-                ui.add(egui::DragValue::new(&mut self.settings.parallel_sources).range(0..=8));
-                ui.end_row();
-                ui.label("Threads de copie (0 = auto)");
-                ui.add(egui::DragValue::new(&mut self.settings.copy_threads).range(0..=64));
-                ui.end_row();
-                ui.label("Nouvelles tentatives par fichier");
-                ui.add(egui::DragValue::new(&mut self.settings.max_retry_attempts).range(0..=10));
-                ui.end_row();
-            });
+            const PARALLEL: &str = "Dossiers copiés en parallèle (0 = auto)";
+            const THREADS: &str = "Threads de copie (0 = auto)";
+            const RETRIES: &str = "Nouvelles tentatives par fichier";
+            let w = style::label_width(ui, &[PARALLEL, THREADS, RETRIES]);
+            let st = &mut self.settings;
+            style::label_row(ui, w, PARALLEL, |ui| style::stepper(ui, &mut st.parallel_sources, 0..=8));
+            ui.add_space(4.0);
+            style::label_row(ui, w, THREADS, |ui| style::stepper(ui, &mut st.copy_threads, 0..=64));
+            ui.add_space(4.0);
+            style::label_row(ui, w, RETRIES, |ui| style::stepper(ui, &mut st.max_retry_attempts, 0..=10));
         });
         ui.add_space(10.0);
         style::card(ui, dark, Some(style::icon::FOLDER), "Destination par défaut", |ui| {
