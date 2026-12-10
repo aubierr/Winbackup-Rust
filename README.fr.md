@@ -32,146 +32,99 @@
 
 ## Comment ça marche
 
-1. **Sur l'ancien poste**, dans la session de l'utilisateur : lancer `winbackup.exe` (depuis une clé USB ou un partage
-   réseau), onglet **Sauvegarde**, vérifier ce qui est coché, cliquer sur **Sauvegarder**.
-2. **Sur le nouveau poste**, dans la session du même utilisateur : lancer l'exe, onglet **Restauration**. La sauvegarde
-   du poste est trouvée toute seule (sinon, la choisir dans la liste), cliquer sur **Restaurer**.
-3. **Lire le rapport** : il liste ce qui reste à faire à la main (application à mettre à jour, imprimante non
-   réinstallée…).
+1. **Ancien poste**, session de l'utilisateur : lancer `winbackup.exe`, onglet **Sauvegarde**, cliquer sur
+   **Sauvegarder**.
+2. **Nouveau poste**, même utilisateur : lancer l'exe, onglet **Restauration**. La sauvegarde est trouvée toute seule ;
+   cliquer sur **Restaurer**.
+3. **Lire le rapport** : il liste ce qui reste à faire à la main.
 
-La sauvegarde va dans `C:\Sauv_WinBackup\<poste>`, ou sur le partage réseau réglé dans l'onglet **Réglages**
-(`<partage>\Sauv_WinBackup\<poste>`). Tout est coché par défaut, sauf le Wi-Fi et les lecteurs réseau. Rien ne se lance
-sans clic sur le bouton, et aucun choix n'est mémorisé d'une fois sur l'autre.
+La sauvegarde va dans `C:\Sauv_WinBackup\<poste>`, ou sur le partage réseau réglé dans **Réglages**. Tout est coché par
+défaut, sauf le Wi-Fi et les lecteurs réseau.
 
-Astuce : `winbackup.exe --onglet restauration` ouvre directement l'onglet Restauration (pratique en raccourci sur le
-nouveau poste) ; `--onglet reglages` fonctionne aussi.
-
-Sans interface graphique (pilote graphique absent ou défectueux, l'interface ne s'ouvre pas) :
-`winbackup.exe --sauvegarder` sauvegarde le poste dans une fenêtre console, avec les mêmes choix par défaut, vers la
-destination habituelle ou celle donnée après l'option (`winbackup.exe --sauvegarder E:\Sauvegarde`). Les confirmations
-(dossier déjà rempli, mots de passe des navigateurs, Wi-Fi) y sont posées. Si l'interface ne s'ouvre pas, WinBackup le
-propose aussi de lui-même.
-
-Problème de copie à comprendre : Réglages > **Journal détaillé**, ou l'option `--journal-detaille` (combinable avec
-`--sauvegarder`). Chaque fichier traité, chaque exclusion, chaque tentative et chaque erreur (avec son code Windows) est
-écrit dans `winbackup_detail_….log`, à côté de `winbackup.exe` (sinon dans `%LOCALAPPDATA%\WinBackup\Journaux`), et
-copié à côté du rapport.
-
-Configuration requise : Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'à réinstaller les imprimantes
-IP.
-
-## Aperçu
+Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'aux imprimantes IP.
 
 | Restauration | Réglages |
 |---|---|
-| <img src="assets/screenshots/restauration.png" alt="Onglet Restauration : sauvegarde trouvée, versions des applications comparées à l'ancien poste"> | <img src="assets/screenshots/reglages.png" alt="Onglet Réglages : performance et destination par défaut"> |
-| La sauvegarde du poste est trouvée toute seule ; les versions des applications sont comparées à l'ancien poste. | Partage réseau, dossier local et vérification, enregistrés à côté de l'exe. |
+| <img src="assets/screenshots/restauration.png" alt="Onglet Restauration : sauvegarde trouvée, versions des applications comparées"> | <img src="assets/screenshots/reglages.png" alt="Onglet Réglages : performance, destination par défaut, journal détaillé"> |
+
+## Nouveautés de la 4.x
+
+- **4.4** — **Journal détaillé** pour comprendre un problème de copie : chaque fichier, exclusion et erreur (avec son
+  code Windows).
+- **4.3** — **Sauvegarde sans interface** (`--sauvegarder`) quand la fenêtre ne s'ouvre pas.
+- **4.2** — Confirmation avant d'écrire dans un dossier déjà rempli ; bouton **Rechercher une mise à jour**.
+- **4.1** — Exe signé ; sauvegarde lancée par erreur sur le nouveau poste bloquée ; bouton **Renommer…** pour un poste
+  ou un utilisateur renommé.
+
+Le détail est dans les [notes de version](https://github.com/aubierr/Winbackup-Rust/releases).
 
 ## Ce qui est repris
 
-| Élément | Effet sur le nouveau poste |
+| Élément | Sur le nouveau poste |
 |---|---|
-| **Dossiers** : Bureau, Documents, Images, Musique, Vidéos, Téléchargements, Favoris, dossiers publics, dossiers ajoutés | Remis dans les dossiers du nouveau poste, même s'ils sont redirigés vers OneDrive ou si le nom d'utilisateur a changé |
-| **Chrome, Edge, Brave, Vivaldi, Opera** | Favoris, historique, extensions, onglets et réglages retrouvés (sans les caches) |
-| **Firefox, Thunderbird** | Profils complets, mots de passe compris ; le bon profil s'ouvre par défaut |
-| **Outlook** | Signatures et réglages ; le compte se reconfigure à l'ouverture (les `.pst` sont dans Documents) |
+| **Dossiers** (Bureau, Documents, Images…, dossiers publics et ajoutés) | Remis à leur place, même redirigés vers OneDrive ou si le nom d'utilisateur a changé |
+| **Chrome, Edge, Brave, Vivaldi, Opera** | Favoris, historique, extensions, onglets, réglages |
+| **Firefox, Thunderbird** | Profils complets, mots de passe compris |
+| **Outlook** | Signatures et réglages (les `.pst` sont dans Documents) |
 | **Bureau** | Fond d'écran, position des icônes, résolution |
-| **Épinglés** | Barre des tâches (dans l'ordre) et menu Démarrer de Windows 11, si le programme est installé |
-| **Imprimantes** | Imprimantes partagées reconnectées, imprimantes IP recréées avec leur pilote, imprimante par défaut |
-| **Wi-Fi** *(à cocher)* | Réseaux et mots de passe réimportés |
-| **Lecteurs réseau** *(à cocher)* | Lettres reconnectées |
-| **Programmes** | Liste des programmes de l'ancien poste, pour référence : rien n'est installé |
+| **Épinglés** | Barre des tâches et menu Démarrer de Windows 11 |
+| **Imprimantes** | Partagées reconnectées, IP recréées avec leur pilote, imprimante par défaut |
+| **Wi-Fi, lecteurs réseau** *(à cocher)* | Réseaux et mots de passe, lettres de lecteurs |
+| **Programmes** | Liste pour mémoire : rien n'est installé ; les versions sont comparées, avec un lien de mise à jour |
 
-**Pas repris** : les mots de passe et cookies des navigateurs Chrome, Edge, Brave, Vivaldi et Opera. Ils sont chiffrés
-avec le compte Windows de l'ancien poste. Avant la sauvegarde, WinBackup propose un lien vers la page d'export de chaque
-navigateur ; sinon, activer la synchronisation du navigateur.
+**Non repris** : mots de passe et cookies de Chrome, Edge, Brave, Vivaldi et Opera (chiffrés avec le compte Windows de
+l'ancien poste). WinBackup propose un lien vers la page d'export de chaque navigateur ; sinon, activer la
+synchronisation.
 
-## Ce que fait l'application
+## Garanties
 
-### À la sauvegarde (ancien poste)
+- **Rien n'est supprimé à la restauration** : un fichier modifié sur le nouveau poste est conservé, les fichiers de
+  configuration remplacés sont gardés à côté (`.avant_winbackup`).
+- **Chaque copie est vérifiée** ; une copie interrompue ne laisse jamais de fichier à moitié écrit.
+- **Sauvegarde incrémentale** : seuls les fichiers modifiés sont recopiés, un remplacement étalé sur plusieurs jours
+  reste dans un seul dossier.
+- **Erreurs de manipulation bloquées** : sauvegarde lancée sur le nouveau poste, sauvegarde dans le dossier d'un autre
+  poste, restauration d'un autre utilisateur… demandent une confirmation.
+- Navigateurs et Outlook sont fermés proprement avant la copie.
 
-- Les navigateurs et Outlook sont **fermés** proprement avant la copie (arrêt forcé au bout de 6 s seulement).
-- Seuls les fichiers **modifiés** depuis la dernière sauvegarde sont recopiés : un remplacement étalé sur plusieurs
-  jours reste dans un seul dossier.
-- Les fichiers **supprimés du poste** depuis la sauvegarde précédente sont retirés de la sauvegarde (miroir), mais
-  seulement si c'est bien le même Windows et le même utilisateur qui l'avaient faite.
-- Chaque copie est **vérifiée**, et un rapport (`backup_report.txt`) est écrit dans la sauvegarde.
-- Les versions des applications sont relevées et comparées à la dernière version publiée par l'éditeur ; un lien
-  **Mettre à jour** est proposé pour celles en retard.
+Limites : fichiers OneDrive « en ligne uniquement » non copiés, fichiers verrouillés par une application restée ouverte
+signalés, réglages protégés de Chromium parfois réinitialisés (la synchronisation les ramène). Ne restaurer que des
+sauvegardes de confiance.
 
-### À la restauration (nouveau poste)
+## Options de lancement
 
-- **Rien n'est supprimé** sur le nouveau poste. Un fichier modifié sur ce poste après la sauvegarde est conservé ; les
-  fichiers de configuration remplacés sont gardés à côté (`.avant_winbackup`).
-- Les applications sont fermées avant la copie, puis l'explorateur redémarre si les épinglés sont restaurés (la barre
-  des tâches clignote quelques secondes).
-- Les versions sont comparées à celles de l'ancien poste : une application absente ou plus ancienne est signalée, avec
-  un lien pour l'installer ou la mettre à jour.
-- Un rapport (`restore_report_<poste>.txt`) liste ce qui n'a pas pu être fait.
+| Option | Effet |
+|---|---|
+| `--onglet restauration` / `--onglet reglages` | Ouvre directement cet onglet (pratique en raccourci sur le nouveau poste) |
+| `--sauvegarder [destination]` | Sauvegarde dans une console, sans interface graphique, avec les choix par défaut |
+| `--journal-detaille` | Écrit `winbackup_detail_….log` à côté de l'exe (et du rapport) ; combinable avec `--sauvegarder` |
 
-### Garde-fous
+Les réglages sont dans `winbackup.json`, **à côté de l'exe** : ils voyagent avec la clé USB.
 
-- **Sauvegarde lancée par erreur sur le nouveau poste** : WinBackup reconnaît que le dossier a été sauvegardé par une
-  autre installation de Windows, même si les deux postes portent le même nom. La sauvegarde est bloquée et un bouton
-  **Restaurer plutôt** est proposé. Pour sauvegarder quand même, il faut cocher une confirmation, et rien n'est alors
-  supprimé.
-- **Sauvegarde dans le dossier d'un autre poste ou d'un autre utilisateur** : confirmation à cocher.
-- **Restauration d'une sauvegarde d'un autre poste et d'un autre utilisateur** : confirmation à cocher.
-- **Poste ou utilisateur renommé** (POSTE3/p3 devient POSTE5/p5) : bouton **Renommer…** dans l'onglet Restauration.
-  La sauvegarde est alors retrouvée automatiquement sur le nouveau poste.
-- Une copie interrompue ne laisse jamais un fichier à moitié écrit : l'ancienne version reste en place.
+## Confidentialité et signature
 
-## Limites
+WinBackup n'envoie aucune donnée et ne se met jamais à jour tout seul. Il ne consulte que les sites officiels des
+éditeurs (dernières versions) et GitHub (bouton **Rechercher une mise à jour**).
 
-- **Mots de passe et cookies Chromium** : non transférables (voir plus haut).
-- **Favoris Chromium récents** : parfois chiffrés pour le poste ; WinBackup le signale (export HTML ou synchronisation à
-  faire avant).
-- **Réglages protégés Chromium** : sur un autre poste, le navigateur peut réinitialiser certains réglages et extensions ;
-  la synchronisation les remet.
-- **Application restée ouverte** : ses fichiers verrouillés sont signalés comme non copiés.
-- **Fichiers OneDrive « en ligne uniquement »** : non copiés (ils sont déjà dans le cloud).
-- Les fichiers restaurés ne sont pas analysés : ne restaurer que des sauvegardes de confiance.
-
-## Réglages
-
-Les réglages sont dans `winbackup.json`, **à côté de l'exe** (ils suivent la clé USB) : partage réseau, dossier local,
-vérification après copie, nombre de copies en parallèle, thème. Ils se modifient dans l'onglet **Réglages**.
-
-## Confidentialité
-
-WinBackup n'envoie aucune donnée ni télémétrie. Il ne se connecte qu'au dossier de sauvegarde choisi et, en lecture
-seule, aux sites officiels des éditeurs pour connaître la dernière version des navigateurs. Le bouton **Rechercher une
-mise à jour** (fenêtre **À propos**) consulte la dernière version de WinBackup sur GitHub et propose un lien pour la
-télécharger : WinBackup ne se met jamais à jour tout seul.
-
-## Signature du code
-
-`winbackup.exe` est signé avec un **certificat auto-signé** de l'auteur. Ce certificat n'est pas délivré par une
-autorité : SmartScreen et les antivirus ne lui font pas confiance d'office. Il prouve en revanche que l'exe a été
-compilé par la CI de ce dépôt et n'a pas été modifié.
-
-- **Vérifier** : clic droit sur l'exe > Propriétés > Signatures numériques. L'empreinte du certificat est dans les
-  notes de version ; le certificat public y est joint (`winbackup.cer`).
-- **En entreprise** (EDR, AppLocker) : importer `winbackup.cer` dans les magasins **Éditeurs approuvés** et
-  **Autorités de certification racines de confiance** (GPO ou Intune), ou autoriser l'éditeur dans l'EDR.
+`winbackup.exe` est signé avec un **certificat auto-signé** : SmartScreen et les antivirus ne lui font pas confiance par
+défaut, mais la signature prouve que l'exe vient de la CI de ce dépôt. En entreprise (EDR, AppLocker), importer
+`winbackup.cer` (joint à chaque release) dans les magasins **Éditeurs approuvés** et **Autorités de certification
+racines de confiance**, ou autoriser l'éditeur dans l'EDR.
 
 ## Développement
 
-Écrit en Rust, interface [egui](https://github.com/emilk/egui). Prérequis : [Rust](https://rustup.rs) et Visual Studio
-Build Tools (C++).
+Rust, interface [egui](https://github.com/emilk/egui). Prérequis : [Rust](https://rustup.rs) et Visual Studio Build
+Tools (C++).
 
 ```
 cargo test
 cargo build --release      # → target\release\winbackup.exe
 ```
 
-Les tests font de vraies sauvegardes et restaurations sur de fausses données. Pour publier une version : mettre à jour
-`version` dans `Cargo.toml`, puis pousser le tag (`git tag v4.4.0`, `git push origin v4.4.0`). La CI crée la release
-et signe l'exe si les secrets `SIGN_CERT_PFX` et `SIGN_CERT_PASSWORD` sont configurés (certificat créé avec
-[`scripts/new-signing-cert.ps1`](scripts/new-signing-cert.ps1)).
-
-Les versions 4.x gardent le même format de sauvegarde : une sauvegarde faite en 4.y se restaure avec toute 4.y plus
-récente.
+Publier : changer `version` dans `Cargo.toml`, puis pousser le tag (`git tag v4.4.0`, `git push origin v4.4.0`). La CI
+crée la release et signe l'exe si les secrets `SIGN_CERT_PFX` et `SIGN_CERT_PASSWORD` sont définis
+([`scripts/new-signing-cert.ps1`](scripts/new-signing-cert.ps1)). Toutes les versions 4.x gardent le même format de
+sauvegarde.
 
 ## Licence
 
