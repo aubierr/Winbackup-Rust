@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod appver;
+mod cli;
 mod config;
 mod copy;
 mod desktop;
@@ -60,5 +61,9 @@ fn install_crash_report() {
 
 fn main() {
     install_crash_report();
+    // Sans interface graphique (poste sans pilote graphique) : `--sauvegarder [destination]`
+    if let Some(dest) = cli::backup_requested(std::env::args().skip(1)) {
+        std::process::exit(cli::run_backup(dest));
+    }
     gui::run();
 }

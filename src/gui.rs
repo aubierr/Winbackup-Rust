@@ -266,14 +266,19 @@ pub fn run() {
         }),
     );
     if let Err(e) = res {
-        // Pas d'OpenGL (très vieux poste, pilote graphique absent)
-        rfd::MessageDialog::new()
+        // Pas d'OpenGL (très vieux poste, pilote graphique absent ou défectueux) : sauvegarde possible en mode console
+        let answer = rfd::MessageDialog::new()
             .set_title("WinBackup")
             .set_description(format!(
-                "Impossible d'ouvrir l'interface graphique ({e}).\n\nInstallez le pilote de la carte graphique (OpenGL 2 ou plus) puis relancez WinBackup."
+                "Impossible d'ouvrir l'interface graphique ({e}).\n\nInstallez le pilote de la carte graphique (OpenGL 2 ou plus) \
+                 puis relancez WinBackup.\n\nLancer quand même une sauvegarde de ce poste, sans interface graphique ?"
             ))
             .set_level(rfd::MessageLevel::Error)
+            .set_buttons(rfd::MessageButtons::YesNo)
             .show();
+        if answer == rfd::MessageDialogResult::Yes {
+            std::process::exit(crate::cli::run_backup(None));
+        }
     }
 }
 
