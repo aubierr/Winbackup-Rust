@@ -46,6 +46,12 @@ sans clic sur le bouton, et aucun choix n'est mémorisé d'une fois sur l'autre.
 Astuce : `winbackup.exe --onglet restauration` ouvre directement l'onglet Restauration (pratique en raccourci sur le
 nouveau poste) ; `--onglet reglages` fonctionne aussi.
 
+Sans interface graphique (pilote graphique absent ou défectueux, l'interface ne s'ouvre pas) :
+`winbackup.exe --sauvegarder` sauvegarde le poste dans une fenêtre console, avec les mêmes choix par défaut, vers la
+destination habituelle ou celle donnée après l'option (`winbackup.exe --sauvegarder E:\Sauvegarde`). Les confirmations
+(dossier déjà rempli, mots de passe des navigateurs, Wi-Fi) y sont posées. Si l'interface ne s'ouvre pas, WinBackup le
+propose aussi de lui-même.
+
 Configuration requise : Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'à réinstaller les imprimantes
 IP.
 

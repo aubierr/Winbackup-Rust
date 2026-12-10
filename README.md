@@ -47,6 +47,11 @@ without clicking the button, and no selection is remembered between runs.
 Tip: `winbackup.exe --onglet restauration` opens the Restore tab directly (handy as a shortcut on the new computer);
 `--onglet reglages` opens Settings.
 
+No graphical interface (missing or broken graphics driver, the window does not open): `winbackup.exe --sauvegarder`
+backs up the computer in a console window, with the same defaults, to the usual destination or to the one given after
+the option (`winbackup.exe --sauvegarder E:\Backup`). Confirmations (folder already filled, browser passwords, Wi-Fi)
+are asked there. When the interface cannot open, WinBackup also offers it on its own.
+
 Requirements: 64-bit Windows 10 or 11. Administrator rights are only needed to reinstall IP printers.
 
 ## Screenshots
