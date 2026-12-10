@@ -34,141 +34,96 @@
 
 ## How it works
 
-1. **On the old computer**, signed in as the user: run `winbackup.exe` (from a USB stick or a network share), open the
-   **Sauvegarde** (Backup) tab, check the selection, click **Sauvegarder** (Back up).
-2. **On the new computer**, signed in as the same user: run the exe, open the **Restauration** (Restore) tab. The
-   computer's backup is found automatically (otherwise pick it from the list); click **Restaurer** (Restore).
-3. **Read the report**: it lists what is left to do by hand (an application to update, a printer not reinstalled…).
+1. **Old computer**, signed in as the user: run `winbackup.exe`, open the **Sauvegarde** (Backup) tab, click
+   **Sauvegarder** (Back up).
+2. **New computer**, same user: run the exe, open the **Restauration** (Restore) tab. The backup is found
+   automatically; click **Restaurer** (Restore).
+3. **Read the report**: it lists what is left to do by hand.
 
-The backup goes to `C:\Sauv_WinBackup\<computer>`, or to the network share set in the **Réglages** (Settings) tab
-(`<share>\Sauv_WinBackup\<computer>`). Everything is checked by default, except Wi-Fi and network drives. Nothing starts
-without clicking the button, and no selection is remembered between runs.
+The backup goes to `C:\Sauv_WinBackup\<computer>`, or to the network share set in **Réglages** (Settings). Everything is
+checked by default, except Wi-Fi and network drives.
 
-Tip: `winbackup.exe --onglet restauration` opens the Restore tab directly (handy as a shortcut on the new computer);
-`--onglet reglages` opens Settings.
-
-No graphical interface (missing or broken graphics driver, the window does not open): `winbackup.exe --sauvegarder`
-backs up the computer in a console window, with the same defaults, to the usual destination or to the one given after
-the option (`winbackup.exe --sauvegarder E:\Backup`). Confirmations (folder already filled, browser passwords, Wi-Fi)
-are asked there. When the interface cannot open, WinBackup also offers it on its own.
-
-To investigate copy problems: Settings > **Journal détaillé**, or the `--journal-detaille` option (can be combined with
-`--sauvegarder`). Every file processed, exclusion, attempt and error (with its Windows error code) is written to
-`winbackup_detail_….log`, next to `winbackup.exe` (or else in `%LOCALAPPDATA%\WinBackup\Journaux`), and copied next
-to the report.
-
-Requirements: 64-bit Windows 10 or 11. Administrator rights are only needed to reinstall IP printers.
-
-## Screenshots
+64-bit Windows 10 or 11. Administrator rights are only needed for IP printers.
 
 | Restore (Restauration) | Settings (Réglages) |
 |---|---|
-| <img src="assets/screenshots/restauration.png" alt="Restore tab: backup found, application versions compared with the old computer"> | <img src="assets/screenshots/reglages.png" alt="Settings tab: performance and default destination"> |
-| The computer's backup is found automatically; application versions are compared with the old computer. | Network share, local folder and verification, saved next to the exe. |
+| <img src="assets/screenshots/restauration.png" alt="Restore tab: backup found, application versions compared"> | <img src="assets/screenshots/reglages.png" alt="Settings tab: performance, default destination, detailed log"> |
+
+## What's new in 4.x
+
+- **4.4** — **Detailed log** to investigate copy problems: every file, exclusion and error (with its Windows error
+  code).
+- **4.3** — **Backup without a graphical interface** (`--sauvegarder`) when the window does not open.
+- **4.2** — Confirmation before writing into a folder that is already filled; **Check for updates** button.
+- **4.1** — Signed exe; a backup started by mistake on the new computer is blocked; **Renommer…** (Rename) button for
+  a renamed computer or user.
+
+Details are in the [release notes](https://github.com/aubierr/Winbackup-Rust/releases).
 
 ## What is carried over
 
-| Item | Result on the new computer |
+| Item | On the new computer |
 |---|---|
-| **Folders**: Desktop, Documents, Pictures, Music, Videos, Downloads, Favorites, public folders, added folders | Put back in the new computer's folders, even when redirected to OneDrive or when the user name changed |
-| **Chrome, Edge, Brave, Vivaldi, Opera** | Bookmarks, history, extensions, tabs and settings (caches left out) |
-| **Firefox, Thunderbird** | Full profiles, passwords included; the right profile opens by default |
-| **Outlook** | Signatures and settings; the account reconfigures itself on first start (`.pst` files are in Documents) |
+| **Folders** (Desktop, Documents, Pictures…, public and added folders) | Put back in place, even when redirected to OneDrive or when the user name changed |
+| **Chrome, Edge, Brave, Vivaldi, Opera** | Bookmarks, history, extensions, tabs, settings |
+| **Firefox, Thunderbird** | Full profiles, passwords included |
+| **Outlook** | Signatures and settings (`.pst` files are in Documents) |
 | **Desktop** | Wallpaper, icon positions, resolution |
-| **Pinned items** | Taskbar (in order) and Windows 11 Start menu, when the program is installed |
-| **Printers** | Shared printers reconnected, IP printers recreated with their driver, default printer |
-| **Wi-Fi** *(opt-in)* | Networks and passwords re-imported |
-| **Network drives** *(opt-in)* | Drive letters reconnected |
-| **Programs** | List of the old computer's programs, for reference: nothing is installed |
+| **Pinned items** | Taskbar and Windows 11 Start menu |
+| **Printers** | Shared ones reconnected, IP ones recreated with their driver, default printer |
+| **Wi-Fi, network drives** *(opt-in)* | Networks and passwords, drive letters |
+| **Programs** | List for reference: nothing is installed; versions are compared, with an update link |
 
-**Not carried over**: passwords and cookies of Chrome, Edge, Brave, Vivaldi and Opera. They are encrypted with the old
-computer's Windows account. Before backing up, WinBackup offers a link to each browser's export page; otherwise, turn
-on the browser's sync.
+**Not carried over**: passwords and cookies of Chrome, Edge, Brave, Vivaldi and Opera (encrypted with the old
+computer's Windows account). WinBackup offers a link to each browser's export page; otherwise, turn on sync.
 
-## What the application does
+## Guarantees
 
-### When backing up (old computer)
+- **Nothing is deleted when restoring**: a file changed on the new computer is kept, replaced configuration files are
+  kept alongside (`.avant_winbackup`).
+- **Every copy is verified**; an interrupted copy never leaves a half-written file.
+- **Incremental backup**: only changed files are copied again, so a replacement spread over several days stays in one
+  folder.
+- **Mistakes are blocked**: backing up on the new computer, into another computer's folder, or restoring another
+  user's backup requires a confirmation.
+- Browsers and Outlook are closed cleanly before copying.
 
-- Browsers and Outlook are **closed** cleanly before copying (forced only after 6 s).
-- Only files **changed** since the last backup are copied again: a replacement spread over several days stays in a
-  single folder.
-- Files **deleted from the computer** since the previous backup are removed from the backup (mirror), but only when the
-  same Windows installation and the same user made it.
-- Every copy is **verified**, and a report (`backup_report.txt`) is written in the backup.
-- Application versions are recorded and compared with the vendor's latest release; an update link is offered for
-  outdated ones.
+Limitations: OneDrive online-only files are not copied, files locked by an application left open are reported,
+Chromium protected settings may be reset (sync brings them back). Only restore backups you trust.
 
-### When restoring (new computer)
+## Command-line options
 
-- **Nothing is deleted** on the new computer. A file changed on this computer after the backup is kept; replaced
-  configuration files are kept alongside (`.avant_winbackup`).
-- Applications are closed before copying, then Explorer restarts if pinned items are restored (the taskbar flickers for
-  a few seconds).
-- Versions are compared with the old computer: a missing or older application is reported, with a link to install or
-  update it.
-- A report (`restore_report_<computer>.txt`) lists anything that could not be done.
+| Option | Effect |
+|---|---|
+| `--onglet restauration` / `--onglet reglages` | Opens that tab directly (handy as a shortcut on the new computer) |
+| `--sauvegarder [destination]` | Backs up in a console window, without the graphical interface, with the default choices |
+| `--journal-detaille` | Writes `winbackup_detail_….log` next to the exe (and the report); works with `--sauvegarder` |
 
-### Safeguards
+Settings live in `winbackup.json`, **next to the exe**: they travel with the USB stick.
 
-- **Backup started by mistake on the new computer**: WinBackup recognizes that the folder was backed up by another
-  Windows installation, even when both computers have the same name. The backup is blocked and a **Restaurer plutôt**
-  (Restore instead) button is offered. Backing up anyway requires ticking a confirmation, and then nothing is deleted.
-- **Backing up into another computer's or user's folder**: a confirmation must be ticked.
-- **Restoring a backup from another computer and another user**: a confirmation must be ticked.
-- **Computer or user renamed** (POSTE3/p3 becomes POSTE5/p5): **Renommer…** (Rename) button in the Restore tab. The
-  backup is then found automatically on the new computer.
-- An interrupted copy never leaves a half-written file: the previous version stays in place.
+## Privacy and signing
 
-## Limitations
+WinBackup sends no data and never updates itself. It only contacts vendors' official sites (latest versions) and GitHub
+(**Rechercher une mise à jour** / Check for updates button).
 
-- **Chromium passwords and cookies**: not transferable (see above).
-- **Recent Chromium bookmarks**: sometimes encrypted for the computer; WinBackup reports it (HTML export or sync needed
-  beforehand).
-- **Chromium protected settings**: on another computer, the browser may reset some settings and extensions; sync brings
-  them back.
-- **Application left open**: its locked files are reported as not copied.
-- **OneDrive online-only files**: not copied (they are already in the cloud).
-- Restored files are not scanned: only restore backups you trust.
-
-## Settings
-
-Settings live in `winbackup.json`, **next to the exe** (they travel with the USB stick): network share, local folder,
-verification after copy, parallel copies, theme. They are changed in the **Réglages** (Settings) tab.
-
-## Privacy
-
-WinBackup sends no data and no telemetry. It only connects to the chosen backup folder and, read-only, to vendors'
-official sites to check the latest browser versions. The **Rechercher une mise à jour** (Check for updates) button in
-the **À propos** (About) window checks the latest WinBackup release on GitHub and offers a download link: WinBackup
-never updates itself.
-
-## Code signing
-
-`winbackup.exe` is signed with the author's **self-signed certificate**. It is not issued by a certificate authority:
-SmartScreen and antivirus software do not trust it by default. It does prove that the exe was built by this repository's
-CI and has not been modified.
-
-- **Check it**: right-click the exe > Properties > Digital Signatures. The certificate thumbprint is in the release
-  notes, and the public certificate is attached to each release (`winbackup.cer`).
-- **In a company** (EDR, AppLocker): import `winbackup.cer` into the **Trusted Publishers** and **Trusted Root
-  Certification Authorities** stores (GPO or Intune), or allow the publisher in the EDR.
+`winbackup.exe` is signed with a **self-signed certificate**: SmartScreen and antivirus software do not trust it by
+default, but the signature proves the exe comes from this repository's CI. In a company (EDR, AppLocker), import
+`winbackup.cer` (attached to each release) into the **Trusted Publishers** and **Trusted Root Certification
+Authorities** stores, or allow the publisher in the EDR.
 
 ## Development
 
-Written in Rust, [egui](https://github.com/emilk/egui) interface. Requirements: [Rust](https://rustup.rs) and Visual
-Studio Build Tools (C++).
+Rust, [egui](https://github.com/emilk/egui) interface. Requirements: [Rust](https://rustup.rs) and Visual Studio Build
+Tools (C++).
 
 ```
 cargo test
 cargo build --release      # → target\release\winbackup.exe
 ```
 
-Tests run real backups and restores on fake data. To publish a release: update `version` in `Cargo.toml`, then push the
-tag (`git tag v4.4.0`, `git push origin v4.4.0`). CI creates the release and signs the exe when the `SIGN_CERT_PFX` and
-`SIGN_CERT_PASSWORD` secrets are set (certificate created with
-[`scripts/new-signing-cert.ps1`](scripts/new-signing-cert.ps1)).
-
-4.x releases keep the same backup format: a backup made with 4.y restores with any later 4.y.
+To release: update `version` in `Cargo.toml`, then push the tag (`git tag v4.4.0`, `git push origin v4.4.0`). CI
+creates the release and signs the exe when the `SIGN_CERT_PFX` and `SIGN_CERT_PASSWORD` secrets are set
+([`scripts/new-signing-cert.ps1`](scripts/new-signing-cert.ps1)). All 4.x releases keep the same backup format.
 
 ## License
 
