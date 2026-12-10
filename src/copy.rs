@@ -167,6 +167,42 @@ impl Filter {
     fn skip_file(&self, name: &str, attrs: u32) -> bool {
         attrs & ATTR_HS != 0 || self.names.iter().any(|n| n.eq_ignore_ascii_case(name)) || self.exts.iter().any(|e| ends_with_ignore_case(name, e))
     }
+
+    /// Règle qui exclut ce dossier (journal détaillé ; mêmes tests que `skip_dir`, dans le même ordre).
+    fn dir_rule(&self, name: &str, depth: usize) -> String {
+        let listed = |list: &[String]| list.iter().find(|d| d.eq_ignore_ascii_case(name)).cloned();
+        if let Some(d) = listed(&self.dirs) {
+            return format!("dossier exclu partout : « {d} »");
+        }
+        if depth == 0 {
+            if let Some(d) = listed(&self.root_dirs) {
+                return format!("dossier exclu à la racine : « {d} »");
+            }
+            if self.component_ids && is_component_id(name) {
+                return "composant de navigateur (identifiant de 32 lettres) à la racine".into();
+            }
+        }
+        "ancien dossier système du profil Public (Ma musique, Mes images, Mes vidéos)".into()
+    }
+
+    /// Règle qui exclut ce fichier (journal détaillé ; mêmes tests que `skip_file`, dans le même ordre).
+    fn file_rule(&self, name: &str, attrs: u32) -> String {
+        if attrs & ATTR_HS != 0 {
+            let what = match (attrs & FILE_ATTRIBUTE_HIDDEN != 0, attrs & FILE_ATTRIBUTE_SYSTEM != 0) {
+                (true, true) => "caché et système",
+                (true, false) => "caché",
+                _ => "système",
+            };
+            return format!("attribut {what}");
+        }
+        if let Some(n) = self.names.iter().find(|n| n.eq_ignore_ascii_case(name)) {
+            return format!("nom exclu : « {n} »");
+        }
+        match self.exts.iter().find(|e| ends_with_ignore_case(name, e)) {
+            Some(e) => format!("extension exclue : « {e} »"),
+            None => "règle inconnue".into(),
+        }
+    }
 }
 
 // ───────────────────────── Parcours ─────────────────────────
@@ -190,15 +226,22 @@ pub fn walk(
     on_err: &mut dyn FnMut(String),
     on_file: &mut dyn FnMut(FileEntry) -> bool,
 ) -> u64 {
+    let tr = dst.is_some() && crate::trace::enabled();
     // Source = un fichier unique
     if let Ok(md) = std::fs::metadata(long_path(src)) {
         if md.is_file() {
             let name = file_name(src);
             let attrs = md.file_attributes();
             if filter.skip_file(&name, attrs) {
+                if tr {
+                    crate::trace!("EXCLU ({}) {} [{}]", filter.file_rule(&name, attrs), src.display(), crate::trace::attrs(attrs));
+                }
                 return 0;
             }
             if attrs & ATTR_ONLINE_ONLY != 0 {
+                if tr {
+                    crate::trace!("IGNORÉ (en ligne uniquement) {} [{}]", src.display(), crate::trace::attrs(attrs));
+                }
                 return 1;
             }
             let d = dst.map(|d| {
@@ -228,10 +271,16 @@ pub fn walk(
         let rd = match std::fs::read_dir(long_path(&sdir)) {
             Ok(r) => r,
             Err(e) => {
+                if tr {
+                    crate::trace!("DOSSIER ILLISIBLE {} : {}", sdir.display(), crate::trace::err(&e));
+                }
                 on_err(format!("Lecture de {} impossible : {e}", sdir.display()));
                 continue;
             }
         };
+        if tr {
+            crate::trace!("PARCOURS {}", sdir.display());
+        }
         for entry in rd {
             // Une entrée illisible n'est pas ignorée en silence : elle manquerait à la sauvegarde sans trace
             let entry = match entry {
@@ -254,6 +303,9 @@ pub fn walk(
             // points d'analyse (dossiers et fichiers OneDrive, déduplication…) sont des données ordinaires.
             if ft.is_dir() {
                 if filter.skip_dir(&name_s, depth) {
+                    if tr {
+                        crate::trace!("EXCLU ({}) {}", filter.dir_rule(&name_s, depth), sdir.join(&name).display());
+                    }
                     continue;
                 }
                 let sub_s = sdir.join(&name);
@@ -261,6 +313,9 @@ pub fn walk(
                 if create_dirs {
                     if let Some(d) = &sub_d {
                         if let Err(e) = std::fs::create_dir_all(long_path(d)) {
+                            if tr {
+                                crate::trace!("CRÉATION DOSSIER ÉCHOUÉE {} : {}", d.display(), crate::trace::err(&e));
+                            }
                             on_err(format!("Création de {} impossible : {e}", d.display()));
                             continue;
                         }
@@ -277,16 +332,28 @@ pub fn walk(
                 };
                 let attrs = md.file_attributes();
                 if filter.skip_file(&name_s, attrs) {
+                    if tr {
+                        crate::trace!("EXCLU ({}) {} [{}]", filter.file_rule(&name_s, attrs), sdir.join(&name).display(), crate::trace::attrs(attrs));
+                    }
                     continue;
                 }
                 if attrs & ATTR_ONLINE_ONLY != 0 {
+                    if tr {
+                        crate::trace!("IGNORÉ (en ligne uniquement) {} [{}]", sdir.join(&name).display(), crate::trace::attrs(attrs));
+                    }
                     online_only += 1;
                     continue;
+                }
+                if tr && attrs & !0x20 != 0 {
+                    // Attributs particuliers (lecture seule, chiffré, compressé, point d'analyse…) : souvent en cause
+                    crate::trace!("ATTRIBUTS {} [{}]", sdir.join(&name).display(), crate::trace::attrs(attrs));
                 }
                 let fe = FileEntry { src: sdir.join(&name), dst: ddir.as_ref().map(|d| d.join(&name)), size: md.len(), mtime: md.last_write_time() };
                 if !on_file(fe) {
                     return online_only;
                 }
+            } else if tr {
+                crate::trace!("IGNORÉ (lien symbolique ou jonction, non suivi) {}", sdir.join(&name).display());
             }
         }
     }
@@ -383,7 +450,10 @@ pub fn purge(src: &Path, dst: &Path, filter: &Filter, cancel: &AtomicBool) -> Pu
             return out;
         }
         // Contenu de la source : nom (minuscules) → est un dossier. Illisible : on ne touche à rien ici.
-        let Ok(rd) = std::fs::read_dir(long_path(&sdir)) else { continue };
+        let Ok(rd) = std::fs::read_dir(long_path(&sdir)) else {
+            crate::trace!("MIROIR : source illisible, rien supprimé dans {}", ddir.display());
+            continue;
+        };
         let mut in_src: HashMap<String, bool> = HashMap::new();
         let mut complete = true;
         for e in rd {
@@ -396,6 +466,7 @@ pub fn purge(src: &Path, dst: &Path, filter: &Filter, cancel: &AtomicBool) -> Pu
             }
         }
         if !complete {
+            crate::trace!("MIROIR : source lue partiellement, rien supprimé dans {}", ddir.display());
             continue;
         }
         let Ok(rd) = std::fs::read_dir(long_path(&ddir)) else { continue };
@@ -412,6 +483,7 @@ pub fn purge(src: &Path, dst: &Path, filter: &Filter, cancel: &AtomicBool) -> Pu
                 }
                 None if ft.is_dir() => {
                     let n = count_files(&path);
+                    crate::trace!("MIROIR : dossier absent de la source, supprimé de la sauvegarde ({n} fichier(s)) {}", path.display());
                     match std::fs::remove_dir_all(long_path(&path)) {
                         Ok(()) => {
                             out.files += n;
@@ -421,6 +493,7 @@ pub fn purge(src: &Path, dst: &Path, filter: &Filter, cancel: &AtomicBool) -> Pu
                     }
                 }
                 None => {
+                    crate::trace!("MIROIR : fichier absent de la source, supprimé de la sauvegarde {}", path.display());
                     remove_forced(&path);
                     if long_path(&path).exists() {
                         out.errors.push(format!("{} non supprimé", path.display()));
@@ -498,6 +571,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared
     for attempt in 0..2 {
         ctx.last = 0;
         let mut cancel: i32 = 0;
+        crate::trace!("  CopyFileExW → {} (options 0x{flags:X}, essai {})", target.display(), attempt + 1);
         let ok = unsafe { CopyFileExW(s.as_ptr(), d.as_ptr(), Some(progress_cb), &mut ctx as *mut _ as *const c_void, &mut cancel, flags) };
         if ok != 0 {
             if ctx.last < size as i64 {
@@ -505,6 +579,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared
             }
             if replacing {
                 if let Err(e) = replace_file(&target, dst) {
+                    crate::trace!("  remplacement de la destination par le fichier temporaire échoué : {}", crate::trace::err(&e));
                     remove_forced(&target);
                     shared.done_bytes.fetch_sub(size, Relaxed);
                     return Err(e);
@@ -513,6 +588,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
+        crate::trace!("  CopyFileExW échoué après {} octet(s) : {}", ctx.last, crate::trace::err(&err));
         // Octets d'une copie partielle déjà comptés : retirés, sinon la progression dépasserait 100 %
         if ctx.last > 0 {
             shared.done_bytes.fetch_sub(ctx.last as u64, Relaxed);
@@ -522,14 +598,20 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared
         }
         // 80 = la destination existe finalement : remplacée sans risque, via le fichier temporaire
         if !replacing && err.raw_os_error() == Some(80) {
+            crate::trace!("  destination apparue entre-temps : nouvelle copie via fichier temporaire");
             return copy_file(src, dst, size, true, shared);
         }
         // 32/33 = fichier ouvert par une autre application : lecture en partage complet
         if matches!(err.raw_os_error(), Some(32) | Some(33)) {
-            return copy_shared(src, dst, shared).or(Err(err));
+            crate::trace!("  fichier verrouillé : lecture en partage complet");
+            return copy_shared(src, dst, shared).map_err(|e2| {
+                crate::trace!("  lecture en partage complet échouée : {}", crate::trace::err(&e2));
+                err
+            });
         }
         // 5 = accès refusé : destination en lecture seule → on retire l'attribut et on réessaie
         if attempt == 0 && err.raw_os_error() == Some(5) && target.exists() {
+            crate::trace!("  accès refusé, destination existante : attribut lecture seule retiré, nouvel essai");
             unsafe { SetFileAttributesW(d.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
             continue;
         }
@@ -663,6 +745,14 @@ enum DstState {
     /// Modifiée après la source (fichier changé sur ce poste depuis la sauvegarde)
     Newer,
     Different,
+}
+
+/// Destination telle qu'elle est sur le disque (journal détaillé).
+fn describe_file(p: &Path) -> String {
+    match std::fs::metadata(long_path(p)) {
+        Ok(m) => format!("{} octet(s), modifié {}, [{}]", m.len(), crate::trace::filetime(m.last_write_time()), crate::trace::attrs(m.file_attributes())),
+        Err(e) => format!("illisible : {}", crate::trace::err(&e)),
+    }
 }
 
 fn dst_state(dst: &Path, size: u64, mtime: u64) -> DstState {
@@ -836,6 +926,28 @@ pub fn run(tasks: &[Task], mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) 
         })
         .collect();
 
+    if crate::trace::enabled() {
+        crate::trace!(
+            "=== {:?} : {} tâche(s), {} dossier(s) en parallèle, {} threads, {} nouvel(s) essai(s) espacés de {:?}, vérification du contenu : {} ===",
+            mode,
+            tasks.len(),
+            opts.plan.parallel_sources,
+            opts.plan.threads,
+            opts.retries,
+            opts.retry_delay,
+            opts.verify_content
+        );
+        for t in tasks {
+            crate::trace!(
+                "TÂCHE « {} » : {} → {} (plus récents conservés : {}) filtre {:?}",
+                t.label,
+                t.src.display(),
+                t.dst.display(),
+                t.keep_newer,
+                t.filter
+            );
+        }
+    }
     let groups = group_overlapping(tasks);
     let queue: Mutex<VecDeque<Vec<usize>>> = Mutex::new(groups.into_iter().collect());
     let (tx, rx) = sync_channel::<Job>(2048);
@@ -881,6 +993,19 @@ pub fn run(tasks: &[Task], mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) 
     });
 
     let cancelled = shared.cancelled();
+    for s in &states {
+        crate::trace!(
+            "BILAN « {} » : copiés {}, à jour {}, plus récents conservés {}, échecs {}, écarts {}, en ligne uniquement {}, source absente {}",
+            s.label,
+            s.copied.load(Relaxed),
+            s.skipped.load(Relaxed),
+            s.kept_newer.load(Relaxed),
+            s.failed.load(Relaxed),
+            s.mismatch_count.load(Relaxed),
+            s.online_only.load(Relaxed),
+            s.missing.load(Relaxed)
+        );
+    }
     states
         .iter()
         .map(|s| TaskResult {
@@ -902,7 +1027,9 @@ pub fn run(tasks: &[Task], mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) 
 
 fn scan_task(task: &Task, st: &Arc<TaskState>, mode: Mode, tx: &std::sync::mpsc::SyncSender<Job>, shared: &Arc<Shared>) {
     shared.set_current(&task.label);
+    crate::trace!("DÉBUT « {} »", task.label);
     if !task.src.exists() {
+        crate::trace!("SOURCE INTROUVABLE « {} » : {}", task.label, task.src.display());
         st.missing.store(true, Relaxed);
         st.push_error(format!("Source introuvable : {}", task.src.display()));
         return;
@@ -920,7 +1047,9 @@ fn scan_task(task: &Task, st: &Arc<TaskState>, mode: Mode, tx: &std::sync::mpsc:
         !shared.cancelled()
     });
     st.online_only.store(online_only, Relaxed);
+    crate::trace!("PARCOURS TERMINÉ « {} » : {} erreur(s) de parcours, {} en ligne uniquement", task.label, errors.len(), online_only);
     for e in errors {
+        crate::trace!("ERREUR PARCOURS « {} » : {e}", task.label);
         st.push_error(e);
     }
 }
@@ -936,7 +1065,19 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
             let state = dst_state(&job.dst, job.size, job.mtime);
             // Fichier plus récent conservé volontairement : pas un écart
             let kept = st.keep_newer && state == DstState::Newer;
-            if !kept && (state != DstState::Same || (opts.verify_content && !same_content(&job.src, &job.dst, shared))) {
+            let content_differs = !kept && state == DstState::Same && opts.verify_content && !same_content(&job.src, &job.dst, shared);
+            if !kept && (state != DstState::Same || content_differs) {
+                if crate::trace::enabled() {
+                    let why = if content_differs { "contenu différent".to_string() } else { format!("{state:?}") };
+                    crate::trace!(
+                        "ÉCART ({why}) {} : source {} octet(s) modifié {} ; destination {} : {}",
+                        job.src.display(),
+                        job.size,
+                        crate::trace::filetime(job.mtime),
+                        job.dst.display(),
+                        describe_file(&job.dst)
+                    );
+                }
                 st.mismatch_count.fetch_add(1, Relaxed);
                 let mut v = st.mismatches.lock().unwrap();
                 if v.len() < MAX_LISTED {
@@ -948,6 +1089,13 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
         }
         Mode::Copy => {
             let state = dst_state(&job.dst, job.size, job.mtime);
+            let tr = crate::trace::enabled();
+            if tr {
+                crate::trace!("FICHIER {} ({} octet(s), modifié {}) → destination {:?}", job.src.display(), job.size, crate::trace::filetime(job.mtime), state);
+                if state == DstState::Different || state == DstState::Newer {
+                    crate::trace!("  destination actuelle : {}", describe_file(&job.dst));
+                }
+            }
             if state == DstState::Same {
                 st.skipped.fetch_add(1, Relaxed);
                 shared.done_bytes.fetch_add(job.size, Relaxed);
@@ -956,6 +1104,7 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
                 shared.done_bytes.fetch_add(job.size, Relaxed);
             } else {
                 let mut last_err = None;
+                let started = std::time::Instant::now();
                 for attempt in 0..=opts.retries {
                     match copy_file(&job.src, &job.dst, job.size, state != DstState::Missing, shared) {
                         Ok(()) => {
@@ -964,6 +1113,13 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
                         }
                         Err(e) => {
                             let fatal = shared.cancelled() || matches!(e.raw_os_error(), Some(2) | Some(3) | Some(112));
+                            crate::trace!(
+                                "  tentative {}/{} échouée : {}{}",
+                                attempt + 1,
+                                opts.retries + 1,
+                                crate::trace::err(&e),
+                                if fatal { " (définitif, pas de nouvel essai)" } else { "" }
+                            );
                             last_err = Some(e);
                             if fatal || attempt == opts.retries {
                                 break;
@@ -976,8 +1132,16 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
                     None => {
                         st.copied.fetch_add(1, Relaxed);
                         st.bytes.fetch_add(job.size, Relaxed);
+                        if tr {
+                            // Date ou taille différente juste après la copie : le fichier sera recopié à chaque
+                            // sauvegarde et signalé à la vérification (horloge du NAS, système de fichiers FAT…)
+                            let after = dst_state(&job.dst, job.size, job.mtime);
+                            let warn = if after == DstState::Same { "" } else { " ⚠ DESTINATION DIFFÉRENTE APRÈS COPIE" };
+                            crate::trace!("  COPIÉ en {} ms : {}{warn}", started.elapsed().as_millis(), describe_file(&job.dst));
+                        }
                     }
                     Some(e) => {
+                        crate::trace!("  ÉCHEC {} : {}", job.src.display(), crate::trace::err(&e));
                         if !shared.cancelled() {
                             st.failed.fetch_add(1, Relaxed);
                             shared.failed_files.fetch_add(1, Relaxed);
@@ -1045,6 +1209,45 @@ mod tests {
         assert_eq!(p.files, 0);
         assert!(dst.join("a/y.bin").is_file());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exclusion_rules_are_named() {
+        let f = Filter::profile();
+        for (name, attrs) in [("x.txt", FILE_ATTRIBUTE_HIDDEN), ("Thumbs.db", 0), ("a.TMP", 0)] {
+            assert!(f.skip_file(name, attrs));
+        }
+        assert_eq!(f.file_rule("x.txt", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM), "attribut caché et système");
+        assert_eq!(f.file_rule("Thumbs.db", 0), "nom exclu : « thumbs.db »");
+        assert_eq!(f.file_rule("a.TMP", 0), "extension exclue : « .tmp »");
+        let d = f.dirs[0].to_uppercase();
+        assert!(f.skip_dir(&d, 3));
+        assert_eq!(f.dir_rule(&d, 3), format!("dossier exclu partout : « {} »", f.dirs[0]));
+    }
+
+    #[test]
+    fn detailed_log_traces_each_file() {
+        let base = tmp("trace");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        make_src(&src);
+        let shared = Arc::new(Shared::default());
+        let task = Task::new("t", src.clone(), dst.clone(), Arc::new(Filter::standard()));
+        let path = crate::trace::start("test").expect("journal créé");
+        run(std::slice::from_ref(&task), Mode::Copy, &opts(), &shared);
+        // Destination en écart : taille différente
+        fs::write(dst.join("x.txt"), "abîmé").unwrap();
+        run(&[task], Mode::Verify, &opts(), &shared);
+        assert_eq!(crate::trace::stop(), Some(path.clone()));
+        let text = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&base);
+        assert!(text.contains("TÂCHE « t »"), "{text}");
+        assert!(text.contains(&format!("FICHIER {}", src.join("a").join("y.bin").display())), "{text}");
+        assert!(text.contains("COPIÉ en"), "{text}");
+        assert!(text.contains(&format!("EXCLU (nom exclu : « desktop.ini ») {}", src.join("desktop.ini").display())), "{text}");
+        assert!(text.contains(&format!("EXCLU (extension exclue : « .tmp ») {}", src.join("junk.tmp").display())), "{text}");
+        assert!(text.contains("ÉCART (Different)") && text.contains("BILAN « t »"), "{text}");
+        assert!(!text.contains("DESTINATION DIFFÉRENTE APRÈS COPIE"), "{text}");
     }
 
     #[test]

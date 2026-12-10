@@ -17,6 +17,7 @@ mod profiles;
 mod selftest;
 mod storage;
 mod style;
+mod trace;
 mod util;
 
 /// Plantage : avec `panic = "abort"` le programme se fermerait sans rien dire. On écrit d'abord un
@@ -30,6 +31,7 @@ fn install_crash_report() {
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "erreur inconnue".into());
+        crate::trace!("PLANTAGE : {what} ({location})");
         let text = format!(
             "\u{feff}WinBackup {} — plantage le {}\r\nPoste : {}\r\nErreur : {what}\r\nEmplacement : {location}\r\n",
             env!("CARGO_PKG_VERSION"),
@@ -61,6 +63,7 @@ fn install_crash_report() {
 
 fn main() {
     install_crash_report();
+    trace::force_from_args(std::env::args().skip(1));
     // Sans interface graphique (poste sans pilote graphique) : `--sauvegarder [destination]`
     if let Some(dest) = cli::backup_requested(std::env::args().skip(1)) {
         std::process::exit(cli::run_backup(dest));

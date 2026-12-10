@@ -512,6 +512,8 @@ pub struct Outcome {
     pub cancelled: bool,
     pub elapsed: Duration,
     pub report: Option<PathBuf>,
+    /// Journal détaillé (diagnostic), s'il est activé
+    pub detail_log: Option<PathBuf>,
     pub summary: String,
 }
 
@@ -666,9 +668,84 @@ fn copy_with_estimate(tasks: &[Task], opts: &RunOptions, shared: &Arc<Shared>, o
     })
 }
 
+// ───────────────────────── Journal détaillé ─────────────────────────
+
+/// Version de Windows (« 24H2, build 26100.2605 ») pour l'en-tête du journal détaillé.
+fn windows_version() -> String {
+    let Ok(k) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") else {
+        return "inconnue".into();
+    };
+    let get = |n: &str| k.get_value::<String, _>(n).unwrap_or_default();
+    let ubr = k.get_value::<u32, _>("UBR").map(|u| format!(".{u}")).unwrap_or_default();
+    format!("{} {}, build {}{ubr}", get("ProductName"), get("DisplayVersion"), get("CurrentBuild"))
+}
+
+/// Exécute l'opération avec le journal détaillé si le réglage (ou `--journal-detaille`) le demande : en-tête
+/// (poste, réglages), messages du journal habituel, puis copie du fichier à côté du rapport.
+fn with_detail_log(kind: Kind, root: &Path, settings: &Settings, log: LogFn, body: impl FnOnce(LogFn) -> Outcome) -> Outcome {
+    if !(settings.detailed_log || crate::trace::forced()) {
+        return body(log);
+    }
+    let label = match kind {
+        Kind::Backup => "sauvegarde",
+        Kind::Restore => "restauration",
+    };
+    if crate::trace::start(label).is_none() {
+        log(Level::Warn, "Journal détaillé impossible à créer : opération lancée sans lui".into());
+        return body(log);
+    }
+    crate::trace!("===== WinBackup {} — {} =====", env!("CARGO_PKG_VERSION"), kind.verb());
+    crate::trace!("Date : {}", now_stamp());
+    crate::trace!("Poste : {} / {} (administrateur : {})", machine_name(), user_name(), crate::util::is_admin());
+    crate::trace!("Windows : {}", windows_version());
+    crate::trace!("Identifiant d'installation : {}", crate::util::machine_id());
+    crate::trace!("Programme : {}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
+    crate::trace!("Réglages : {settings:?}");
+    let traced = |l: Level, m: String| {
+        let tag = match l {
+            Level::Info => "INFO",
+            Level::Warn => "AVERT",
+            Level::Error => "ERREUR",
+        };
+        crate::trace!("[{tag}] {m}");
+        log(l, m)
+    };
+    let mut out = body(&traced);
+    crate::trace!(
+        "===== FIN : {} — {} copié(s), {} à jour, {} sources en échec, {} écart(s), {} avertissement(s), {} erreur(s), annulée : {} =====",
+        out.summary,
+        out.copied_files,
+        out.skipped_files,
+        out.failed_sources,
+        out.mismatches,
+        out.warnings,
+        out.errors,
+        out.cancelled
+    );
+    let Some(local) = crate::trace::stop() else { return out };
+    // Copie à côté du rapport (dossier de sauvegarde) en plus de celle à côté de l'exe
+    let dir = out.report.as_ref().and_then(|r| r.parent().map(Path::to_path_buf)).unwrap_or_else(|| root.to_path_buf());
+    let copied = local.file_name().map(|n| dir.join(n)).filter(|b| *b != local && std::fs::copy(&local, long_path(b)).is_ok());
+    let also = copied.map(|c| format!(" (copie : {})", c.display())).unwrap_or_default();
+    log(Level::Info, format!("Journal détaillé : {}{also}", local.display()));
+    out.detail_log = Some(local);
+    out
+}
+
 // ───────────────────────── Sauvegarde ─────────────────────────
 
 pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn) -> Outcome {
+    with_detail_log(Kind::Backup, &req.dest, settings, log, |log| {
+        crate::trace!("Destination : {}", req.dest.display());
+        crate::trace!("Dossiers demandés : {:?}", req.folders.iter().map(|f| f.display.as_str()).collect::<Vec<_>>());
+        crate::trace!("Dossiers ajoutés : {:?}", req.custom);
+        crate::trace!("Profils demandés : {:?}", req.profiles.iter().map(|p| p.display).collect::<Vec<_>>());
+        crate::trace!("Options : {:?} ; autre installation acceptée : {}", req.options, req.other_install_ok);
+        backup_inner(req, settings, shared, log)
+    })
+}
+
+fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn) -> Outcome {
     let mut run = Run::new(Kind::Backup, log);
     shared.reset();
 
@@ -956,6 +1033,14 @@ pub fn restore(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, 
 
 /// Restauration avec une liste de profils connus fournie (permet de tester sans toucher aux vrais profils).
 pub fn restore_with(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn, known_profiles: Vec<Profile>) -> Outcome {
+    with_detail_log(Kind::Restore, &req.source, settings, log, |log| {
+        crate::trace!("Sauvegarde restaurée : {}", req.source.display());
+        crate::trace!("Options : {:?} ; profils : {}", req.options, req.restore_profiles);
+        restore_inner(req, settings, shared, log, known_profiles)
+    })
+}
+
+fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn, known_profiles: Vec<Profile>) -> Outcome {
     let root = &req.source;
     let mut run = Run::new(Kind::Restore, log);
     shared.reset();
