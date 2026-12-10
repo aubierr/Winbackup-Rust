@@ -2307,6 +2307,13 @@ impl App {
             style::switch(ui, dark, &mut self.settings.verify_content, "Vérification approfondie (relit le contenu)", "", true)
                 .on_hover_text("Détecte une copie abîmée (NAS instable, disque fatigué) ; relit tout : nettement plus long");
         });
+        ui.add_space(10.0);
+        style::card(ui, dark, Some(style::icon::SYSTEM), "Diagnostic", |ui| {
+            style::switch(ui, dark, &mut self.settings.detailed_log, "Journal détaillé (chaque fichier, chaque erreur)", "", true).on_hover_text(
+                "Pour comprendre un problème de copie : un fichier winbackup_detail_….log est écrit à côté du rapport \
+                 (et gardé dans %LOCALAPPDATA%\\WinBackup\\Journaux). Volumineux et un peu plus lent : à n'activer qu'au besoin.",
+            );
+        });
         ui.add_space(12.0);
         if style::primary_button(ui, style::icon::SAVE, "Enregistrer les réglages").clicked() {
             match self.settings.save() {

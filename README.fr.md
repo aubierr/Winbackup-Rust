@@ -52,6 +52,10 @@ destination habituelle ou celle donnée après l'option (`winbackup.exe --sauveg
 (dossier déjà rempli, mots de passe des navigateurs, Wi-Fi) y sont posées. Si l'interface ne s'ouvre pas, WinBackup le
 propose aussi de lui-même.
 
+Problème de copie à comprendre : Réglages > **Journal détaillé**, ou l'option `--journal-detaille` (combinable avec
+`--sauvegarder`). Chaque fichier traité, chaque exclusion, chaque tentative et chaque erreur (avec son code Windows) est
+écrit dans `winbackup_detail_….log`, à côté du rapport et dans `%LOCALAPPDATA%\WinBackup\Journaux`.
+
 Configuration requise : Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'à réinstaller les imprimantes
 IP.
 

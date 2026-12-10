@@ -22,6 +22,8 @@ pub struct Settings {
     pub default_local_path: String,
     /// "Dark" ou "Light"
     pub default_theme: String,
+    /// Journal détaillé (diagnostic) : chaque fichier traité, chaque erreur avec son code Windows
+    pub detailed_log: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             default_network_path: String::new(),
             default_local_path: format!(r"C:\{BACKUP_FOLDER}"),
             default_theme: "Dark".into(),
+            detailed_log: false,
         }
     }
 }

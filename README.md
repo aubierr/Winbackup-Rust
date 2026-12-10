@@ -52,6 +52,10 @@ backs up the computer in a console window, with the same defaults, to the usual 
 the option (`winbackup.exe --sauvegarder E:\Backup`). Confirmations (folder already filled, browser passwords, Wi-Fi)
 are asked there. When the interface cannot open, WinBackup also offers it on its own.
 
+To investigate copy problems: Settings > **Journal détaillé**, or the `--journal-detaille` option (can be combined with
+`--sauvegarder`). Every file processed, exclusion, attempt and error (with its Windows error code) is written to
+`winbackup_detail_….log`, next to the report and in `%LOCALAPPDATA%\WinBackup\Journaux`.
+
 Requirements: 64-bit Windows 10 or 11. Administrator rights are only needed to reinstall IP printers.
 
 ## Screenshots
