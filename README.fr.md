@@ -161,7 +161,7 @@ cargo build --release      # → target\release\winbackup.exe
 ```
 
 Les tests font de vraies sauvegardes et restaurations sur de fausses données. Pour publier une version : mettre à jour
-`version` dans `Cargo.toml`, puis pousser le tag (`git tag v4.1.0`, `git push origin v4.1.0`). La CI crée la release
+`version` dans `Cargo.toml`, puis pousser le tag (`git tag v4.3.0`, `git push origin v4.3.0`). La CI crée la release
 et signe l'exe si les secrets `SIGN_CERT_PFX` et `SIGN_CERT_PASSWORD` sont configurés (certificat créé avec
 [`scripts/new-signing-cert.ps1`](scripts/new-signing-cert.ps1)).
 
