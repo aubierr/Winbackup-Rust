@@ -557,7 +557,9 @@ fn remove_forced(p: &Path) {
 /// efface sa destination quand la copie est annulée ou échoue, l'ancienne version serait perdue.
 /// `replacing` : la destination existe (déjà connu de l'appelant, pas de nouvel accès disque). Si elle est apparue
 /// entre-temps, `CopyFileExW` refuse de l'écraser et la copie passe par le fichier temporaire.
-fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared) -> std::io::Result<()> {
+/// Renvoie, si le journal détaillé est actif, la façon dont le fichier a été copié : elle complète la ligne
+/// « COPIÉ » au lieu d'occuper une ligne à elle seule. Un échec, lui, est journalisé ici avec ses détails.
+fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared) -> std::io::Result<String> {
     let target = if replacing { temp_name(dst) } else { dst.to_path_buf() };
     if replacing {
         remove_forced(&target);
@@ -571,7 +573,6 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared
     for attempt in 0..2 {
         ctx.last = 0;
         let mut cancel: i32 = 0;
-        crate::trace!("  CopyFileExW → {} (options 0x{flags:X}, essai {})", target.display(), attempt + 1);
         let ok = unsafe { CopyFileExW(s.as_ptr(), d.as_ptr(), Some(progress_cb), &mut ctx as *mut _ as *const c_void, &mut cancel, flags) };
         if ok != 0 {
             if ctx.last < size as i64 {
@@ -585,10 +586,22 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared
                     return Err(e);
                 }
             }
-            return Ok(());
+            let how = if crate::trace::enabled() {
+                let via = if replacing { ", via fichier temporaire" } else { "" };
+                format!("CopyFileExW (options 0x{flags:X}, essai {}{via})", attempt + 1)
+            } else {
+                String::new()
+            };
+            return Ok(how);
         }
         let err = std::io::Error::last_os_error();
-        crate::trace!("  CopyFileExW échoué après {} octet(s) : {}", ctx.last, crate::trace::err(&err));
+        crate::trace!(
+            "  CopyFileExW → {} (options 0x{flags:X}, essai {}) échoué après {} octet(s) : {}",
+            target.display(),
+            attempt + 1,
+            ctx.last,
+            crate::trace::err(&err)
+        );
         // Octets d'une copie partielle déjà comptés : retirés, sinon la progression dépasserait 100 %
         if ctx.last > 0 {
             shared.done_bytes.fetch_sub(ctx.last as u64, Relaxed);
@@ -604,7 +617,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, shared: &Shared
         // 32/33 = fichier ouvert par une autre application : lecture en partage complet
         if matches!(err.raw_os_error(), Some(32) | Some(33)) {
             crate::trace!("  fichier verrouillé : lecture en partage complet");
-            return copy_shared(src, dst, shared).map_err(|e2| {
+            return copy_shared(src, dst, shared).map(|()| "lecture en partage complet".to_string()).map_err(|e2| {
                 crate::trace!("  lecture en partage complet échouée : {}", crate::trace::err(&e2));
                 err
             });
@@ -1132,10 +1145,12 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
                 shared.done_bytes.fetch_add(job.size, Relaxed);
             } else {
                 let mut last_err = None;
+                let mut how = String::new();
                 let started = std::time::Instant::now();
                 for attempt in 0..=opts.retries {
                     match copy_file(&job.src, &job.dst, job.size, state != DstState::Missing, shared) {
-                        Ok(()) => {
+                        Ok(h) => {
+                            how = h;
                             last_err = None;
                             break;
                         }
@@ -1165,7 +1180,12 @@ fn process_job(job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) {
                             // sauvegarde et signalé à la vérification (horloge du NAS, système de fichiers FAT…)
                             let after = dst_state(&job.dst, job.size, job.mtime);
                             let warn = if after == DstState::Same { "" } else { " ⚠ DESTINATION DIFFÉRENTE APRÈS COPIE" };
-                            crate::trace!("  COPIÉ en {} ms : {}{warn}", started.elapsed().as_millis(), describe_file(&job.dst));
+                            crate::trace!(
+                                "  COPIÉ {} en {} ms par {how} : {}{warn}",
+                                job.dst.display(),
+                                started.elapsed().as_millis(),
+                                describe_file(&job.dst)
+                            );
                         }
                     }
                     Some(e) => {
@@ -1271,7 +1291,10 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         assert!(text.contains("TÂCHE « t »"), "{text}");
         assert!(text.contains(&format!("FICHIER {}", src.join("a").join("y.bin").display())), "{text}");
-        assert!(text.contains("COPIÉ en"), "{text}");
+        assert!(text.contains(&format!("COPIÉ {} en ", dst.join("a").join("y.bin").display())), "{text}");
+        assert!(text.contains(" ms par CopyFileExW (options 0x"), "{text}");
+        // Une copie réussie tient sur la ligne « COPIÉ » : plus de ligne « CopyFileExW → » à part
+        assert!(!text.contains("CopyFileExW →"), "{text}");
         assert!(text.contains(&format!("EXCLU (nom exclu : « desktop.ini ») {}", src.join("desktop.ini").display())), "{text}");
         assert!(text.contains(&format!("EXCLU (extension exclue : « .tmp ») {}", src.join("junk.tmp").display())), "{text}");
         assert!(text.contains("ÉCART (Different)") && text.contains("BILAN COPIE « t » : copiés"), "{text}");
