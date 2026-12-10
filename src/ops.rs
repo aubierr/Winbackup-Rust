@@ -723,15 +723,12 @@ fn with_detail_log(kind: Kind, root: &Path, settings: &Settings, log: LogFn, bod
         out.cancelled
     );
     let Some(local) = crate::trace::stop() else { return out };
-    // Copie à côté du rapport (dossier de sauvegarde), sinon seulement la version locale
+    // Copie à côté du rapport (dossier de sauvegarde) en plus de celle à côté de l'exe
     let dir = out.report.as_ref().and_then(|r| r.parent().map(Path::to_path_buf)).unwrap_or_else(|| root.to_path_buf());
-    let beside = local.file_name().map(|n| dir.join(n));
-    let kept = match beside {
-        Some(b) if b != local && std::fs::copy(&local, long_path(&b)).is_ok() => b,
-        _ => local,
-    };
-    log(Level::Info, format!("Journal détaillé : {}", kept.display()));
-    out.detail_log = Some(kept);
+    let copied = local.file_name().map(|n| dir.join(n)).filter(|b| *b != local && std::fs::copy(&local, long_path(b)).is_ok());
+    let also = copied.map(|c| format!(" (copie : {})", c.display())).unwrap_or_default();
+    log(Level::Info, format!("Journal détaillé : {}{also}", local.display()));
+    out.detail_log = Some(local);
     out
 }
 

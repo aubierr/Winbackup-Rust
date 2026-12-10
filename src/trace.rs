@@ -1,9 +1,9 @@
 //! Journal détaillé (diagnostic) : chaque décision du moteur de copie écrite dans un fichier texte.
 //!
 //! Activé par le réglage « Journal détaillé » (`DetailedLog` dans `winbackup.json`) ou l'option `--journal-detaille`.
-//! Désactivé, il ne coûte qu'une lecture atomique par point de trace. Le fichier est écrit localement
-//! (`%LOCALAPPDATA%\WinBackup\Journaux`, toujours accessible en écriture) puis copié à côté du rapport en fin
-//! d'opération, pour être joint à une demande d'aide.
+//! Désactivé, il ne coûte qu'une lecture atomique par point de trace. Le fichier est écrit à côté de `winbackup.exe`
+//! (sinon, dossier protégé ou clé en lecture seule, dans `%LOCALAPPDATA%\WinBackup\Journaux`) puis copié à côté du
+//! rapport en fin d'opération, pour être joint à une demande d'aide.
 
 use std::fs::File;
 use std::io::Write;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
 pub const FLAG: &str = "--journal-detaille";
-/// Journaux gardés dans le dossier local (les plus anciens sont supprimés)
+/// Journaux gardés dans leur dossier (les plus anciens sont supprimés)
 const KEEP: usize = 20;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -35,18 +35,23 @@ pub fn enabled() -> bool {
     ENABLED.load(Relaxed)
 }
 
-fn local_dir() -> PathBuf {
-    crate::paths::local_app_data().join("WinBackup").join("Journaux")
+/// Dossiers essayés : celui de l'exe d'abord, le dossier local de l'utilisateur ensuite.
+fn dirs() -> impl Iterator<Item = PathBuf> {
+    let beside_exe = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    beside_exe.into_iter().chain(std::iter::once(crate::paths::local_app_data().join("WinBackup").join("Journaux")))
 }
 
 /// Ouvre un nouveau journal (`kind` : « sauvegarde », « restauration »). Renvoie son chemin.
 pub fn start(kind: &str) -> Option<PathBuf> {
-    let dir = local_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    cleanup(&dir);
     let stamp = crate::util::now_stamp().replace([':', ' '], "-");
-    let path = dir.join(format!("winbackup_detail_{kind}_{}_{stamp}.log", crate::util::machine_name()));
-    let mut f = File::create(&path).ok()?;
+    let name = format!("winbackup_detail_{kind}_{}_{stamp}.log", crate::util::machine_name());
+    let (mut f, path) = dirs().find_map(|dir| {
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(&name);
+        let f = File::create(&path).ok()?;
+        cleanup(&dir, &path);
+        Some((f, path))
+    })?;
     // BOM UTF-8 : accents lisibles dans le Bloc-notes des anciens Windows 10
     let _ = f.write_all("\u{feff}".as_bytes());
     *FILE.lock().unwrap() = Some((f, path.clone()));
@@ -62,12 +67,12 @@ pub fn stop() -> Option<PathBuf> {
     Some(p)
 }
 
-/// Garde les `KEEP - 1` journaux les plus récents.
-fn cleanup(dir: &Path) {
+/// Garde les `KEEP` journaux les plus récents (`current` compris, jamais supprimé).
+fn cleanup(dir: &Path, current: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut logs: Vec<(std::time::SystemTime, PathBuf)> = rd
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("winbackup_detail_"))
+        .filter(|e| e.file_name().to_string_lossy().starts_with("winbackup_detail_") && e.path() != current)
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     if logs.len() < KEEP {

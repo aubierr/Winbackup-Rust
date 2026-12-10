@@ -54,7 +54,8 @@ propose aussi de lui-même.
 
 Problème de copie à comprendre : Réglages > **Journal détaillé**, ou l'option `--journal-detaille` (combinable avec
 `--sauvegarder`). Chaque fichier traité, chaque exclusion, chaque tentative et chaque erreur (avec son code Windows) est
-écrit dans `winbackup_detail_….log`, à côté du rapport et dans `%LOCALAPPDATA%\WinBackup\Journaux`.
+écrit dans `winbackup_detail_….log`, à côté de `winbackup.exe` (sinon dans `%LOCALAPPDATA%\WinBackup\Journaux`), et
+copié à côté du rapport.
 
 Configuration requise : Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'à réinstaller les imprimantes
 IP.

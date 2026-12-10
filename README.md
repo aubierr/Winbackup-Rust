@@ -54,7 +54,8 @@ are asked there. When the interface cannot open, WinBackup also offers it on its
 
 To investigate copy problems: Settings > **Journal détaillé**, or the `--journal-detaille` option (can be combined with
 `--sauvegarder`). Every file processed, exclusion, attempt and error (with its Windows error code) is written to
-`winbackup_detail_….log`, next to the report and in `%LOCALAPPDATA%\WinBackup\Journaux`.
+`winbackup_detail_….log`, next to `winbackup.exe` (or else in `%LOCALAPPDATA%\WinBackup\Journaux`), and copied next
+to the report.
 
 Requirements: 64-bit Windows 10 or 11. Administrator rights are only needed to reinstall IP printers.
 
