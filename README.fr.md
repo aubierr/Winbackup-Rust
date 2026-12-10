@@ -50,7 +50,8 @@ Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'aux imprimante
 ## Nouveautés de la 4.x
 
 - **4.4** — **Journal détaillé** pour comprendre un problème de copie : chaque fichier, exclusion et erreur (avec son
-  code Windows).
+  code Windows). En 4.4.1 : une ligne par fichier copié, bilan propre à la vérification, boutons − et + dans les
+  Réglages.
 - **4.3** — **Sauvegarde sans interface** (`--sauvegarder`) quand la fenêtre ne s'ouvre pas.
 - **4.2** — Confirmation avant d'écrire dans un dossier déjà rempli ; bouton **Rechercher une mise à jour**.
 - **4.1** — Exe signé ; sauvegarde lancée par erreur sur le nouveau poste bloquée ; bouton **Renommer…** pour un poste
@@ -121,7 +122,7 @@ cargo test
 cargo build --release      # → target\release\winbackup.exe
 ```
 
-Publier : changer `version` dans `Cargo.toml`, puis pousser le tag (`git tag v4.4.0`, `git push origin v4.4.0`). La CI
+Publier : changer `version` dans `Cargo.toml`, puis pousser le tag (`git tag v4.4.1`, `git push origin v4.4.1`). La CI
 crée la release et signe l'exe si les secrets `SIGN_CERT_PFX` et `SIGN_CERT_PASSWORD` sont définis
 ([`scripts/new-signing-cert.ps1`](scripts/new-signing-cert.ps1)). Toutes les versions 4.x gardent le même format de
 sauvegarde.

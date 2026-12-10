@@ -52,7 +52,7 @@ checked by default, except Wi-Fi and network drives.
 ## What's new in 4.x
 
 - **4.4** — **Detailed log** to investigate copy problems: every file, exclusion and error (with its Windows error
-  code).
+  code). In 4.4.1: one line per copied file, a separate summary for the verification, − and + buttons in Settings.
 - **4.3** — **Backup without a graphical interface** (`--sauvegarder`) when the window does not open.
 - **4.2** — Confirmation before writing into a folder that is already filled; **Check for updates** button.
 - **4.1** — Signed exe; a backup started by mistake on the new computer is blocked; **Renommer…** (Rename) button for
@@ -121,7 +121,7 @@ cargo test
 cargo build --release      # → target\release\winbackup.exe
 ```
 
-To release: update `version` in `Cargo.toml`, then push the tag (`git tag v4.4.0`, `git push origin v4.4.0`). CI
+To release: update `version` in `Cargo.toml`, then push the tag (`git tag v4.4.1`, `git push origin v4.4.1`). CI
 creates the release and signs the exe when the `SIGN_CERT_PFX` and `SIGN_CERT_PASSWORD` secrets are set
 ([`scripts/new-signing-cert.ps1`](scripts/new-signing-cert.ps1)). All 4.x releases keep the same backup format.
 
