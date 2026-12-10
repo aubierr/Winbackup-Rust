@@ -215,11 +215,8 @@ fn backup(dest: Option<PathBuf>) -> i32 {
                     continue;
                 }
                 let expected = shared.expected_bytes.load(Relaxed);
-                let total = if expected > 0 {
-                    format!(" / {} ({} %)", format_size(expected), (copied.saturating_mul(100) / expected).min(100))
-                } else {
-                    String::new()
-                };
+                let total =
+                    if expected > 0 { format!(" / {} ({} %)", format_size(expected), (copied.saturating_mul(100) / expected).min(100)) } else { String::new() };
                 let line = format!("  {}{total} — {} fichier(s)", format_size(copied), shared.done_files.load(Relaxed));
                 let mut shown = PROGRESS_SHOWN.lock().unwrap();
                 let mut out = std::io::stdout().lock();
