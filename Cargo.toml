@@ -1,6 +1,6 @@
 [package]
 name = "winbackup"
-version = "4.4.1"
+version = "4.4.2"
 edition = "2021"
 description = "Sauvegarde et restauration d'un poste Windows lors de son remplacement"
 authors = ["Kévin A"]
