@@ -1289,18 +1289,23 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(&base);
+        // Journal commun à tout le processus : les autres tests, lancés en parallèle, y écrivent aussi (échecs provoqués
+        // compris). Ce qui ne doit pas y figurer n'est donc cherché que dans les lignes des fichiers de ce test.
+        let mine = base.display().to_string();
+        let own = text.lines().filter(|l| l.contains(&mine)).collect::<Vec<_>>().join("\n");
+        assert!(own.contains("COPIÉ "), "{text}");
         assert!(text.contains("TÂCHE « t »"), "{text}");
         assert!(text.contains(&format!("FICHIER {}", src.join("a").join("y.bin").display())), "{text}");
         assert!(text.contains(&format!("COPIÉ {} en ", dst.join("a").join("y.bin").display())), "{text}");
         assert!(text.contains(" ms par CopyFileExW (options 0x"), "{text}");
         // Une copie réussie tient sur la ligne « COPIÉ » : plus de ligne « CopyFileExW → » à part
-        assert!(!text.contains("CopyFileExW →"), "{text}");
+        assert!(!own.contains("CopyFileExW →"), "{own}");
         assert!(text.contains(&format!("EXCLU (nom exclu : « desktop.ini ») {}", src.join("desktop.ini").display())), "{text}");
         assert!(text.contains(&format!("EXCLU (extension exclue : « .tmp ») {}", src.join("junk.tmp").display())), "{text}");
         assert!(text.contains("ÉCART (Different)") && text.contains("BILAN COPIE « t » : copiés"), "{text}");
         assert!(text.contains("DÉBUT VÉRIFICATION « t »") && text.contains("BILAN VÉRIFICATION « t » : contrôlés"), "{text}");
         assert!(text.contains("=== COPIE : ") && text.contains("=== VÉRIFICATION : "), "{text}");
-        assert!(!text.contains("DESTINATION DIFFÉRENTE APRÈS COPIE"), "{text}");
+        assert!(!own.contains("DESTINATION DIFFÉRENTE APRÈS COPIE"), "{own}");
     }
 
     #[test]

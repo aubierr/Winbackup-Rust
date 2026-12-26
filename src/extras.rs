@@ -1,4 +1,4 @@
-//! Exports et restaurations « hors fichiers » : lecteurs réseau, imprimantes, programmes installés,
+//! Exports et restaurations « hors fichiers » : lecteurs réseau, programmes installés,
 //! paramètres du bureau (fond d'écran, résolution, positions des icônes).
 
 use crate::desktop::{self, ComInit, DesktopView, Grid, Wallpaper, FWF_AUTOARRANGE, FWF_SNAPTOGRID};
@@ -154,33 +154,6 @@ pub fn export_programs(root: &Path) -> std::io::Result<usize> {
     std::fs::create_dir_all(&dir)?;
     crate::util::write_atomic(&dir.join("programs.txt"), out)?;
     Ok(entries.len())
-}
-
-// ───────────────────────── Imprimantes ─────────────────────────
-
-pub fn export_printers(root: &Path) -> std::io::Result<usize> {
-    use windows_sys::Win32::Graphics::Printing::{EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_2W};
-    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
-    let mut out = String::new();
-    let _ = writeln!(out, "=== IMPRIMANTES ===\n# Poste : {}\n# Date  : {}\n", crate::util::machine_name(), now_stamp());
-    let (buf, n) = crate::printers::enum_buffer(|b, cb, need, ret| unsafe { EnumPrintersW(flags, std::ptr::null(), 2, b, cb, need, ret) });
-    let infos: &[PRINTER_INFO_2W] = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, n) } };
-    let s = crate::printers::pwstr;
-    for i in infos {
-        let _ = writeln!(out, "Nom     : {}", s(i.pPrinterName));
-        let _ = writeln!(out, "Pilote  : {}", s(i.pDriverName));
-        let _ = writeln!(out, "Port    : {}", s(i.pPortName));
-        let share = s(i.pShareName);
-        if !share.is_empty() {
-            let _ = writeln!(out, "Partage : {share}");
-        }
-        let _ = writeln!(out, "{}", "-".repeat(60));
-    }
-    out.push_str("=== FIN DE LA LISTE ===\n");
-    let dir = root.join(crate::printers::PRINTERS_DIR);
-    std::fs::create_dir_all(&dir)?;
-    crate::util::write_atomic(&dir.join("printers.txt"), out)?;
-    Ok(infos.len())
 }
 
 // ───────────────────────── Bureau ─────────────────────────

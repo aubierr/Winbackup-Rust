@@ -3,11 +3,11 @@
 use crate::appver::{self, AppState, Mark};
 use crate::config::{default_backup_root, Settings};
 use crate::copy::Shared;
-use crate::ops::{self, BackupRequest, Level, Options, Outcome, RestoreRequest, SourceStat};
+use crate::ops::{self, BackupRequest, Options, Outcome, RestoreRequest, SourceStat};
 use crate::paths::{self, SystemFolder};
 use crate::profiles::{self, Profile};
 use crate::style;
-use crate::util::{format_duration, format_size, machine_name};
+use crate::util::{format_duration, format_size, machine_name, Level};
 use eframe::egui::{self, Color32, RichText};
 use std::collections::HashMap;
 use std::path::PathBuf;

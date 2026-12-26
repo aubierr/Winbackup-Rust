@@ -6,8 +6,8 @@
 
 use crate::config::{default_backup_root, Settings};
 use crate::copy::Shared;
-use crate::ops::{self, BackupRequest, Level, Options};
-use crate::util::{format_size, machine_id, machine_name, user_name};
+use crate::ops::{self, BackupRequest, Options};
+use crate::util::{format_size, machine_id, machine_name, user_name, Level};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;

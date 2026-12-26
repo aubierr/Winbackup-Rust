@@ -1,9 +1,8 @@
 //! Versions des applications dont les profils sont repris : relevé, dernière version publiée (sites des éditeurs)
 //! et comparaison entre postes. Rien n'est mis à jour automatiquement : les écarts sont seulement signalés.
 
-use crate::ops::Level;
-use crate::profiles::{self, Profile};
-use crate::util::wide;
+use crate::profiles::{self, Profile, PROFILES_DIR};
+use crate::util::{wide, Level};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -250,7 +249,7 @@ pub fn match_mark(old: Option<&str>, now: Option<&str>) -> (Mark, &'static str) 
 pub fn saved_apps(root: &Path, saved: &BTreeMap<String, String>) -> Vec<(&'static str, &'static str, Option<String>)> {
     profiles::all_profiles()
         .iter()
-        .filter(|p| has_version(p) && root.join(crate::ops::PROFILES_DIR).join(p.name).is_dir())
+        .filter(|p| has_version(p) && root.join(PROFILES_DIR).join(p.name).is_dir())
         .map(|p| (p.name, p.display, saved.get(p.name).cloned()))
         .collect()
 }

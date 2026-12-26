@@ -7,9 +7,9 @@ use crate::extras;
 use crate::meta::{self, BackupInfo, Folder, FolderKind};
 use crate::paths::{self, SystemFolder};
 use crate::printers;
-use crate::profiles::{self, Profile};
+use crate::profiles::{self, Profile, PROFILES_DIR};
 use crate::storage;
-use crate::util::{format_duration, format_size, long_path, machine_name, norm_key, now_stamp, overlaps, user_name};
+use crate::util::{format_duration, format_size, long_path, machine_name, norm_key, now_stamp, overlaps, user_name, Level};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const REPORT_FILE: &str = "backup_report.txt";
-pub const PROFILES_DIR: &str = "Profiles";
 const RESERVED_NAMES: [&str; 8] = [
     "Profiles",
     "Public",
@@ -32,13 +31,6 @@ const MOZILLA_CONFIG_FILES: [&str; 4] = ["profiles.ini", "profiles.ini.lock", "p
 /// Noms canoniques des dossiers système : jamais attribués à un dossier supplémentaire (la restauration
 /// les envoie vers le dossier système de ce poste).
 const SYSTEM_NAMES: [&str; 10] = ["Desktop", "Documents", "Pictures", "Music", "Downloads", "Videos", "Contacts", "Favorites", "OneDrive", "LocalBackup"];
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Level {
-    Info,
-    Warn,
-    Error,
-}
 
 pub type LogFn<'a> = &'a (dyn Fn(Level, String) + Sync);
 
@@ -1001,7 +993,7 @@ fn export_settings(dest: &Path, o: &Options, log: LogFn) {
         }
     }
     if o.printers {
-        match extras::export_printers(dest) {
+        match printers::export_printers(dest) {
             Ok(n) => log(Level::Info, format!("{n} imprimante(s) exportée(s)")),
             Err(e) => log(Level::Warn, format!("Export des imprimantes impossible : {e}")),
         }

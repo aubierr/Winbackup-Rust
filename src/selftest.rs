@@ -3,9 +3,9 @@
 
 use crate::config::Settings;
 use crate::copy::Shared;
-use crate::ops::{self, BackupRequest, Level, Options, RestoreRequest};
+use crate::ops::{self, BackupRequest, Options, RestoreRequest};
 use crate::profiles::Profile;
-use crate::util::long_path;
+use crate::util::{long_path, Level};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
