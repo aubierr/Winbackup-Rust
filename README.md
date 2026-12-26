@@ -21,7 +21,7 @@
 
 <p align="center">
   <a href="https://github.com/aubierr/Winbackup-Rust/releases/latest"><strong>⬇ Download WinBackup</strong></a>
-  · a single ~5 MB <code>.exe</code> file, nothing to install
+  · a single ~6 MB <code>.exe</code> file, nothing to install
 </p>
 
 ---
@@ -40,8 +40,9 @@
    automatically; click **Restaurer** (Restore).
 3. **Read the report**: it lists what is left to do by hand.
 
-The backup goes to `C:\Sauv_WinBackup\<computer>`, or to the network share set in **Réglages** (Settings). Everything is
-checked by default, except Wi-Fi and network drives.
+The backup goes to `C:\Sauv_WinBackup\<computer>`, or to the network share set in **Réglages** (Settings). Everything
+found on the computer is checked by default, except Edge; a confirmation is asked before saving Wi-Fi passwords, which are
+stored in clear text.
 
 64-bit Windows 10 or 11. Administrator rights are only needed for IP printers.
 
@@ -73,7 +74,7 @@ Details are in the [release notes](https://github.com/aubierr/Winbackup-Rust/rel
 | **Desktop** | Wallpaper, icon positions, resolution |
 | **Pinned items** | Taskbar and Windows 11 Start menu |
 | **Printers** | Shared ones reconnected, IP ones recreated with their driver, default printer |
-| **Wi-Fi, network drives** *(opt-in)* | Networks and passwords, drive letters |
+| **Wi-Fi, network drives** | Networks and passwords, drive letters |
 | **Programs** | List for reference: nothing is installed; versions are compared, with an update link |
 
 **Not carried over**: passwords and cookies of Chrome, Edge, Brave, Vivaldi and Opera (encrypted with the old
@@ -81,9 +82,13 @@ computer's Windows account). WinBackup offers a link to each browser's export pa
 
 ## Guarantees
 
-- **Nothing is deleted when restoring**: a file changed on the new computer is kept, replaced configuration files are
-  kept alongside (`.avant_winbackup`).
-- **Every copy is verified**; an interrupted copy never leaves a half-written file.
+- **Nothing is deleted when restoring**: in folders, a newer file on the new computer is kept, and a different older
+  one is kept alongside (`.avant_winbackup`), like replaced configuration files. Browser profiles do replace those of the
+  new computer (its bookmarks are kept alongside).
+- **Every copy is verified**: presence, size and date of each file. Contents are only read back if that option is turned
+  on in **Réglages** (Settings). An interrupted copy never leaves a half-written file under its real name.
+- **Nothing is skipped silently**: the report counts excluded files (system, `.tmp`, `.cache`) and names links and
+  junctions that were not followed. Files hidden by the user are backed up.
 - **Incremental backup**: only changed files are copied again, so a replacement spread over several days stays in one
   folder.
 - **Mistakes are blocked**: backing up on the new computer, into another computer's folder, or restoring another
@@ -99,6 +104,7 @@ Chromium protected settings may be reset (sync brings them back). Only restore b
 |---|---|
 | `--onglet restauration` / `--onglet reglages` | Opens that tab directly (handy as a shortcut on the new computer) |
 | `--sauvegarder [destination]` | Backs up in a console window, without the graphical interface, with the default choices |
+| `--sans-question` | With `--sauvegarder`: asks nothing (scheduled task). A destination needing confirmation is refused, Wi-Fi is not included |
 | `--journal-detaille` | Writes `winbackup_detail_….log` next to the exe (and the report); works with `--sauvegarder` |
 
 Settings live in `winbackup.json`, **next to the exe**: they travel with the USB stick.

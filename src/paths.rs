@@ -58,17 +58,34 @@ pub fn app_data() -> PathBuf {
     known(&FOLDERID_RoamingAppData).unwrap_or_else(|| user_profile().join(r"AppData\Roaming"))
 }
 
-pub fn one_drive() -> Option<PathBuf> {
-    let up = user_profile();
-    for v in ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"] {
-        if let Some(p) = env(v) {
-            if p.is_dir() {
-                return Some(p);
-            }
+/// Dossiers OneDrive de ce poste : compte personnel et comptes professionnels, sans doublon.
+pub fn one_drives() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"].iter().filter_map(|v| env(v)).collect();
+    // Un compte de plus que les variables d'environnement n'en décrivent (plusieurs organisations)
+    if let Ok(k) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\OneDrive\Accounts") {
+        found.extend(k.enum_keys().flatten().filter_map(|a| k.open_subkey(a).ok()?.get_value::<String, _>("UserFolder").ok()).map(PathBuf::from));
+    }
+    found.push(user_profile().join("OneDrive"));
+    let mut v: Vec<PathBuf> = Vec::new();
+    for p in found {
+        if p.is_dir() && !v.iter().any(|x| crate::util::norm_key(x) == crate::util::norm_key(&p)) {
+            v.push(p);
         }
     }
-    let p = up.join("OneDrive");
-    p.is_dir().then_some(p)
+    v
+}
+
+/// Nom de chaque dossier OneDrive dans la sauvegarde : « OneDrive » pour le premier, puis le nom du dossier.
+fn one_drive_names(dirs: Vec<PathBuf>) -> Vec<(String, PathBuf)> {
+    let mut v: Vec<(String, PathBuf)> = Vec::new();
+    for p in dirs {
+        let leaf = crate::util::file_name(&p);
+        let base = if v.is_empty() { "OneDrive".to_string() } else { leaf };
+        let taken = |n: &str| v.iter().any(|(x, _)| x.eq_ignore_ascii_case(n));
+        let name = (1..).map(|i| if i == 1 { base.clone() } else { format!("{base} ({i})") }).find(|n| !taken(n)).unwrap_or(base.clone());
+        v.push((name, p));
+    }
+    v
 }
 
 /// Dossiers publics existants (Bureau public, Documents publics…).
@@ -118,8 +135,8 @@ pub fn default_system_folders() -> Vec<SystemFolder> {
             add(n, d, p, false);
         }
     }
-    if let Some(p) = one_drive() {
-        add("OneDrive", "OneDrive", p, false);
+    for (name, p) in one_drive_names(one_drives()) {
+        add(&name, &name, p, false);
     }
     // Toujours affiché, même s'il n'existe pas
     add("LocalBackup", "Dossier Backup", PathBuf::from(r"C:\Backup"), false);
@@ -191,6 +208,14 @@ pub fn rename_profile_user(path: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_one_drive_gets_its_own_name() {
+        let n = one_drive_names([r"C:\U\OneDrive - Contoso", r"C:\U\OneDrive", r"D:\OneDrive"].map(PathBuf::from).to_vec());
+        assert_eq!(n.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["OneDrive", "OneDrive (2)", "OneDrive (3)"]);
+        let n = one_drive_names([r"C:\U\OneDrive", r"C:\U\OneDrive - Contoso"].map(PathBuf::from).to_vec());
+        assert_eq!(n[1].0, "OneDrive - Contoso");
+    }
 
     #[test]
     fn rename_user_in_paths() {

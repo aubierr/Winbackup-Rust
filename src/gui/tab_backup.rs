@@ -33,9 +33,9 @@ impl App {
         ui.columns(2, |cols| {
             // Colonne gauche : dossiers
             style::card(&mut cols[0], dark, Some(style::icon::FOLDER), "Dossiers", |ui| {
-                let stats = &self.stats;
+                let (stats, present) = (&self.stats, &self.present);
                 in_columns(ui, 2, &mut self.folders, |ui, f| {
-                    let avail = f.available();
+                    let avail = present.contains(&f.path);
                     let stat = stats.iter().find(|s| s.path == f.path).map(|s| format_size(s.size)).unwrap_or_default();
                     let right = if !avail { "absent".to_string() } else { stat };
                     style::switch(ui, dark, &mut f.selected, &f.display, &right, avail).on_hover_text(f.path.display().to_string());
@@ -79,10 +79,10 @@ impl App {
             // Colonne droite : applications + système + options
             let ui = &mut cols[1];
             style::card(ui, dark, Some(style::icon::APPS), "Navigateurs et messagerie", |ui| {
-                let stats = &self.stats;
+                let (stats, present) = (&self.stats, &self.present);
                 let apps = &self.apps;
                 in_columns(ui, 2, &mut self.profiles, |ui, p| {
-                    let avail = p.available();
+                    let avail = present.contains(&p.path);
                     let right =
                         if !avail { "absent".to_string() } else { stats.iter().find(|s| s.path == p.path).map(|s| format_size(s.size)).unwrap_or_default() };
                     // Version et état de mise à jour (la taille, une fois analysée, remplace la version)

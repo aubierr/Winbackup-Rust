@@ -1,6 +1,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod appver;
+#[cfg(test)]
+mod audit;
 mod cli;
 mod config;
 mod copy;
@@ -66,7 +68,7 @@ fn main() {
     trace::force_from_args(std::env::args().skip(1));
     // Sans interface graphique (poste sans pilote graphique) : `--sauvegarder [destination]`
     if let Some(dest) = cli::backup_requested(std::env::args().skip(1)) {
-        std::process::exit(cli::run_backup(dest));
+        std::process::exit(cli::run_backup(dest, cli::quiet_requested(std::env::args().skip(1))));
     }
     gui::run();
 }

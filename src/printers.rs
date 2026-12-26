@@ -8,7 +8,7 @@
 //! * USB : Windows les réinstalle tout seul au branchement ;
 //! * imprimantes virtuelles (PDF, XPS, OneNote, Fax) : présentes sur tous les postes, ignorées.
 
-use crate::util::{is_admin, ps_quote, run_hidden, run_hidden_timeout, wide};
+use crate::util::{is_admin, ps_quote, run_hidden, run_hidden_timeout, wide, Level, SayFn};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Graphics::Printing::*;
@@ -249,10 +249,10 @@ pub fn export_printers(root: &Path) -> std::io::Result<usize> {
 }
 
 /// Sauvegarde : liste (`printers.json`) + paquets de pilotes des imprimantes IP.
-pub fn backup(root: &Path, log: &dyn Fn(String)) -> std::io::Result<usize> {
+pub fn backup(root: &Path, log: SayFn) -> std::io::Result<usize> {
     let all = list();
     for p in all.iter().filter(|p| p.wsd && p.host.is_empty()) {
-        log(format!("Imprimante {} (WSD) : adresse IPv4 inconnue, à réinstaller à la main si Windows ne la retrouve pas", p.name));
+        log(Level::Warn, format!("Imprimante {} (WSD) : adresse IPv4 inconnue, à réinstaller à la main si Windows ne la retrouve pas", p.name));
     }
     let mut printers: Vec<Printer> = all.into_iter().filter(|p| p.kind() != Kind::Other).collect();
     let dir = root.join(PRINTERS_DIR);
@@ -263,9 +263,9 @@ pub fn backup(root: &Path, log: &dyn Fn(String)) -> std::io::Result<usize> {
         let rel = format!(r"Drivers\{}", crate::util::file_name(&pkg));
         if !dir.join(&rel).is_dir() {
             match copy_dir(&pkg, &dir.join(&rel)) {
-                Ok(bytes) => log(format!("Pilote « {} » sauvegardé ({})", p.driver, crate::util::format_size(bytes))),
+                Ok(bytes) => log(Level::Info, format!("Pilote « {} » sauvegardé ({})", p.driver, crate::util::format_size(bytes))),
                 Err(e) => {
-                    log(format!("Pilote « {} » non sauvegardé : {e}", p.driver));
+                    log(Level::Warn, format!("Pilote « {} » non sauvegardé : {e}", p.driver));
                     continue;
                 }
             }
@@ -360,7 +360,7 @@ fn local_driver_package(pkg: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> 
 }
 
 /// Réinstalle les imprimantes de la sauvegarde. Retourne celles à réinstaller à la main.
-pub fn restore(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
+pub fn restore(root: &Path, log: SayFn) -> Vec<String> {
     let saved = load(root);
     if saved.is_empty() {
         return vec![];
@@ -372,10 +372,10 @@ pub fn restore(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
 
     for p in todo.iter().filter(|p| p.kind() == Kind::Shared) {
         if connect(&p.name) {
-            log(format!("Imprimante {} reconnectée", p.name));
+            log(Level::Info, format!("Imprimante {} reconnectée", p.name));
             restored.push(p);
         } else {
-            log(format!("Imprimante {} non reconnectée (serveur injoignable ou pilote réservé aux administrateurs)", p.name));
+            log(Level::Info, format!("Imprimante {} non reconnectée (serveur injoignable ou pilote réservé aux administrateurs)", p.name));
             failed.push(p.name.clone());
         }
     }
@@ -383,10 +383,13 @@ pub fn restore(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
     let ip: Vec<&Printer> = todo.iter().copied().filter(|p| p.kind() == Kind::Ip).collect();
     if !ip.is_empty() {
         if !is_admin() {
-            log(format!(
-                "Imprimantes IP non recréées (relancer WinBackup en administrateur) : {}",
-                ip.iter().map(|p| format!("{} ({})", p.name, p.host)).collect::<Vec<_>>().join(", ")
-            ));
+            log(
+                Level::Info,
+                format!(
+                    "Imprimantes IP non recréées (relancer WinBackup en administrateur) : {}",
+                    ip.iter().map(|p| format!("{} ({})", p.name, p.host)).collect::<Vec<_>>().join(", ")
+                ),
+            );
             failed.extend(ip.iter().map(|p| p.name.clone()));
         } else {
             // Paquets de pilotes absents de ce poste → magasin de pilotes
@@ -398,7 +401,7 @@ pub fn restore(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
                 }
                 added.push(p.driver_package.clone());
                 if !safe_driver_package(&p.driver_package) {
-                    log(format!("Pilote « {} » : emplacement invalide dans la sauvegarde ({}), ignoré", p.driver, p.driver_package));
+                    log(Level::Info, format!("Pilote « {} » : emplacement invalide dans la sauvegarde ({}), ignoré", p.driver, p.driver_package));
                     continue;
                 }
                 let pkg = root.join(PRINTERS_DIR).join(&p.driver_package);
@@ -407,18 +410,18 @@ pub fn restore(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
                     Ok(infs) => {
                         for inf in infs {
                             match run_hidden("pnputil", &["/add-driver", &inf.display().to_string()]) {
-                                Ok((true, _)) => log(format!("Pilote « {} » ajouté au magasin de pilotes", p.driver)),
-                                _ => log(format!("Pilote « {} » : ajout refusé par pnputil", p.driver)),
+                                Ok((true, _)) => log(Level::Info, format!("Pilote « {} » ajouté au magasin de pilotes", p.driver)),
+                                _ => log(Level::Info, format!("Pilote « {} » : ajout refusé par pnputil", p.driver)),
                             }
                         }
                     }
-                    Err(e) => log(format!("Pilote « {} » non installé : {e}", p.driver)),
+                    Err(e) => log(Level::Info, format!("Pilote « {} » non installé : {e}", p.driver)),
                 }
                 let _ = std::fs::remove_dir_all(&tmp);
             }
             match powershell(&ip_script(&ip)) {
                 Ok((_, out)) if out.is_empty() => {
-                    log("Imprimantes IP non recréées : PowerShell n'a rien renvoyé".into());
+                    log(Level::Info, "Imprimantes IP non recréées : PowerShell n'a rien renvoyé".into());
                     failed.extend(ip.iter().map(|p| p.name.clone()));
                 }
                 Ok((_, out)) => {
@@ -427,19 +430,19 @@ pub fn restore(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
                         let line = out.lines().map(str::trim).find(|l| l.split('|').nth(1) == Some(id.as_str()));
                         match line {
                             Some(l) if l.starts_with("OK|") => {
-                                log(format!("Imprimante {} recréée ({}{})", p.name, p.host, if p.wsd { ", anciennement en WSD" } else { "" }));
+                                log(Level::Info, format!("Imprimante {} recréée ({}{})", p.name, p.host, if p.wsd { ", anciennement en WSD" } else { "" }));
                                 restored.push(p);
                             }
                             other => {
                                 let why = other.and_then(|l| l.splitn(3, '|').nth(2)).unwrap_or("échec").trim().to_string();
-                                log(format!("Imprimante {} ({}) non recréée : {why}", p.name, p.host));
+                                log(Level::Info, format!("Imprimante {} ({}) non recréée : {why}", p.name, p.host));
                                 failed.push(p.name.clone());
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    log(format!("Imprimantes IP non recréées : PowerShell indisponible ({e})"));
+                    log(Level::Info, format!("Imprimantes IP non recréées : PowerShell indisponible ({e})"));
                     failed.extend(ip.iter().map(|p| p.name.clone()));
                 }
             }
@@ -450,7 +453,7 @@ pub fn restore(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
         if restored.iter().any(|r| r.name == d.name) || present.contains(&d.name.to_lowercase()) {
             let w = wide(std::ffi::OsStr::new(&d.name));
             if unsafe { SetDefaultPrinterW(w.as_ptr()) } != 0 {
-                log(format!("Imprimante par défaut : {}", d.name));
+                log(Level::Info, format!("Imprimante par défaut : {}", d.name));
             }
         }
     }

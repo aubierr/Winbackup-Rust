@@ -37,7 +37,7 @@ pub fn all_profiles() -> Vec<Profile> {
         p("Firefox", "Firefox", "firefox", ra.join(r"Mozilla\Firefox\Profiles")),
         p("Opera", "Opera", "opera", ra.join(r"Opera Software\Opera Stable")),
         p("Brave", "Brave", "brave", la.join(r"BraveSoftware\Brave-Browser\User Data")),
-        p("Vivaldi", "Vivaldi", "vivaldi", ra.join(r"Vivaldi\User Data")),
+        p("Vivaldi", "Vivaldi", "vivaldi", la.join(r"Vivaldi\User Data")),
         p("Thunderbird", "Thunderbird", "thunderbird", ra.join(r"Thunderbird\Profiles")),
         p("Outlook", "Outlook", "outlook", la.join(r"Microsoft\Outlook")),
         p("OutlookSignatures", "Signatures Outlook", "", ra.join(r"Microsoft\Signatures")),
@@ -120,6 +120,15 @@ pub fn close_processes(names: &[&str]) -> Vec<String> {
         std::thread::sleep(std::time::Duration::from_millis(700));
     }
     open
+}
+
+/// Applications encore ouvertes malgré `close_processes` (lancées en administrateur, ou relancées par Windows).
+pub fn still_running(names: &[&str]) -> Vec<String> {
+    let wanted: Vec<String> = names.iter().filter(|n| !n.is_empty()).map(|n| n.to_lowercase()).collect();
+    let mut left: Vec<String> = own_processes(&wanted).into_iter().map(|(n, _)| n).collect();
+    left.sort();
+    left.dedup();
+    left
 }
 
 /// Navigateurs sélectionnés dont les mots de passe ne sont pas repris : (nom, affichage, page d'export).
@@ -272,6 +281,24 @@ pub fn has_only_encrypted_bookmarks(root: &std::path::Path) -> bool {
     chromium_profile_dirs(root).iter().any(|d| ENCRYPTED_BOOKMARKS.iter().any(|e| d.join(e).is_file() && !d.join(clear_bookmarks_name(e)).is_file()))
 }
 
+/// Favoris de ce poste que la restauration va remplacer par d'autres : copiés à côté. Renvoie le nombre de copies.
+pub fn keep_bookmarks(backup: &std::path::Path, dest: &std::path::Path) -> std::io::Result<usize> {
+    let mut n = 0;
+    for dir in chromium_profile_dirs(backup) {
+        let Ok(rel) = dir.strip_prefix(backup) else { continue };
+        for f in ["Bookmarks", "AccountBookmarks"] {
+            let here = dest.join(rel).join(f);
+            if let (Ok(saved), Ok(current)) = (std::fs::read(dir.join(f)), std::fs::read(&here)) {
+                if saved != current {
+                    crate::util::copy_aside(&here)?;
+                    n += 1;
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
 /// Après copie depuis un autre poste : met de côté (renomme, sans supprimer) les favoris chiffrés de la destination
 /// lorsque la sauvegarde contient la version en clair ; le navigateur reprend celle-ci et la rechiffre avec sa clé.
 pub fn adopt_clear_bookmarks(backup: &std::path::Path, dest: &std::path::Path) -> Result<usize, String> {
@@ -317,6 +344,19 @@ impl Section {
             self.lines.remove(i);
         }
     }
+}
+
+/// Profils de `profiles.ini` rangés hors du dossier `Profiles`, le seul sauvegardé.
+pub fn profiles_elsewhere(content: &str) -> Vec<String> {
+    parse(content)
+        .iter()
+        .filter(|s| s.name.to_lowercase().starts_with("profile"))
+        .filter_map(|s| {
+            let path = s.get("Path")?;
+            let inside = s.get("IsRelative").as_deref() == Some("1") && path.replace('\\', "/").to_lowercase().starts_with("profiles/");
+            (!inside).then_some(path)
+        })
+        .collect()
 }
 
 fn parse(content: &str) -> Vec<Section> {
@@ -564,5 +604,26 @@ mod tests {
             assert_eq!(has, !matches!(p.name, "Outlook" | "OutlookSignatures"), "{}", p.name);
             assert!(download_page(p.name, false).is_none_or(|u| u.starts_with("https://")));
         }
+    }
+
+    #[test]
+    fn profiles_outside_the_usual_folder_are_found() {
+        let ini = "[Profile0]\nName=a\nIsRelative=1\nPath=Profiles/abc.default\n[Profile1]\nName=b\nIsRelative=0\nPath=D:\\Mail\\b\n[General]\nVersion=2\n";
+        assert_eq!(profiles_elsewhere(ini), [r"D:\Mail\b"]);
+    }
+
+    #[test]
+    fn replaced_bookmarks_are_kept_once() {
+        let b = std::env::temp_dir().join(format!("wb_favoris_{}", std::process::id()));
+        let (saved, here) = (b.join("sauv"), b.join("ici"));
+        for (d, t) in [(&saved, "ancien poste"), (&here, "nouveau poste")] {
+            std::fs::create_dir_all(d.join("Default")).unwrap();
+            std::fs::write(d.join("Default/Bookmarks"), t).unwrap();
+        }
+        assert_eq!(keep_bookmarks(&saved, &here).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(here.join("Default/Bookmarks.avant_winbackup")).unwrap(), "nouveau poste");
+        std::fs::copy(saved.join("Default/Bookmarks"), here.join("Default/Bookmarks")).unwrap();
+        assert_eq!(keep_bookmarks(&saved, &here).unwrap(), 0, "déjà identiques");
+        let _ = std::fs::remove_dir_all(&b);
     }
 }

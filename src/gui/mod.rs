@@ -35,6 +35,10 @@ enum Msg {
     /// Résultat de l'analyse + espace libre sur la destination
     Stats(Vec<SourceStat>, Option<u64>),
     AppState(&'static str, AppState),
+    /// Destination contrôlée : confirmations à demander avant la sauvegarde
+    DestChecked(Box<PendingBackup>),
+    /// Dossiers et profils présents sur ce poste
+    Present(std::collections::HashSet<PathBuf>),
     AppsChecked,
     WifiSaved,
     /// Destination par défaut, une fois le NAS testé (jusqu'à 2 s, hors du fil de l'interface)
@@ -157,7 +161,9 @@ enum Existing {
     /// Sa propre sauvegarde : mise à jour ; `mirror` : les fichiers supprimés du poste en seront retirés
     /// (`mixed` : jamais, d'autres fichiers que les siens s'y trouvent)
     Own { mirror: bool, mixed: bool },
-    /// Des fichiers qui ne sont pas une sauvegarde WinBackup (ou une sauvegarde illisible)
+    /// Une sauvegarde dont la description ne peut pas être lue (abîmée, verrouillée, format plus récent)
+    Unreadable,
+    /// Des fichiers qui ne sont pas une sauvegarde WinBackup
     Foreign,
 }
 
@@ -211,6 +217,12 @@ struct App {
     show_analysis: bool,
     /// Sauvegarde demandée, en attente des confirmations (mots de passe, Wi-Fi)
     pending_backup: Option<PendingBackup>,
+    /// Contrôle de la destination en cours, en arrière-plan
+    dest_checking: bool,
+    /// Dossiers et profils présents, relevés en arrière-plan (un dossier redirigé vers un serveur éteint fige l'appel)
+    present: std::collections::HashSet<PathBuf>,
+    present_checked: Option<Instant>,
+    present_pending: bool,
     /// Restauration demandée, en attente de confirmation
     pending_restore: Option<RestoreRequest>,
     /// Case « je confirme » cochée (sauvegarde d'un autre poste et d'un autre utilisateur)
@@ -299,7 +311,7 @@ pub fn run() {
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
         if answer == rfd::MessageDialogResult::Yes {
-            std::process::exit(crate::cli::run_backup(None));
+            std::process::exit(crate::cli::run_backup(None, false));
         }
     }
 }
@@ -367,6 +379,10 @@ impl App {
             show_log: false,
             show_analysis: false,
             pending_backup: None,
+            dest_checking: false,
+            present: Default::default(),
+            present_checked: None,
+            present_pending: false,
             pending_restore: None,
             restore_ack: false,
             analysis_free: None,
@@ -391,6 +407,13 @@ impl App {
         };
         // Avant le premier affichage : la barre de titre apparaît directement aux bonnes couleurs
         style::paint_title_bar(app.hwnd, dark);
+        app.present = app.folders.iter().filter(|f| f.available()).map(|f| f.path.clone()).collect();
+        app.present.extend(app.profiles.iter().filter(|p| p.available()).map(|p| p.path.clone()));
+        app.present_checked = Some(Instant::now());
+        if let Some(u) = crate::util::other_session_user() {
+            let me = crate::util::user_name();
+            app.push_log(Level::Error, format!("WinBackup tourne sous le compte {me}, mais la session est celle de {u} : les dossiers et profils affichés sont ceux de {me}. Relancez-le sans « Exécuter en tant qu'administrateur »."));
+        }
         app.search_backups(&cc.egui_ctx);
         app.check_apps(&cc.egui_ctx);
         let (tx, ctx, settings) = (app.tx.clone(), cc.egui_ctx.clone(), app.settings.clone());
@@ -422,6 +445,7 @@ impl eframe::App for App {
     /// tâches doit y être vue.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain(ctx);
+        self.check_present(ctx);
         self.watch_close(ctx);
     }
 
@@ -674,7 +698,9 @@ impl App {
                         self.shared.cancel.store(true, Relaxed);
                     }
                 } else if let Some(o) = &self.last_outcome {
-                    if o.complete() {
+                    if o.complete() && o.online_only > 0 {
+                        style::chip(ui, &format!("Terminé, {} en ligne non copié(s)", o.online_only), style::WARN);
+                    } else if o.complete() {
                         style::chip(ui, "Terminé", style::OK);
                     } else if o.cancelled {
                         style::chip(ui, "Annulé", style::WARN);
@@ -695,7 +721,7 @@ impl App {
                             self.start_analyze(ctx);
                         }
                         if style::primary_button(ui, style::icon::BACKUP, "Sauvegarder").clicked() {
-                            self.start_backup();
+                            self.start_backup(ctx);
                         }
                     }
                     Tab::Restore => {

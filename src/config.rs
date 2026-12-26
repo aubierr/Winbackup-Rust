@@ -57,7 +57,7 @@ impl Settings {
     fn load_from(path: &std::path::Path) -> (Self, Option<String>) {
         let Ok(text) = std::fs::read_to_string(path) else { return (Settings::default(), None) };
         match crate::util::parse_json(&text) {
-            Ok(s) => (s, None),
+            Ok(s) => (Settings::bounded(s), None),
             Err(e) => {
                 let bad = path.with_extension("json.invalide");
                 let kept = std::fs::copy(path, &bad).is_ok();
@@ -69,6 +69,16 @@ impl Settings {
                 (Settings::default(), Some(msg))
             }
         }
+    }
+
+    /// Valeurs saisies à la main dans le fichier ramenées à des limites raisonnables (au-delà de 16 threads, la copie de
+    /// petits fichiers ralentit ; des milliers feraient échouer l'opération).
+    fn bounded(mut self) -> Self {
+        self.copy_threads = self.copy_threads.min(64);
+        self.parallel_sources = self.parallel_sources.min(16);
+        self.max_retry_attempts = self.max_retry_attempts.min(10);
+        self.retry_delay_seconds = self.retry_delay_seconds.min(60);
+        self
     }
 
     /// Erreur renvoyée (exe dans un dossier protégé, clé USB en lecture seule…) plutôt qu'ignorée.
@@ -148,6 +158,9 @@ mod tests {
         assert_eq!((s.copy_threads, s.verify_after_copy, warn), (8, true, None), "champs absents = valeurs par défaut");
         std::fs::write(&p, "{ \"RetryDelaySeconds\": 7 }").unwrap();
         assert_eq!(Settings::load_from(&p).0.retry_delay_seconds, 7);
+        std::fs::write(&p, "{ \"CopyThreads\": 1000000, \"ParallelSources\": 5000, \"MaxRetryAttempts\": 99999, \"RetryDelaySeconds\": 86400 }").unwrap();
+        let s = Settings::load_from(&p).0;
+        assert_eq!((s.copy_threads, s.parallel_sources, s.max_retry_attempts, s.retry_delay_seconds), (64, 16, 10, 60));
         let json = serde_json::to_string(&Settings::default()).unwrap();
         assert!(json.contains("\"RetryDelaySeconds\"") && !json.contains("RetryBase"));
         let _ = std::fs::remove_dir_all(&dir);

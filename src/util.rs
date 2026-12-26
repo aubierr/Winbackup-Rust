@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Gravité d'une ligne du journal affiché et du rapport.
@@ -12,6 +12,9 @@ pub enum Level {
     Warn,
     Error,
 }
+
+/// Journal d'une étape : gravité et message.
+pub type SayFn<'a> = &'a dyn Fn(Level, String);
 
 /// Délai par défaut d'une commande externe (netsh, reg, pnputil…) : au-delà, elle est arrêtée.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
@@ -87,26 +90,70 @@ pub fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
     parse_json(&std::fs::read_to_string(p).ok()?).ok()
 }
 
-/// Chemin au format « verbatim » (`\\?\`) pour dépasser la limite de 260 caractères.
-/// Les chemins courts, relatifs, déjà préfixés ou contenant `.`/`..` sont laissés tels quels
-/// (le préfixe `\\?\` désactive la normalisation : `.` et `..` deviendraient des noms).
+/// Chemin au format « verbatim » (`\\?\`) : dépasse la limite de 260 caractères et désigne exactement le nom lu sur le
+/// disque. Sans ce préfixe, Windows retire les points et espaces finaux : « Projet. » serait lu comme « Projet ».
+/// Les chemins relatifs, déjà préfixés ou contenant `.`, `..` ou un `\` doublé sont laissés tels quels (le préfixe
+/// désactive leur normalisation : `.` et `..` deviendraient des noms).
 pub fn long_path(p: &Path) -> PathBuf {
-    let s = p.as_os_str().to_string_lossy();
-    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") || s.len() < 240 {
+    const SEP: u16 = b'\\' as u16;
+    let mut w: Vec<u16> = p.as_os_str().encode_wide().map(|c| if c == b'/' as u16 { SEP } else { c }).collect();
+    let unc = w.starts_with(&[SEP, SEP]);
+    let drive = w.len() > 2 && w[1] == b':' as u16 && w[2] == SEP;
+    if !(unc || drive) || (unc && matches!(w.get(2), Some(&c) if c == b'?' as u16 || c == b'.' as u16)) {
         return p.to_path_buf();
     }
-    if p.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
+    let root = if unc { 2 } else { 3 };
+    // `D:\\` seul : aucun élément après la racine
+    let body = w[root..].strip_suffix(&[SEP]).unwrap_or(&w[root..]);
+    let odd = |c: &[u16]| c.is_empty() || matches!(c, [d] | [d, _] if *d == b'.' as u16 && c.iter().all(|x| x == d));
+    if !body.is_empty() && body.split(|c| *c == SEP).any(odd) {
         return p.to_path_buf();
     }
-    let s = s.replace('/', "\\");
-    if let Some(rest) = s.strip_prefix(r"\\") {
-        return PathBuf::from(format!(r"\\?\UNC\{}", rest));
+    let prefix = if unc { r"\\?\UNC\" } else { r"\\?\" };
+    let rest = w.split_off(if unc { 2 } else { 0 });
+    PathBuf::from(OsString::from_wide(&prefix.encode_utf16().chain(rest).collect::<Vec<u16>>()))
+}
+
+/// Emplacement réel d'un chemin, même s'il n'existe pas encore en entier : jonctions, liens et lecteurs `subst` résolus.
+pub fn real_path(p: &Path) -> PathBuf {
+    let mut existing = p;
+    let mut rest: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(existing) {
+            return rest.iter().rev().fold(c, |acc, n| acc.join(n));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(n)) => {
+                rest.push(n.to_os_string());
+                existing = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
     }
-    let b = s.as_bytes();
-    if b.len() > 2 && b[1] == b':' {
-        return PathBuf::from(format!(r"\\?\{}", s));
+}
+
+/// Volume de ce poste qui conserve les dates exactement (NTFS, ReFS) ; `false` pour un NAS, FAT32 ou exFAT.
+pub fn exact_times(p: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    if is_remote(p) {
+        return false;
     }
-    p.to_path_buf()
+    let mut root = [0u16; 512];
+    let mut fs = [0u16; 32];
+    let ok = unsafe {
+        GetVolumePathNameW(wide(p.as_os_str()).as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+            && GetVolumeInformationW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs.as_mut_ptr(),
+                fs.len() as u32,
+            ) != 0
+    };
+    ok && matches!(from_wide_nul(&fs).as_str(), "NTFS" | "ReFS")
 }
 
 pub fn is_network_path(p: &Path) -> bool {
@@ -177,6 +224,37 @@ pub fn machine_id() -> String {
         .and_then(|k| k.get_value::<String, _>("MachineGuid"))
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default()
+}
+
+/// Identifiant du matériel (UUID SMBIOS, retenu par Windows au démarrage). Vide s'il est illisible ou fantaisiste.
+pub fn hardware_id() -> String {
+    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\HardwareConfig")
+        .and_then(|k| k.get_value::<String, _>("LastConfig"))
+        .map(|s| s.trim().trim_matches(['{', '}']).to_lowercase())
+        .ok()
+        // Cartes mères sans numéro : que des 0 ou que des F
+        .filter(|s| s.chars().filter(|c| c.is_ascii_hexdigit()).collect::<std::collections::HashSet<_>>().len() > 2)
+        .unwrap_or_default()
+}
+
+/// Utilisateur de la session Windows, si WinBackup tourne sous un autre compte (« Exécuter en tant qu'administrateur » avec
+/// un autre identifiant) : Bureau, Documents et profils seraient ceux de cet autre compte.
+pub fn other_session_user() -> Option<String> {
+    use windows_sys::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName};
+    const CURRENT_SESSION: u32 = u32::MAX;
+    let mut p: *mut u16 = std::ptr::null_mut();
+    let mut n = 0u32;
+    let ok = unsafe { WTSQuerySessionInformationW(std::ptr::null_mut(), CURRENT_SESSION, WTSUserName, &mut p, &mut n) };
+    if ok == 0 || p.is_null() {
+        return None;
+    }
+    let session = unsafe {
+        let s = from_wide_ptr(p).to_string_lossy().into_owned();
+        WTSFreeMemory(p as *mut _);
+        s
+    };
+    (!session.is_empty() && !user_name().is_empty() && !session.eq_ignore_ascii_case(&user_name())).then_some(session)
 }
 
 /// Processus lancé avec les droits administrateur ? (mémorisé : appelé à chaque image par l'interface)
@@ -541,7 +619,12 @@ mod tests {
         assert_eq!(long_path(Path::new(&dotdot)), PathBuf::from(&dotdot));
         let device = format!(r"\\.\{}", "a".repeat(260));
         assert_eq!(long_path(Path::new(&device)), PathBuf::from(&device));
-        assert_eq!(long_path(Path::new(r"C:\court")), PathBuf::from(r"C:\court"));
+        let lp = |s: &str| long_path(Path::new(s)).to_string_lossy().into_owned();
+        assert_eq!(lp(r"C:\court. "), r"\\?\C:\court. ", "nom exact, même court");
+        assert_eq!((lp(r"D:\"), lp(r"\\nas\p\é.txt")), (r"\\?\D:\".into(), r"\\?\UNC\nas\p\é.txt".into()));
+        for same in ["relatif", r"C:", r"C:relatif", r"C:\a\.\b", r"C:\a\\b", r"\\?\C:\a", ""] {
+            assert_eq!(lp(same), same);
+        }
     }
 
     #[test]

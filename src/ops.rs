@@ -17,6 +17,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const REPORT_FILE: &str = "backup_report.txt";
+/// Liste complète des erreurs et des écarts, quand le rapport n'en montre qu'une partie
+pub const ERRORS_FILE: &str = "backup_errors.txt";
+/// Présent (et verrouillé) pendant une sauvegarde : une seule à la fois dans un même dossier
+const LOCK_FILE: &str = ".winbackup.lock";
 const RESERVED_NAMES: [&str; 8] = [
     "Profiles",
     "Public",
@@ -77,6 +81,7 @@ pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[
             source_path: p.clone(),
             restore_path: p,
             kind: if f.is_public { FolderKind::Public } else { FolderKind::System },
+            keep_removed: false,
         });
     }
     for c in custom {
@@ -97,7 +102,14 @@ pub fn build_mappings(folders: &[SystemFolder], custom: &[PathBuf], previous: &[
         let name = reused.unwrap_or_else(|| unique_name(&leaf_name(c), &taken));
         taken.insert(lower(&name));
         let p = c.to_string_lossy().to_string();
-        maps.push(Folder { name, source_path: p.clone(), restore_path: p, kind: FolderKind::Custom });
+        maps.push(Folder { name, source_path: p.clone(), restore_path: p, kind: FolderKind::Custom, keep_removed: false });
+    }
+    // Même nom, autre emplacement que la fois précédente (Documents redirigé vers OneDrive) : ce que contient déjà la
+    // sauvegarde vient de l'ancien emplacement, le miroir ne doit plus rien y retirer
+    for m in &mut maps {
+        if let Some(old) = previous.iter().find(|o| o.name.eq_ignore_ascii_case(&m.name)) {
+            m.keep_removed = old.keep_removed || norm_key(Path::new(&old.source_path)) != norm_key(Path::new(&m.source_path));
+        }
     }
     maps
 }
@@ -122,6 +134,39 @@ fn resolve_restore_path(m: &Folder) -> PathBuf {
         }
     }
     PathBuf::from(paths::rebase_user_profile(&m.restore_path, &paths::user_profile().to_string_lossy()))
+}
+
+/// Dossier sur un lecteur que ce poste n'a pas (`D:` absent) : restauré dans le profil de l'utilisateur.
+fn existing_drive(dst: PathBuf, name: &str) -> (PathBuf, bool) {
+    let s = dst.to_string_lossy();
+    let missing = s.as_bytes().get(1) == Some(&b':') && !Path::new(&format!("{}\\", &s[..2])).exists();
+    if missing {
+        (paths::user_profile().join(name.replace('/', "\\")), true)
+    } else {
+        (dst, false)
+    }
+}
+
+/// Réserve le dossier de sauvegarde. `Err` : une autre sauvegarde y est en cours. Un dossier qui n'accepte pas ce fichier
+/// (`Ok(None)`) n'empêche pas la sauvegarde.
+fn lock_backup(dest: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(false).share_mode(0).custom_flags(DELETE_ON_CLOSE);
+    match o.open(dest.join(LOCK_FILE)) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.raw_os_error() == Some(32) => Err(format!("Une autre sauvegarde est en cours dans {}", dest.display())),
+        Err(e) => {
+            crate::trace!("Verrou {LOCK_FILE} non posé : {}", crate::trace::err(&e));
+            Ok(None)
+        }
+    }
+}
+
+/// Une sauvegarde écrit-elle en ce moment dans ce dossier ?
+fn backup_running(root: &Path) -> bool {
+    std::fs::File::open(root.join(LOCK_FILE)).is_err_and(|e| e.raw_os_error() == Some(32))
 }
 
 fn backup_subpath(root: &Path, name: &str) -> PathBuf {
@@ -196,7 +241,7 @@ pub fn validate_restore_target(dst: &Path, src: &Path) -> Result<(), String> {
     if autostart.iter().any(|d| crate::util::is_within(&c, d)) {
         return Err(format!("Restauration refusée dans le menu Démarrer / Démarrage : {}", dst.display()));
     }
-    if overlaps(&c, &comparable(src)) {
+    if overlaps(&c, &comparable(src)) || overlaps(&crate::util::real_path(dst), &crate::util::real_path(src)) {
         return Err(format!("Restauration refusée : {} contient la sauvegarde", dst.display()));
     }
     Ok(())
@@ -501,6 +546,10 @@ pub struct Outcome {
     pub kept_newer: u64,
     pub copied_bytes: u64,
     pub mismatches: u64,
+    /// Fichiers OneDrive seulement en ligne, non copiés
+    pub online_only: u64,
+    /// Restauration : fichiers différents de ce poste, gardés à côté (`.avant_winbackup`) avant d'être remplacés
+    pub kept_aside: u64,
     pub cancelled: bool,
     pub elapsed: Duration,
     pub report: Option<PathBuf>,
@@ -527,11 +576,13 @@ struct Run<'a> {
     start: Instant,
     steps: Vec<(&'static str, Duration)>,
     plan_text: String,
+    /// La vérification relit le contenu
+    verify_content: bool,
 }
 
 impl<'a> Run<'a> {
     fn new(kind: Kind, log: LogFn<'a>) -> Self {
-        Run { kind, log, notes: Vec::new(), start: Instant::now(), steps: Vec::new(), plan_text: String::new() }
+        Run { kind, log, notes: Vec::new(), start: Instant::now(), steps: Vec::new(), plan_text: String::new(), verify_content: false }
     }
 
     fn info(&self, m: String) {
@@ -555,11 +606,73 @@ impl<'a> Run<'a> {
     /// Fichiers OneDrive « disponibles en ligne uniquement » : laissés de côté (les copier les téléchargerait tous),
     /// signalés pour que l'utilisateur les rende disponibles sur le poste s'il veut les emporter.
     fn note_online_only(&mut self, results: &[TaskResult]) {
-        for r in results.iter().filter(|r| r.online_only > 0) {
+        for r in results.iter().filter(|r| r.excluded.online_only > 0) {
             self.warn(format!(
                 "{} : {} fichier(s) disponible(s) en ligne uniquement (OneDrive) non copié(s) ; pour les inclure, clic droit > « Toujours conserver sur cet appareil » puis relancer la sauvegarde",
-                r.label, r.online_only
+                r.label, r.excluded.online_only
             ));
+        }
+    }
+
+    /// Données laissées de côté ou modifiées par la copie, à connaître avant de se séparer de l'ancien poste.
+    fn note_excluded(&mut self, results: &[TaskResult]) {
+        for r in results {
+            let x = &r.excluded;
+            if x.links > 0 {
+                let more = if x.links as usize > x.link_names.len() { ", …" } else { "" };
+                self.warn(format!(
+                    "{} : {} lien(s) symbolique(s) ou jonction(s) non suivi(s), leur contenu n'est pas sauvegardé (ajouter leur dossier cible si besoin) : {}{more}",
+                    r.label,
+                    x.links,
+                    x.link_names.join(", ")
+                ));
+            }
+            if x.encrypted > 0 {
+                self.warn(format!("{} : {} fichier(s) chiffré(s) par Windows (EFS), enregistré(s) en clair dans la sauvegarde", r.label, x.encrypted));
+            }
+        }
+    }
+
+    /// Élévation avec un autre compte : les dossiers et profils seraient les siens.
+    fn note_other_account(&mut self) {
+        if let Some(u) = crate::util::other_session_user() {
+            self.warn(format!(
+                "WinBackup tourne sous le compte {} alors que la session est celle de {u} : Bureau, Documents et navigateurs sont ceux de {}. Relancer sans « Exécuter en tant qu'administrateur »",
+                user_name(),
+                user_name()
+            ));
+        }
+    }
+
+    /// Ferme les applications dont les profils sont copiés, et signale celles qui restent ouvertes.
+    fn close_apps(&mut self, names: &[&str]) {
+        let (closed, left) = self.measure("Fermeture des applications", |_| {
+            let closed = profiles::close_processes(names);
+            let left = profiles::still_running(names);
+            (closed, left)
+        });
+        if !closed.is_empty() {
+            self.info(format!("Applications fermées : {}", closed.join(", ")));
+        }
+        if !left.is_empty() {
+            self.warn(format!(
+                "Encore ouverte(s) malgré la fermeture : {} (profil copié pendant son utilisation, à refaire application fermée)",
+                left.join(", ")
+            ));
+        }
+    }
+
+    /// Ce que la vérification n'a pas pu contrôler : ni un succès, ni un écart.
+    fn note_unverified(&mut self, results: &[TaskResult], verify: &[TaskResult]) {
+        for v in verify {
+            // Erreur déjà signalée par la copie : pas répétée
+            let known = results.iter().any(|r| r.label == v.label && r.error_count > 0);
+            if v.error_count > 0 && !known {
+                self.error(format!("{} : vérification incomplète, {}", v.label, v.errors.first().map_or("erreur de lecture", String::as_str)));
+            }
+            if v.unverified > 0 {
+                self.warn(format!("{} : {} fichier(s) non vérifié(s), source illisible (ouverte par une autre application ?)", v.label, v.unverified));
+            }
         }
     }
 
@@ -585,6 +698,7 @@ impl<'a> Run<'a> {
         let hw = storage::probe(paths);
         let plan = storage::make_plan(&hw, task_count, settings.parallel_sources, settings.copy_threads);
         self.plan_text = describe_plan(&hw, &plan);
+        self.verify_content = settings.verify_content;
         self.info(format!("Plan de copie : {}", self.plan_text));
         RunOptions {
             plan,
@@ -604,12 +718,16 @@ impl<'a> Run<'a> {
     }
 
     /// Bilan, durées, rapport et résumé : fin commune de la sauvegarde et de la restauration.
-    fn finish(self, root: &Path, results: &[TaskResult], verify: &[TaskResult], cancelled: bool) -> Outcome {
+    fn finish(self, root: &Path, results: &[TaskResult], verify: &[TaskResult], shared: &Shared) -> Outcome {
+        // Arrêt décidé par WinBackup (disque plein…) : un échec, pas une annulation
+        let cancelled = shared.cancelled() && shared.stop_reason().is_none();
         let mut out = Outcome { kind: self.kind, cancelled, ..Default::default() };
         for r in results {
             out.copied_files += r.copied;
             out.skipped_files += r.skipped;
             out.kept_newer += r.kept_newer;
+            out.kept_aside += r.kept_aside;
+            out.online_only += r.excluded.online_only;
             out.copied_bytes += r.bytes;
             if !r.ok() && !cancelled {
                 out.failed_sources += 1;
@@ -622,7 +740,7 @@ impl<'a> Run<'a> {
         let timing_line = format!("⏱ {steps} (copie des dossiers : {})", format_duration(self.step("Copie")));
         self.info(timing_line.clone());
         out.elapsed = self.start.elapsed();
-        out.report = write_report(&out, root, results, verify, &self.notes, &self.plan_text, &timing_line);
+        out.report = self.write_report(&out, root, results, verify, &timing_line);
         out.summary = summary_text(&out);
         out
     }
@@ -748,25 +866,50 @@ fn backup_with(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, l
 fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn, free_space: FreeSpaceFn) -> Outcome {
     let mut run = Run::new(Kind::Backup, log);
     shared.reset();
+    shared.clear_stop();
 
     if let Err(e) = validate_destination(&req.dest) {
         return run.abort(e.clone(), format!("Destination invalide : {e}"));
     }
+    if let Err(e) = std::fs::create_dir_all(long_path(&req.dest)) {
+        return run.abort(format!("Création de la destination impossible : {e}"), format!("Destination inaccessible : {e}"));
+    }
+    // Avant de lire la description : une autre sauvegarde pourrait être en train de l'écrire
+    let _lock = match lock_backup(&req.dest) {
+        Ok(l) => l,
+        Err(m) => return run.abort(m.clone(), m),
+    };
+
     // Sauvegarde neuve : tout sera copié, on peut comparer le volume à l'espace libre.
     // Après une sauvegarde interrompue, une partie est déjà là : simple avertissement.
     let previous_info = match meta::read(&req.dest) {
         Some(Ok(i)) => Some(i),
-        Some(Err(e)) => {
-            log(Level::Warn, format!("{e} : noms des dossiers recalculés"));
-            None
+        // Description présente mais illisible : la réécrire ferait perdre la liste des dossiers restaurables
+        Some(Err(e)) if !req.other_install_ok => {
+            return run.abort(
+                format!("{e} : sauvegarde refusée dans {}", req.dest.display()),
+                format!("Sauvegarde refusée : {} contient déjà une sauvegarde dont la description est inutilisable ({e})", req.dest.display()),
+            );
         }
+        Some(Err(e)) => match crate::util::copy_aside(&req.dest.join(meta::BACKUP_FILE)) {
+            Ok(kept) => {
+                let kept = kept.map(|k| k.display().to_string()).unwrap_or_default();
+                run.warn(format!("{e} : ancien fichier gardé dans {kept}, noms des dossiers recalculés"));
+                None
+            }
+            Err(copy) => {
+                let m = format!("Sauvegarde refusée : {e}, et l'ancien fichier ne peut pas être mis de côté ({copy})");
+                return run.abort(m.clone(), m);
+            }
+        },
         None => None,
     };
+    run.note_other_account();
     // Qui a fait la sauvegarde existante ? Une autre installation de Windows (l'ancien poste, souvent du même nom) :
     // c'est sans doute une restauration qu'il fallait lancer. La même : sauvegarde miroir (fichiers disparus retirés).
     let current_id = crate::util::machine_id();
     let previous_id = previous_info.as_ref().map(|i| i.machine_id.clone()).unwrap_or_default();
-    let other_install = !previous_id.is_empty() && !current_id.is_empty() && previous_id != current_id;
+    let other_install = previous_info.as_ref().is_some_and(BackupInfo::other_install);
     if other_install && !req.other_install_ok {
         let who = previous_info.as_ref().map(|i| format!("{} / {}", i.machine, i.user)).unwrap_or_default();
         return run.abort(
@@ -782,19 +925,13 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
     let same_user = previous_info.as_ref().is_some_and(|i| i.user.eq_ignore_ascii_case(&user_name()));
     // Fichiers de quelqu'un d'autre dans ce dossier, maintenant ou lors d'une sauvegarde passée : jamais de miroir, il
     // les prendrait pour des fichiers supprimés de ce poste
-    let same_machine =
-        previous_info
-            .as_ref()
-            .is_some_and(|i| if i.machine_id.is_empty() { i.machine.eq_ignore_ascii_case(&machine_name()) } else { i.machine_id == current_id });
+    let same_machine = previous_info.as_ref().is_some_and(BackupInfo::same_machine);
     let mut mixed = previous_info.as_ref().is_some_and(|i| i.mixed || !same_user || !same_machine);
     let mirror = !previous_id.is_empty() && previous_id == current_id && same_user && !mixed;
     let fresh = !req.dest.join(meta::BACKUP_FILE).exists();
     let resumed = previous_info.as_ref().is_some_and(|i| i.incomplete);
     let no_previous = previous_info.is_none();
     let (previous, previous_apps) = previous_info.map(|i| (i.folders, i.apps)).unwrap_or_default();
-    if let Err(e) = std::fs::create_dir_all(long_path(&req.dest)) {
-        return run.abort(format!("Création de la destination impossible : {e}"), format!("Destination inaccessible : {e}"));
-    }
 
     // Mesuré avant la copie : pendant, l'espace déjà consommé ferait croire à une destination trop petite
     let free_at_start = free_space(&req.dest);
@@ -802,10 +939,7 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
     // 1. Fermer les applications dont les profils sont copiés
     if req.options.close_apps && !req.profiles.is_empty() {
         let names: Vec<&str> = req.profiles.iter().map(|p| p.process).collect();
-        let closed = run.measure("Fermeture des applications", |_| profiles::close_processes(&names));
-        if !closed.is_empty() {
-            run.info(format!("Applications fermées : {}", closed.join(", ")));
-        }
+        run.close_apps(&names);
     }
 
     // 2. Sources : mappings + filtrage des sources vides
@@ -816,7 +950,9 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
             run.warn(format!("Source introuvable, ignorée : {}", m.source_path));
             return false;
         }
-        if overlaps(&backup_subpath(&req.dest, &m.name), p) {
+        // Chemins résolus : la destination peut être dans la source à travers une jonction ou un lecteur `subst`
+        let target = backup_subpath(&req.dest, &m.name);
+        if overlaps(&target, p) || overlaps(&crate::util::real_path(&target), &crate::util::real_path(p)) {
             run.error(format!("{} ignoré : la destination est dans la source (copie infinie)", m.name));
             return false;
         }
@@ -834,8 +970,26 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
         false
     });
 
-    let mut tasks: Vec<Task> =
-        mappings.iter().map(|m| Task::new(m.name.clone(), PathBuf::from(&m.source_path), backup_subpath(&req.dest, &m.name), filter_for(m))).collect();
+    for m in mappings.iter().filter(|m| m.keep_removed) {
+        if previous.iter().any(|o| o.name.eq_ignore_ascii_case(&m.name) && !o.keep_removed) {
+            run.warn(format!(
+                "{} a changé d'emplacement depuis la dernière sauvegarde ({}) : les fichiers déjà sauvegardés sont conservés, y compris ceux supprimés depuis",
+                m.name, m.source_path
+            ));
+        }
+    }
+    let mut tasks: Vec<Task> = mappings
+        .iter()
+        .map(|m| {
+            // Bureau ou Documents redirigé dans OneDrive et sauvegardé à part : pas copié une seconde fois avec OneDrive
+            let inside = |o: &&Folder| {
+                let (o_path, m_path) = (Path::new(&o.source_path), Path::new(&m.source_path));
+                o.kind == FolderKind::System && m.kind == FolderKind::System && norm_key(o_path) != norm_key(m_path) && crate::util::is_within(o_path, m_path)
+            };
+            let filter = mappings.iter().filter(inside).fold(Filter::clone(&filter_for(m)), |f, o| f.without_dir(Path::new(&o.source_path)));
+            Task { live_source: true, ..Task::new(m.name.clone(), PathBuf::from(&m.source_path), backup_subpath(&req.dest, &m.name), Arc::new(filter)) }
+        })
+        .collect();
     // Dossiers des sauvegardes précédentes non repris cette fois : leurs données restent dans la sauvegarde,
     // ils restent donc restaurables
     let mapped_keys: HashSet<String> = mappings.iter().map(|m| norm_key(Path::new(&m.source_path))).collect();
@@ -873,7 +1027,12 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
         if profiles::is_chromium(p.name) && profiles::has_only_encrypted_bookmarks(&p.path) {
             run.warn(format!("Favoris de {} : certains n'existent que chiffrés pour ce poste ; les exporter en HTML (gestionnaire de favoris) ou synchroniser le compte avant de changer de poste", p.display));
         }
-        tasks.push(Task::new(format!("Profil {}", p.display), p.path.clone(), profiles_root.join(p.name), Arc::new(Filter::profile())));
+        let ini = p.path.parent().filter(|_| p.is_mozilla()).and_then(|d| std::fs::read_to_string(d.join("profiles.ini")).ok()).unwrap_or_default();
+        for path in profiles::profiles_elsewhere(&ini) {
+            run.warn(format!("{} : profil rangé ailleurs, non sauvegardé ; ajouter ce dossier à la sauvegarde : {path}", p.display));
+        }
+        let task = Task::new(format!("Profil {}", p.display), p.path.clone(), profiles_root.join(p.name), Arc::new(Filter::profile()));
+        tasks.push(Task { live_source: true, ..task });
     }
     // Journaux SQLite d'une sauvegarde précédente devenus périmés : supprimés de la sauvegarde
     for t in &tasks[mappings.len()..] {
@@ -887,8 +1046,10 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
     // Une autre copie écrit dans ce dossier : le miroir y effacerait ses fichiers
     let targets: Vec<PathBuf> = tasks.iter().map(|t| t.dst.clone()).chain(kept.iter().map(|k| backup_subpath(&req.dest, &k.name))).collect();
     let nested = |dst: &Path| targets.iter().any(|o| o != dst && crate::util::is_within(o, dst));
-    for t in &mut tasks {
-        t.replace_type = mirror && !nested(&t.dst);
+    // Dossier dont l'emplacement a changé : rien n'est retiré de sa copie
+    let moved = |i: usize| mappings.get(i).is_some_and(|m| m.keep_removed);
+    for (i, t) in tasks.iter_mut().enumerate() {
+        t.replace_type = mirror && !nested(&t.dst) && !moved(i);
     }
     // Pas de sauvegarde reconnue, mais des fichiers déjà là où l'on va écrire : ce ne sont pas ceux de ce poste
     if no_previous && targets.iter().any(|d| std::fs::read_dir(long_path(d)).is_ok_and(|mut r| r.next().is_some())) {
@@ -899,7 +1060,7 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
     // restaurable et n'est pas prise pour complète
     let mut info = BackupInfo::new();
     info.mixed = mixed;
-    info.folders = mappings.iter().cloned().chain(kept).collect();
+    info.folders = mappings.iter().cloned().chain(kept.iter().cloned()).collect();
     info.apps = apps;
     info.incomplete = true;
     if let Err(e) = meta::write(&req.dest, &info) {
@@ -909,21 +1070,19 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
     // 3. Plan matériel + copie
     let hw_paths: Vec<&Path> = tasks.iter().map(|t| t.src.as_path()).chain(std::iter::once(req.dest.as_path())).collect();
     let opts = run.plan(&hw_paths, tasks.len(), settings);
-    let space_note: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let check_space = |total: u64| {
         if total == 0 {
             return;
         }
         match free_at_start {
-            Some(free) if fresh && total > free => {
-                let msg = format!("Espace insuffisant à destination : {} à copier, {} libres", format_size(total), format_size(free));
-                log(Level::Error, msg.clone());
-                *space_note.lock().unwrap() = Some(msg);
+            // Dossier neuf : la copie ne peut pas aboutir, inutile de remplir le disque
+            Some(free) if fresh && !mixed && total > free => {
+                shared.stop(format!("Espace insuffisant à destination : {} à copier, {} libres", format_size(total), format_size(free)));
             }
-            Some(free) if resumed && total > free => log(
+            Some(free) if (resumed || fresh) && total > free => log(
                 Level::Warn,
                 format!(
-                    "Espace peut-être insuffisant : {} à sauvegarder, {} libres (une partie est déjà copiée par la sauvegarde interrompue)",
+                    "Espace peut-être insuffisant : {} à sauvegarder, {} libres (une partie est peut-être déjà copiée)",
                     format_size(total),
                     format_size(free)
                 ),
@@ -937,17 +1096,59 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
         copy_with_estimate(&tasks, &opts, shared, &check_space)
     });
     run.note_online_only(&results);
-    if let Some(m) = space_note.into_inner().unwrap() {
-        run.notes.push((Level::Error, m));
+    run.note_excluded(&results);
+    if let Some(m) = shared.stop_reason() {
+        run.error(format!("{m} : sauvegarde arrêtée"));
     }
 
-    // 3 bis. Miroir : fichiers supprimés du poste retirés de la sauvegarde (même installation de Windows seulement)
+    // 4. Fichiers de configuration Firefox / Thunderbird
+    for p in usable_profiles.iter().filter(|p| p.is_mozilla()) {
+        let Some(parent) = p.path.parent() else { continue };
+        let cfg = profiles_root.join("Config");
+        let _ = std::fs::create_dir_all(&cfg);
+        for f in MOZILLA_CONFIG_FILES {
+            let s = parent.join(f);
+            if s.is_file() {
+                if let Err(e) = std::fs::copy(&s, cfg.join(format!("{}_{}", p.name, f))) {
+                    run.warn(format!("{f} de {} non sauvegardé : {e}", p.display));
+                }
+            }
+        }
+    }
+
+    // 5. Exports
+    let o = &req.options;
+    if !shared.cancelled() {
+        run.measure("Export", |run| export_settings(&req.dest, o, run));
+    }
+
+    // 6. Vérification
+    let mut verify_results = Vec::new();
+    if req.options.verify && !shared.cancelled() {
+        verify_results = run.verify(&tasks, &results, &opts, shared, "Vérification de la copie…");
+        run.note_unverified(&results, &verify_results);
+        if let Some(m) = shared.stop_reason() {
+            run.error(m);
+        }
+    }
+
+    // 7. Miroir : fichiers supprimés du poste retirés de la sauvegarde (même installation de Windows seulement). Après la
+    // vérification, et seulement pour un dossier entièrement copié : un fichier renommé dont la copie a échoué
+    // n'existe plus que sous son ancien nom dans la sauvegarde
+    let sound = |label: &str, r: &TaskResult| r.ok() && verify_results.iter().filter(|v| v.label == label).all(|v| v.ok() && v.unverified == 0);
+    let all_sound = tasks.iter().zip(&results).all(|(t, r)| sound(&t.label, r));
     if mirror && !shared.cancelled() {
         let purged = run.measure("Miroir", |_| {
             shared.set_current("Retrait des fichiers supprimés du poste…");
             let mut total = copy::Purged::default();
-            for (t, r) in tasks.iter().zip(&results) {
-                if r.source_missing || nested(&t.dst) || shared.cancelled() {
+            for (i, (t, r)) in tasks.iter().zip(&results).enumerate() {
+                // Partie copiée à part : sa copie doit être bonne avant d'effacer l'ancienne
+                let ready = sound(&t.label, r) && (all_sound || !t.filter.has_elsewhere());
+                if nested(&t.dst) || moved(i) || shared.cancelled() {
+                    continue;
+                }
+                if !ready {
+                    log(Level::Info, format!("[{}] copie incomplète : aucun fichier retiré de la sauvegarde cette fois", t.label));
                     continue;
                 }
                 let p = copy::purge(&t.src, &t.dst, &t.filter, &shared.cancel);
@@ -972,62 +1173,33 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
         run.info("Sauvegarde d'une version précédente de WinBackup : les fichiers supprimés du poste seront retirés à la prochaine sauvegarde".into());
     }
 
-    // 4. Fichiers de configuration Firefox / Thunderbird
-    for p in usable_profiles.iter().filter(|p| p.is_mozilla()) {
-        let Some(parent) = p.path.parent() else { continue };
-        let cfg = profiles_root.join("Config");
-        let _ = std::fs::create_dir_all(&cfg);
-        for f in MOZILLA_CONFIG_FILES {
-            let s = parent.join(f);
-            if s.is_file() {
-                if let Err(e) = std::fs::copy(&s, cfg.join(format!("{}_{}", p.name, f))) {
-                    run.warn(format!("{f} de {} non sauvegardé : {e}", p.display));
-                }
+    // 8. Description définitive : complète seulement si tout ce qui était demandé est copié et vérifié. Une coupure
+    // avant ce point laisse celle écrite avant la copie, marquée incomplète
+    info.date = BackupInfo::new().date;
+    info.incomplete = shared.cancelled()
+        || results.iter().any(|r| !r.ok())
+        || verify_results.iter().any(|r| r.mismatch_count > 0)
+        || run.notes.iter().any(|(l, _)| *l == Level::Error);
+    match meta::write(&req.dest, &info) {
+        Ok(()) => {
+            // Fichiers de description des versions précédentes : remplacés par backup.json et les dossiers « _… »
+            for f in meta::LEGACY_FILES {
+                let _ = std::fs::remove_file(req.dest.join(f));
             }
         }
+        Err(e) => run.error(format!("Écriture de {} impossible : {e}", meta::BACKUP_FILE)),
     }
 
-    // 5. Exports
-    let o = &req.options;
-    run.measure("Export", |run| export_settings(&req.dest, o, run));
-
-    // 6. Description de la sauvegarde (avant la vérification, réécrite s'il y a des écarts)
-    info.date = BackupInfo::new().date;
-    // Interrompue, avec des fichiers non copiés ou des écarts à la vérification : signalée comme incomplète
-    info.incomplete = shared.cancelled() || results.iter().any(|r| !r.ok());
-    let write_info = |run: &mut Run, i: &BackupInfo| match meta::write(&req.dest, i) {
-        Ok(()) => true,
-        Err(e) => {
-            run.error(format!("Écriture de {} impossible : {e}", meta::BACKUP_FILE));
-            false
-        }
-    };
-    if write_info(&mut run, &info) {
-        // Fichiers de description des versions précédentes : remplacés par backup.json et les dossiers « _… »
-        for f in meta::LEGACY_FILES {
-            let _ = std::fs::remove_file(req.dest.join(f));
-        }
-    }
-
-    // 7. Vérification
-    let mut verify_results = Vec::new();
-    if req.options.verify && !shared.cancelled() {
-        verify_results = run.verify(&tasks, &results, &opts, shared, "Vérification de la copie…");
-        // Écarts à la vérification : la sauvegarde est aussi marquée incomplète
-        if !info.incomplete && verify_results.iter().any(|r| r.mismatch_count > 0) {
-            info.incomplete = true;
-            write_info(&mut run, &info);
-        }
-    }
-
-    run.finish(&req.dest, &results, &verify_results, shared.cancelled())
+    run.finish(&req.dest, &results, &verify_results, shared)
 }
 
 /// Paramètres « hors fichiers » enregistrés avec la sauvegarde : bureau, lecteurs réseau, imprimantes, Wi-Fi,
 /// épinglés, liste des programmes.
 fn export_settings(dest: &Path, o: &Options, run: &mut Run) {
     let log = run.log;
-    let say = |m: String| log(Level::Info, m);
+    // Avertissements repris dans le rapport, pas seulement dans le journal
+    let noted = std::cell::RefCell::new(Vec::new());
+    let say = noting(log, &noted);
     if o.wallpaper || o.icons || o.resolution {
         extras::backup_desktop_settings(dest, o.wallpaper, o.icons, o.resolution, &say);
     }
@@ -1061,6 +1233,17 @@ fn export_settings(dest: &Path, o: &Options, run: &mut Run) {
             Err(e) => run.warn(format!("Export des programmes impossible : {e}")),
         }
     }
+    run.notes.append(&mut noted.borrow_mut());
+}
+
+/// Journal d'une étape dont les avertissements et les erreurs sont aussi retenus dans `noted`.
+fn noting<'a>(log: LogFn<'a>, noted: &'a std::cell::RefCell<Vec<(Level, String)>>) -> impl Fn(Level, String) + 'a {
+    move |l, m| {
+        if l != Level::Info {
+            noted.borrow_mut().push((l, m.clone()));
+        }
+        log(l, m);
+    }
 }
 
 // ───────────────────────── Restauration ─────────────────────────
@@ -1082,6 +1265,7 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
     let root = &req.source;
     let mut run = Run::new(Kind::Restore, log);
     shared.reset();
+    shared.clear_stop();
 
     if !root.is_dir() {
         let m = format!("Dossier de sauvegarde introuvable : {}", root.display());
@@ -1100,6 +1284,11 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
             return run.abort(m.clone(), m);
         }
     };
+    if backup_running(root) {
+        let m = format!("Restauration refusée : une sauvegarde est en cours dans {}", root.display());
+        return run.abort(m.clone(), m);
+    }
+    run.note_other_account();
     if info.incomplete {
         run.warn("Sauvegarde incomplète (interrompue, avec des fichiers non copiés ou des écarts) : certains fichiers peuvent manquer".into());
     }
@@ -1113,7 +1302,7 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
     };
     if req.options.close_apps && !restore_profiles.is_empty() {
         let names: Vec<&str> = restore_profiles.iter().map(|p| p.process).collect();
-        run.measure("Fermeture des applications", |_| profiles::close_processes(&names));
+        run.close_apps(&names);
     }
 
     if !restore_profiles.is_empty() {
@@ -1137,14 +1326,23 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
             run.error(format!("Dossier « {} » décrit dans {} mais absent de la sauvegarde", m.name, meta::BACKUP_FILE));
             continue;
         }
-        let dst = resolve_restore_path(m);
+        let (dst, moved) = existing_drive(resolve_restore_path(m), &m.name);
+        if moved {
+            run.warn(format!("{} : {} est sur un lecteur absent de ce poste, restauré dans {}", m.name, m.restore_path, dst.display()));
+        } else if m.kind == FolderKind::System && m.name.starts_with("OneDrive") && !dst.is_dir() {
+            run.warn(format!(
+                "{} : pas de dossier OneDrive à cet emplacement sur ce poste, fichiers restaurés sans synchronisation dans {}",
+                m.name,
+                dst.display()
+            ));
+        }
         if let Err(e) = validate_restore_target(&dst, &src) {
             run.error(format!("{} non restauré : {e}", m.name));
             continue;
         }
         // Un fichier modifié sur ce poste depuis la sauvegarde est conservé
         let filter = Arc::new(Filter::clone(&filter_for(m)).with_hidden());
-        tasks.push(Task { keep_newer: true, ..Task::new(m.name.clone(), src, dst, filter) });
+        tasks.push(Task { keep_newer: true, keep_aside: true, ..Task::new(m.name.clone(), src, dst, filter) });
     }
     let mut foreign_key: Vec<&Profile> = Vec::new();
     for p in &restore_profiles {
@@ -1164,7 +1362,17 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
                 }
             }
         }
-        let task = Task::new(format!("Profil {}", p.display), saved, p.path.clone(), Arc::new(filter));
+        if profiles::is_chromium(p.name) {
+            match profiles::keep_bookmarks(&saved, &p.path) {
+                Ok(0) => {}
+                Ok(_) => run.info(format!("Favoris de {} sur ce poste gardés à côté (Bookmarks.avant_winbackup)", p.display)),
+                Err(e) => run.warn(format!("Favoris de {} sur ce poste non gardés à côté : {e}", p.display)),
+            }
+        }
+        // Outlook : archives et signatures de ce poste gardées à côté. Navigateurs : des milliers de fichiers internes,
+        // remplacés sans copie
+        let keep_aside = matches!(p.name, "Outlook" | "OutlookSignatures");
+        let task = Task { keep_aside, ..Task::new(format!("Profil {}", p.display), saved, p.path.clone(), Arc::new(filter)) };
         // Journaux SQLite de ce poste qui ne correspondront plus aux bases restaurées : mis de côté (sinon rejoués
         // sur la base restaurée, ils la corrompraient)
         for j in copy::stale_journals(&task.src, &task.dst, &task.filter) {
@@ -1187,8 +1395,11 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
 
     // Annulée : rien de plus n'est modifié sur ce poste (profils, bureau, Wi-Fi, imprimantes…)
     if shared.cancelled() {
-        run.info("Restauration annulée : profils et paramètres du poste non modifiés au-delà des fichiers déjà copiés".into());
-        return run.finish(root, &results, &[], true);
+        if let Some(m) = shared.stop_reason() {
+            run.error(format!("{m} : restauration arrêtée"));
+        }
+        run.info("Restauration interrompue : profils et paramètres du poste non modifiés au-delà des fichiers déjà copiés".into());
+        return run.finish(root, &results, &[], shared);
     }
 
     for p in &foreign_key {
@@ -1218,7 +1429,8 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
     // Paramètres : bureau, lecteurs réseau
     let o = &req.options;
     run.measure("Paramètres", |run| {
-        let say = |m: String| log(Level::Info, m);
+        let noted = std::cell::RefCell::new(Vec::new());
+        let say = noting(log, &noted);
         // Avant le bureau : le redémarrage de l'explorateur remettrait les icônes en place
         if o.taskbar {
             let refused = extras::restore_taskbar(root, &restored_dirs, &say);
@@ -1247,14 +1459,16 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
                 run.notes.push((Level::Warn, format!("{} lecteur(s) réseau à remapper manuellement", failed.len())));
             }
         }
+        run.notes.append(&mut noted.borrow_mut());
     });
 
     let mut verify_results = Vec::new();
     if req.options.verify && !shared.cancelled() {
         verify_results = run.verify(&tasks, &results, &opts, shared, "Vérification de la restauration…");
+        run.note_unverified(&results, &verify_results);
     }
 
-    run.finish(root, &results, &verify_results, shared.cancelled())
+    run.finish(root, &results, &verify_results, shared)
 }
 
 /// `profiles.ini` de Firefox / Thunderbird : celui de la sauvegarde adapté à ce poste, sinon reconstruit à partir
@@ -1298,102 +1512,165 @@ fn summary_text(o: &Outcome) -> String {
     let kept = if o.kept_newer > 0 { format!(", {} plus récent(s) sur ce poste conservé(s)", o.kept_newer) } else { String::new() };
     let base =
         format!("{} copié(s) ({}), {} déjà à jour{kept}, en {}", o.copied_files, format_size(o.copied_bytes), o.skipped_files, format_duration(o.elapsed));
+    let online = if o.online_only > 0 { format!(", {} fichier(s) en ligne NON copié(s)", o.online_only) } else { String::new() };
     if o.complete() {
-        format!("{verb} terminée : {base}")
+        format!("{verb} terminée{online} : {base}")
     } else {
-        format!("{verb} incomplète ({} dossier(s) en échec, {} écart(s) à la vérification) : {base}", o.failed_sources, o.mismatches)
+        format!("{verb} incomplète ({} dossier(s) en échec, {} écart(s) à la vérification{online}) : {base}", o.failed_sources, o.mismatches)
     }
 }
 
-fn write_report(
-    out: &Outcome,
-    root: &Path,
-    results: &[TaskResult],
-    verify: &[TaskResult],
-    notes: &[(Level, String)],
-    plan_text: &str,
-    timing_line: &str,
-) -> Option<PathBuf> {
-    let mut r = String::new();
-    let rule = "=".repeat(70);
-    let _ = writeln!(r, "{rule}\n  RAPPORT DE {} — WinBackup {}\n{rule}", out.kind.title(), env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(r, "Date         : {}", now_stamp());
-    let _ = writeln!(r, "Machine      : {}", machine_name());
-    let _ = writeln!(r, "Utilisateur  : {}", user_name());
-    let _ = writeln!(r, "Dossier      : {}", root.display());
-    let _ = writeln!(r, "Durée        : {}", format_duration(out.elapsed));
-    let _ = writeln!(r, "Configuration: {plan_text}");
-    let _ = writeln!(r, "{timing_line}\n");
+impl Run<'_> {
+    fn write_report(&self, out: &Outcome, root: &Path, results: &[TaskResult], verify: &[TaskResult], timing_line: &str) -> Option<PathBuf> {
+        let (notes, plan_text, content) = (&self.notes, &self.plan_text, self.verify_content);
+        let mut r = String::new();
+        let rule = "=".repeat(70);
+        let _ = writeln!(r, "{rule}\n  RAPPORT DE {} — WinBackup {}\n{rule}", out.kind.title(), env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(r, "Date         : {}", now_stamp());
+        let _ = writeln!(r, "Machine      : {}", machine_name());
+        let _ = writeln!(r, "Utilisateur  : {}", user_name());
+        let _ = writeln!(r, "Dossier      : {}", root.display());
+        let _ = writeln!(r, "Durée        : {}", format_duration(out.elapsed));
+        let _ = writeln!(r, "Configuration: {plan_text}");
+        let _ = writeln!(r, "{timing_line}\n");
 
-    let _ = writeln!(r, "--- Statistiques ---");
-    let _ = writeln!(r, "Dossiers traités        : {}", results.len());
-    let _ = writeln!(r, "Dossiers en échec       : {}", out.failed_sources);
-    let _ = writeln!(r, "Fichiers copiés         : {} ({})", out.copied_files, format_size(out.copied_bytes));
-    let _ = writeln!(r, "Fichiers déjà à jour    : {}", out.skipped_files);
-    if out.kept_newer > 0 {
-        let _ = writeln!(r, "Plus récents conservés  : {} (modifiés sur ce poste après la sauvegarde, non écrasés)", out.kept_newer);
-    }
-    let _ = writeln!(r, "Écarts à la vérification: {}\n", out.mismatches);
+        let _ = writeln!(r, "--- Statistiques ---");
+        let _ = writeln!(r, "Dossiers traités        : {}", results.len());
+        let _ = writeln!(r, "Dossiers en échec       : {}", out.failed_sources);
+        let _ = writeln!(r, "Fichiers copiés         : {} ({})", out.copied_files, format_size(out.copied_bytes));
+        let _ = writeln!(r, "Fichiers déjà à jour    : {}", out.skipped_files);
+        if out.kept_newer > 0 {
+            let _ = writeln!(r, "Plus récents conservés  : {} (modifiés sur ce poste après la sauvegarde, non écrasés)", out.kept_newer);
+        }
+        if out.kept_aside > 0 {
+            let _ = writeln!(r, "Remplacés, gardés à côté: {} (version de ce poste renommée en « .avant_winbackup »)", out.kept_aside);
+        }
+        if out.online_only > 0 {
+            let _ = writeln!(r, "En ligne, non copiés    : {} (OneDrive)", out.online_only);
+        }
+        let sum = |f: fn(&copy::Excluded) -> u64| results.iter().map(|t| f(&t.excluded)).sum::<u64>();
+        let (system, temporary, links) = (sum(|x| x.system), sum(|x| x.temporary), sum(|x| x.links));
+        if system + temporary + links > 0 {
+            let _ = writeln!(
+                r,
+                "Fichiers exclus         : {} ({system} système, {temporary} temporaire(s) .tmp ou .cache) ; {links} lien(s) ou jonction(s) non suivi(s)",
+                system + temporary
+            );
+        }
+        let _ = writeln!(r, "Écarts à la vérification: {}\n", out.mismatches);
 
-    let mut problems = String::new();
-    for (lvl, m) in notes {
-        let icon = if *lvl == Level::Error { "❌" } else { "⚠️" };
-        let _ = writeln!(problems, "{icon} {m}");
-    }
-    for t in results {
-        if t.source_missing {
-            let _ = writeln!(problems, "❌ {} NON traité : source introuvable", t.label);
+        let errors_name = match out.kind {
+            Kind::Backup => ERRORS_FILE.to_string(),
+            Kind::Restore => format!("restore_errors_{}.txt", machine_name()),
+        };
+        let mut problems = String::new();
+        for (lvl, m) in notes {
+            let icon = if *lvl == Level::Error { "❌" } else { "⚠️" };
+            let _ = writeln!(problems, "{icon} {m}");
         }
-        for e in t.errors.iter().take(20) {
-            let _ = writeln!(problems, "❌ [{}] {e}", t.label);
-        }
-        if t.errors.len() > 20 {
-            let _ = writeln!(problems, "   … et {} autre(s) erreur(s)", t.errors.len() - 20);
-        }
-    }
-    let _ = writeln!(r, "--- Problèmes détectés ---");
-    if problems.is_empty() {
-        let _ = writeln!(r, "Aucun problème.\n");
-    } else {
-        let _ = writeln!(r, "{problems}");
-    }
-
-    let _ = writeln!(r, "--- Écart à la vérification ---");
-    if verify.is_empty() {
-        let _ = writeln!(r, "Vérification non effectuée.\n");
-    } else if out.mismatches == 0 {
-        let _ = writeln!(r, "✅ Aucun écart : tous les fichiers sont présents et identiques.\n");
-    } else {
-        for v in verify.iter().filter(|v| v.mismatch_count > 0) {
-            let _ = writeln!(r, "⚠️ {} : {} fichier(s) absent(s) ou différent(s)", v.label, v.mismatch_count);
-            for f in v.mismatches.iter().take(10) {
-                let _ = writeln!(r, "     {f}");
+        for t in results {
+            if t.source_missing {
+                let _ = writeln!(problems, "❌ {} NON traité : source introuvable", t.label);
+            }
+            for e in t.errors.iter().take(20) {
+                let _ = writeln!(problems, "❌ [{}] {e}", t.label);
+            }
+            if t.error_count > 20 {
+                let _ = writeln!(problems, "   … et {} autre(s) erreur(s), liste complète dans {errors_name}", t.error_count - 20);
             }
         }
-        let _ = writeln!(r);
-    }
+        let _ = writeln!(r, "--- Problèmes détectés ---");
+        if problems.is_empty() {
+            let _ = writeln!(r, "Aucun problème.\n");
+        } else {
+            let _ = writeln!(r, "{problems}");
+        }
 
-    let _ = writeln!(r, "--- Détail par dossier ---");
-    for t in results {
-        let state = if t.ok() { "✅" } else { "❌" };
-        let _ = writeln!(r, "{state} {:<28} copiés {:>7} · à jour {:>7} · échecs {:>4} · {}", t.label, t.copied, t.skipped, t.failed, format_size(t.bytes));
-    }
-    let _ = writeln!(r, "\n{rule}");
+        let _ = writeln!(r, "--- Écart à la vérification ---");
+        if verify.is_empty() {
+            let _ = writeln!(r, "Vérification non effectuée.\n");
+        } else if verify.iter().any(|v| v.cancelled) {
+            let _ = writeln!(r, "⚠️ Vérification interrompue : résultat partiel, {} écart(s) relevé(s) avant l'arrêt.\n", out.mismatches);
+        } else if out.mismatches == 0 {
+            let unverified: u64 = verify.iter().map(|v| v.unverified).sum();
+            let failed = verify.iter().filter(|v| v.error_count > 0).count();
+            if unverified > 0 || failed > 0 {
+                let _ = writeln!(r, "⚠️ Pas d'écart parmi les fichiers contrôlés, mais {unverified} fichier(s) et {failed} dossier(s) n'ont pas pu l'être.\n");
+            } else if content {
+                let _ = writeln!(r, "✅ Aucun écart : contenu de chaque fichier relu et identique.\n");
+            } else {
+                let _ = writeln!(r, "✅ Aucun écart : tous les fichiers à copier sont présents, avec la même taille et la même date (contenu non relu).\n");
+            }
+        } else {
+            for v in verify.iter().filter(|v| v.mismatch_count > 0) {
+                let _ = writeln!(r, "⚠️ {} : {} fichier(s) absent(s) ou différent(s)", v.label, v.mismatch_count);
+                for f in v.mismatches.iter().take(10) {
+                    let _ = writeln!(r, "     {f}");
+                }
+                if v.mismatch_count > 10 {
+                    let _ = writeln!(r, "     … et {} autre(s), liste complète dans {errors_name}", v.mismatch_count - 10);
+                }
+            }
+            let _ = writeln!(r);
+        }
 
-    // Écriture : dans le dossier de sauvegarde, sinon localement (NAS en lecture seule…)
-    let name = match out.kind {
-        Kind::Backup => REPORT_FILE.to_string(),
-        Kind::Restore => format!("restore_report_{}.txt", machine_name()),
+        let _ = writeln!(r, "--- Détail par dossier ---");
+        for t in results {
+            let state = if t.ok() { "✅" } else { "❌" };
+            let _ = writeln!(r, "{state} {:<28} copiés {:>7} · à jour {:>7} · échecs {:>4} · {}", t.label, t.copied, t.skipped, t.failed, format_size(t.bytes));
+        }
+        let _ = writeln!(r, "\n{rule}");
+
+        // Écriture : dans le dossier de sauvegarde, sinon localement (NAS en lecture seule…)
+        let name = match out.kind {
+            Kind::Backup => REPORT_FILE.to_string(),
+            Kind::Restore => format!("restore_report_{}.txt", machine_name()),
+        };
+        // BOM UTF-8 : le Bloc-notes des anciens Windows 10 affiche ainsi correctement les accents
+        let r = format!("\u{feff}{r}");
+        let errors = full_error_list(results, verify);
+        let write_in = |dir: &Path| {
+            crate::util::write_atomic(&dir.join(&name), &r).ok()?;
+            // Liste de la fois précédente : retirée, elle ne correspond plus au rapport
+            match &errors {
+                Some(e) => crate::util::write_atomic(&dir.join(&errors_name), e).ok()?,
+                None => drop(std::fs::remove_file(dir.join(&errors_name))),
+            }
+            Some(dir.join(&name))
+        };
+        write_in(root).or_else(|| {
+            let fallback = paths::local_app_data().join("WinBackup");
+            let _ = std::fs::create_dir_all(&fallback);
+            write_in(&fallback)
+        })
+    }
+}
+
+/// Toutes les erreurs et tous les écarts, si le rapport n'en montre qu'une partie.
+fn full_error_list(results: &[TaskResult], verify: &[TaskResult]) -> Option<String> {
+    if results.iter().all(|t| t.error_count <= 20) && verify.iter().all(|v| v.mismatch_count <= 10) {
+        return None;
+    }
+    let mut l = String::from("\u{feff}");
+    let mut list = |title: &str, items: &[String], count: u64| {
+        if count > 0 {
+            let _ = writeln!(l, "--- {title} ({count}) ---");
+            for i in items {
+                let _ = writeln!(l, "{i}");
+            }
+            if count > items.len() as u64 {
+                let _ = writeln!(l, "… et {} autre(s), voir le journal détaillé", count - items.len() as u64);
+            }
+            let _ = writeln!(l);
+        }
     };
-    // BOM UTF-8 : le Bloc-notes des anciens Windows 10 affiche ainsi correctement les accents
-    let r = format!("\u{feff}{r}");
-    let primary = root.join(&name);
-    if crate::util::write_atomic(&primary, &r).is_ok() {
-        return Some(primary);
+    for t in results {
+        list(&format!("{} : erreurs", t.label), &t.errors, t.error_count);
     }
-    let fallback = paths::local_app_data().join("WinBackup").join(&name);
-    let _ = std::fs::create_dir_all(fallback.parent()?);
-    crate::util::write_atomic(&fallback, r).ok().map(|_| fallback)
+    for v in verify {
+        list(&format!("{} : absents ou différents", v.label), &v.mismatches, v.mismatch_count);
+    }
+    Some(l)
 }
 
 #[cfg(test)]
@@ -1640,6 +1917,7 @@ mod tests {
                 source_path: r"C:\Users\p3\Documents".into(),
                 restore_path: r"C:\Users\P3\Documents".into(),
                 kind: meta::FolderKind::System,
+                keep_removed: false,
             }];
             meta::write(&d, &BackupInfo { machine: machine.into(), user: "p3".into(), folders, ..BackupInfo::new() }).unwrap();
             d

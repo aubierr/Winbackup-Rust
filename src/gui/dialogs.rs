@@ -29,6 +29,7 @@ impl App {
                     (style::icon::WARNING, style::ERR, "Sauvegarde existante", "Ce dossier contient la sauvegarde d'un autre poste ou utilisateur")
                 }
                 Existing::Own { .. } => (style::icon::BACKUP, style::ACCENT, "Mettre à jour la sauvegarde", "Ce dossier contient déjà votre sauvegarde"),
+                Existing::Unreadable => (style::icon::WARNING, style::ERR, "Sauvegarde abîmée ?", "La description de la sauvegarde existante est illisible"),
                 Existing::Foreign => (style::icon::WARNING, style::WARN, "Dossier déjà rempli", "Ce dossier contient déjà des fichiers"),
             };
             let head = style::DialogHead { icon, tone, title, subtitle };
@@ -54,6 +55,10 @@ impl App {
                     "Votre sauvegarde du {date} sera mise à jour : les fichiers modifiés depuis seront recopiés. Elle a été \
                      faite par une version précédente de WinBackup : rien n'en sera retiré cette fois."
                 ),
+                Existing::Unreadable => format!(
+                    "Il contient déjà une sauvegarde, mais {who}. Continuer en écrirait une nouvelle : les dossiers de l'ancienne ne \
+                     seraient plus proposés à la restauration (l'ancien fichier serait gardé à côté). Choisissez de préférence un autre dossier."
+                ),
                 Existing::Foreign => "Il contient des fichiers qui ne sont pas une sauvegarde WinBackup. La sauvegarde y sera \
                      ajoutée : rien n'est supprimé, mais un fichier ou dossier de même nom (Documents, Desktop…) serait \
                      complété ou remplacé. Choisissez de préférence un dossier vide."
@@ -62,6 +67,7 @@ impl App {
             let confirm = match kind {
                 Existing::OtherInstall | Existing::OtherOwner => format!("Je confirme sauvegarder ce poste dans le dossier de {who}"),
                 Existing::Own { .. } => "Je confirme mettre à jour cette sauvegarde".to_string(),
+                Existing::Unreadable => "Je confirme remplacer la description de cette sauvegarde".to_string(),
                 Existing::Foreign => "Je confirme sauvegarder dans ce dossier déjà rempli".to_string(),
             };
             let notice_icon = if matches!(kind, Existing::Own { .. }) { style::icon::INFO } else { style::icon::WARNING };
@@ -100,9 +106,10 @@ impl App {
                 self.push_log(Level::Info, format!("Sauvegarde annulée ({dest} déjà rempli)"));
             } else if go {
                 pb.overwrite = None;
-                pb.req.other_install_ok = other_install;
+                pb.req.other_install_ok = other_install || kind == Existing::Unreadable;
                 let (level, msg) = match kind {
                     Existing::Own { .. } => (Level::Info, format!("Mise à jour de la sauvegarde confirmée : {dest}")),
+                    Existing::Unreadable => (Level::Warn, format!("Description illisible remplacée, confirmé : {dest}")),
                     Existing::Foreign => (Level::Warn, format!("Sauvegarde dans un dossier déjà rempli confirmée : {dest}")),
                     _ => (Level::Warn, format!("Sauvegarde dans le dossier de {who} confirmée : {dest}")),
                 };
@@ -474,7 +481,7 @@ impl App {
             self.show_analysis = false;
         }
         if backup {
-            self.start_backup();
+            self.start_backup(ctx);
         }
     }
 

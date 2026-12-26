@@ -13,6 +13,30 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Dossier de destination déjà rempli : ce qu'il contient, à confirmer avant d'y écrire.
+fn existing_content(dest: &std::path::Path) -> Option<Overwrite> {
+    let unnamed = |who: String, kind| Some(Overwrite { who, date: String::new(), kind });
+    match crate::meta::read(dest) {
+        Some(Ok(b)) => {
+            let other_name = !b.machine.eq_ignore_ascii_case(&machine_name()) || !b.user.eq_ignore_ascii_case(&crate::util::user_name());
+            // Même nom ou pas : une autre installation de Windows, c'est l'ancien poste (ou un autre)
+            let kind = if b.other_install() {
+                Existing::OtherInstall
+            } else if other_name {
+                Existing::OtherOwner
+            } else {
+                // Même règle que la sauvegarde : miroir pour la même installation et le même utilisateur
+                Existing::Own { mirror: !b.machine_id.is_empty() && b.same_machine() && !b.mixed, mixed: b.mixed }
+            };
+            let date = b.date.replace('T', " ");
+            Some(Overwrite { who: format!("{} / {}", b.machine, b.user), date: date.get(..16).unwrap_or(&date).to_string(), kind })
+        }
+        Some(Err(e)) => unnamed(e, Existing::Unreadable),
+        None if std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_some()) => unnamed(String::new(), Existing::Foreign),
+        None => None,
+    }
+}
+
 impl App {
     pub(super) fn push_log(&mut self, l: Level, m: String) {
         if l == Level::Error {
@@ -56,9 +80,9 @@ impl App {
 
     pub(super) fn selected_sources(&self) -> Vec<(String, PathBuf, bool)> {
         let mut v: Vec<(String, PathBuf, bool)> =
-            self.folders.iter().filter(|f| f.selected && f.available()).map(|f| (f.display.clone(), f.path.clone(), false)).collect();
+            self.folders.iter().filter(|f| f.selected && self.present.contains(&f.path)).map(|f| (f.display.clone(), f.path.clone(), false)).collect();
         v.extend(self.custom.iter().map(|p| (p.display().to_string(), p.clone(), false)));
-        v.extend(self.profiles.iter().filter(|p| p.selected && p.available()).map(|p| (p.display.to_string(), p.path.clone(), true)));
+        v.extend(self.profiles.iter().filter(|p| p.selected && self.present.contains(&p.path)).map(|p| (p.display.to_string(), p.path.clone(), true)));
         v
     }
 
@@ -92,12 +116,33 @@ impl App {
         });
     }
 
-    pub(super) fn start_backup(&mut self) {
+    /// Relève en arrière-plan les dossiers et profils présents, au plus toutes les 3 s.
+    pub(super) fn check_present(&mut self, ctx: &egui::Context) {
+        if self.present_pending || self.present_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        self.present_pending = true;
+        let paths: Vec<PathBuf> = self.folders.iter().map(|f| f.path.clone()).chain(self.profiles.iter().map(|p| p.path.clone())).collect();
+        let (tx, ctx, before) = (self.tx.clone(), ctx.clone(), self.present.clone());
+        std::thread::spawn(move || {
+            let now: std::collections::HashSet<PathBuf> = paths.into_iter().filter(|p| p.is_dir()).collect();
+            let changed = now != before;
+            let _ = tx.send(Msg::Present(now));
+            if changed {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn start_backup(&mut self, ctx: &egui::Context) {
+        if self.dest_checking {
+            return;
+        }
         let req = BackupRequest {
             dest: PathBuf::from(self.dest.trim()),
-            folders: self.folders.iter().filter(|f| f.selected && f.available()).cloned().collect(),
+            folders: self.folders.iter().filter(|f| f.selected && self.present.contains(&f.path)).cloned().collect(),
             custom: self.custom.clone(),
-            profiles: self.profiles.iter().filter(|p| p.selected && p.available()).cloned().collect(),
+            profiles: self.profiles.iter().filter(|p| p.selected && self.present.contains(&p.path)).cloned().collect(),
             options: self.options.clone(),
             other_install_ok: false,
         };
@@ -105,34 +150,18 @@ impl App {
             self.push_log(Level::Warn, "Rien à sauvegarder : sélectionnez au moins un dossier ou un profil".into());
             return;
         }
-        // Confirmations dans des fenêtres de l'application (mots de passe des navigateurs, Wi-Fi en clair)
-        let passwords = profiles::password_pages(&req.profiles);
-        let ask_wifi = req.options.wifi;
-        let (me, me_user) = (machine_name(), crate::util::user_name());
-        let my_id = crate::util::machine_id();
-        // Dossier de destination déjà rempli : toujours confirmé, avec ce qu'il contient
-        let has_files = std::fs::read_dir(&req.dest).is_ok_and(|mut d| d.next().is_some());
-        let overwrite = match crate::meta::read(&req.dest) {
-            Some(Ok(b)) => {
-                // Même nom ou pas : une autre installation de Windows, c'est l'ancien poste (ou un autre)
-                let other_install = !b.machine_id.is_empty() && !my_id.is_empty() && b.machine_id != my_id;
-                let other_name = !b.machine.eq_ignore_ascii_case(&me) || !b.user.eq_ignore_ascii_case(&me_user);
-                let kind = if other_install {
-                    Existing::OtherInstall
-                } else if other_name {
-                    Existing::OtherOwner
-                } else {
-                    // Même règle que la sauvegarde : miroir pour la même installation et le même utilisateur
-                    Existing::Own { mirror: !b.machine_id.is_empty() && b.machine_id == my_id && !b.mixed, mixed: b.mixed }
-                };
-                let date = b.date.replace('T', " ");
-                Some(Overwrite { who: format!("{} / {}", b.machine, b.user), date: date.get(..16).unwrap_or(&date).to_string(), kind })
-            }
-            Some(Err(_)) => Some(Overwrite { who: String::new(), date: String::new(), kind: Existing::Foreign }),
-            None if has_files => Some(Overwrite { who: String::new(), date: String::new(), kind: Existing::Foreign }),
-            None => None,
-        };
-        self.pending_backup = Some(PendingBackup { req, passwords, ask_wifi, overwrite, overwrite_ack: false });
+        // Lecture de la destination en arrière-plan : un NAS éteint ne doit pas figer la fenêtre
+        self.dest_checking = true;
+        self.push_log(Level::Info, format!("Contrôle de la destination {}…", req.dest.display()));
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // Confirmations dans des fenêtres de l'application (mots de passe des navigateurs, Wi-Fi en clair)
+            let passwords = profiles::password_pages(&req.profiles);
+            let ask_wifi = req.options.wifi;
+            let overwrite = existing_content(&req.dest);
+            let _ = tx.send(Msg::DestChecked(Box::new(PendingBackup { req, passwords, ask_wifi, overwrite, overwrite_ack: false })));
+            ctx.request_repaint();
+        });
     }
 
     pub(super) fn run_backup(&mut self, ctx: &egui::Context, req: BackupRequest) {
@@ -217,6 +246,17 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Log(l, s) => self.push_log(l, s),
+                Msg::DestChecked(p) => {
+                    self.dest_checking = false;
+                    if !self.busy() {
+                        self.pending_backup = Some(*p);
+                    }
+                }
+                Msg::Present(p) => {
+                    self.present = p;
+                    self.present_checked = Some(Instant::now());
+                    self.present_pending = false;
+                }
                 Msg::AppState(n, s) => {
                     self.apps.insert(n, s);
                 }

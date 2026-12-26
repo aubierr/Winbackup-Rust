@@ -89,15 +89,18 @@ fn files(base: &Path, r: &mut Report) {
     let dest = base.join("sauv");
     let out = run_backup(&dest, vec![src.clone()], vec![]);
     r.check("fichiers : sauvegarde complète", out.complete());
-    r.check("fichiers : 5 fichiers copiés (cachés/ini/cache exclus)", out.copied_files == 5);
+    r.check("fichiers : 6 fichiers copiés (ini/cache exclus)", out.copied_files == 6);
     r.check("fichiers : rapport écrit", dest.join("backup_report.txt").is_file());
     let name = ops::build_mappings(&[], std::slice::from_ref(&src), &[])[0].name.clone();
-    r.check("fichiers : élément caché non sauvegardé", !dest.join(&name).join("cache.hid").exists());
+    r.check("fichiers : élément caché sauvegardé", dest.join(&name).join("cache.hid").exists());
 
     // Nouveau poste : l'ancien contenu a disparu, un fichier propre au nouveau poste existe, un fichier en lecture seule diffère
     fs::remove_dir_all(long_path(&src)).unwrap();
     write(&src.join("garde.txt"), "propre au nouveau poste");
     write(&src.join("ro.txt"), "autre");
+    // Plus ancien que la sauvegarde : un fichier plus récent serait gardé
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options().write(true).open(src.join("ro.txt")).unwrap().set_modified(old).unwrap();
     set_attr(&src.join("ro.txt"), 0x1); // lecture seule
     let out = run_restore(&dest, vec![]);
     r.check("fichiers : restauration complète", out.complete());
