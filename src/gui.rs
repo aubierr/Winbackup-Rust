@@ -106,6 +106,16 @@ enum Tab {
     Settings,
 }
 
+/// Fermeture de la fenêtre demandée pendant une sauvegarde ou une restauration.
+#[derive(PartialEq, Clone, Copy)]
+enum Closing {
+    No,
+    /// Question posée à l'utilisateur ; l'opération continue
+    Asked,
+    /// Opération en cours d'arrêt : la fenêtre se ferme dès qu'elle est terminée
+    Stopping,
+}
+
 /// Sauvegarde en attente : chaque confirmation encore à demander est levée quand l'utilisateur répond.
 struct PendingBackup {
     req: BackupRequest,
@@ -204,6 +214,7 @@ struct App {
     estimate: u64,
     /// Fenêtre « À propos » ouverte
     about: bool,
+    closing: Closing,
     self_update: SelfUpdate,
     /// Fenêtre « Renommer la sauvegarde » ouverte
     rename: Option<RenameForm>,
@@ -438,6 +449,7 @@ impl App {
             stats: Vec::new(),
             estimate: 0,
             about: false,
+            closing: Closing::No,
             self_update: SelfUpdate::Idle,
             shared: Arc::new(Shared::default()),
             rx,
@@ -957,9 +969,15 @@ fn level_color(l: Level, dark: bool) -> Color32 {
 }
 
 impl eframe::App for App {
+    /// Appelée avant chaque image, et seule appelée quand la fenêtre est réduite : une fermeture depuis la barre des
+    /// tâches doit y être vue.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain(ctx);
+        self.watch_close(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain(&ctx);
 
         if self.busy() {
             // Rafraîchissement doux uniquement pendant une opération
@@ -1063,6 +1081,7 @@ impl eframe::App for App {
         if self.about {
             self.ui_about(&ctx);
         }
+        self.ui_closing(&ctx);
         if self.rename.is_some() {
             self.ui_rename(&ctx);
         }
@@ -1239,6 +1258,61 @@ impl App {
             let _ = tx.send(Msg::SelfUpdate(crate::official::latest_winbackup()));
             ctx.request_repaint();
         });
+    }
+
+    /// Fermer la fenêtre pendant une sauvegarde ou une restauration la couperait net : confirmation demandée, puis arrêt
+    /// propre (rapport écrit, sauvegarde marquée incomplète) avant la fermeture. Pendant cet arrêt, une nouvelle
+    /// demande ferme sans attendre (partage réseau qui ne répond plus…).
+    fn watch_close(&mut self, ctx: &egui::Context) {
+        let working = self.busy() && self.running != Some("Analyse");
+        if !working {
+            if self.closing == Closing::Stopping {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            // Terminée pendant la question : la fenêtre reste ouverte sur le résultat
+            self.closing = Closing::No;
+            return;
+        }
+        if self.closing != Closing::Stopping && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Fermeture depuis la barre des tâches, fenêtre réduite : la question doit être visible
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.closing = Closing::Asked;
+        }
+    }
+
+    fn ui_closing(&mut self, ctx: &egui::Context) {
+        if self.closing == Closing::No {
+            return;
+        }
+        let dark = self.dark;
+        let what = self.running.unwrap_or_default().to_lowercase();
+        if self.closing == Closing::Stopping {
+            let head = style::DialogHead { icon: style::icon::INFO, tone: style::ACCENT, title: "Arrêt en cours…", subtitle: "" };
+            style::dialog(ctx, "closing", dark, head, 420.0, |ui| {
+                ui.add(egui::Label::new(format!("WinBackup se fermera dès que la {what} sera arrêtée proprement.")).wrap());
+            });
+            return;
+        }
+        let title = format!("Interrompre la {what} ?");
+        let head = style::DialogHead { icon: style::icon::WARNING, tone: style::WARN, title: &title, subtitle: "Une opération est en cours" };
+        let text = format!("La {what} n'est pas terminée. Si vous fermez maintenant, elle restera incomplète ; vous pourrez la relancer plus tard, elle reprendra où elle en était.");
+        let modal = style::dialog(ctx, "closing", dark, head, 460.0, |ui| {
+            ui.add(egui::Label::new(text).wrap());
+            style::dialog_buttons(ui, dark, |ui| {
+                let stay = style::primary_button(ui, style::icon::CHECK, "Continuer").clicked();
+                let quit = style::plain_button(ui, "Interrompre et fermer").clicked();
+                (stay, quit)
+            })
+        });
+        let (stay, quit) = modal.inner;
+        if quit {
+            self.shared.cancel.store(true, Relaxed);
+            self.closing = Closing::Stopping;
+        } else if stay || modal.should_close() {
+            self.closing = Closing::No;
+        }
     }
 
     fn ui_about(&mut self, ctx: &egui::Context) {
