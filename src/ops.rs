@@ -772,13 +772,24 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
     // Miroir seulement pour sa propre sauvegarde : même installation ET même utilisateur (sur un PC partagé, la
     // sauvegarde d'un autre compte perdrait ses fichiers)
     let same_user = previous_info.as_ref().is_some_and(|i| i.user.eq_ignore_ascii_case(&user_name()));
-    let mirror = !previous_id.is_empty() && previous_id == current_id && same_user;
+    // Fichiers de quelqu'un d'autre dans ce dossier, maintenant ou lors d'une sauvegarde passée : jamais de miroir, il
+    // les prendrait pour des fichiers supprimés de ce poste
+    let same_machine =
+        previous_info
+            .as_ref()
+            .is_some_and(|i| if i.machine_id.is_empty() { i.machine.eq_ignore_ascii_case(&machine_name()) } else { i.machine_id == current_id });
+    let mut mixed = previous_info.as_ref().is_some_and(|i| i.mixed || !same_user || !same_machine);
+    let mirror = !previous_id.is_empty() && previous_id == current_id && same_user && !mixed;
     let fresh = !req.dest.join(meta::BACKUP_FILE).exists();
     let resumed = previous_info.as_ref().is_some_and(|i| i.incomplete);
+    let no_previous = previous_info.is_none();
     let (previous, previous_apps) = previous_info.map(|i| (i.folders, i.apps)).unwrap_or_default();
     if let Err(e) = std::fs::create_dir_all(long_path(&req.dest)) {
         return run.abort(format!("Création de la destination impossible : {e}"), format!("Destination inaccessible : {e}"));
     }
+
+    // Mesuré avant la copie : pendant, l'espace déjà consommé ferait croire à une destination trop petite
+    let free_at_start = crate::util::free_space(&req.dest);
 
     // 1. Fermer les applications dont les profils sont copiés
     if req.options.close_apps && !req.profiles.is_empty() {
@@ -801,11 +812,18 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
             run.error(format!("{} ignoré : la destination est dans la source (copie infinie)", m.name));
             return false;
         }
-        if !copy::has_content(p, &filter_for(m)) {
-            run.info(format!("Source vide ignorée : {}", m.name));
-            return false;
+        if !copy::is_empty(p, &filter_for(m)) {
+            return true;
         }
-        true
+        // Dossier vidé depuis la dernière sauvegarde : gardé, le miroir en retire les anciens fichiers (ils
+        // reviendraient sinon à la restauration)
+        let key = norm_key(p);
+        if mirror && previous.iter().any(|f| f.name.eq_ignore_ascii_case(&m.name) && norm_key(Path::new(&f.source_path)) == key) {
+            run.info(format!("{} : vidé sur ce poste depuis la dernière sauvegarde", m.name));
+            return true;
+        }
+        run.info(format!("Source vide ignorée : {}", m.name));
+        false
     });
 
     let mut tasks: Vec<Task> =
@@ -833,7 +851,7 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
         .filter(|p| {
             let ok = p.available();
             if !ok {
-                log(Level::Warn, format!("Profil {} non disponible, ignoré", p.display));
+                run.warn(format!("Profil {} non disponible, ignoré", p.display));
             }
             ok
         })
@@ -858,6 +876,28 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
         }
     }
 
+    // Une autre copie écrit dans ce dossier : le miroir y effacerait ses fichiers
+    let targets: Vec<PathBuf> = tasks.iter().map(|t| t.dst.clone()).chain(kept.iter().map(|k| backup_subpath(&req.dest, &k.name))).collect();
+    let nested = |dst: &Path| targets.iter().any(|o| o != dst && crate::util::is_within(o, dst));
+    for t in &mut tasks {
+        t.replace_type = mirror && !nested(&t.dst);
+    }
+    // Pas de sauvegarde reconnue, mais des fichiers déjà là où l'on va écrire : ce ne sont pas ceux de ce poste
+    if no_previous && targets.iter().any(|d| std::fs::read_dir(long_path(d)).is_ok_and(|mut r| r.next().is_some())) {
+        mixed = true;
+    }
+
+    // Description écrite avant la copie et marquée incomplète : coupée (courant, fenêtre fermée), la sauvegarde reste
+    // restaurable et n'est pas prise pour complète
+    let mut info = BackupInfo::new();
+    info.mixed = mixed;
+    info.folders = mappings.iter().cloned().chain(kept).collect();
+    info.apps = apps;
+    info.incomplete = true;
+    if let Err(e) = meta::write(&req.dest, &info) {
+        run.warn(format!("Écriture de {} impossible avant la copie : {e}", meta::BACKUP_FILE));
+    }
+
     // 3. Plan matériel + copie
     let hw_paths: Vec<&Path> = tasks.iter().map(|t| t.src.as_path()).chain(std::iter::once(req.dest.as_path())).collect();
     let opts = run.plan(&hw_paths, tasks.len(), settings);
@@ -866,7 +906,7 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
         if total == 0 {
             return;
         }
-        match crate::util::free_space(&req.dest) {
+        match free_at_start {
             Some(free) if fresh && total > free => {
                 let msg = format!("Espace insuffisant à destination : {} à copier, {} libres", format_size(total), format_size(free));
                 log(Level::Error, msg.clone());
@@ -895,14 +935,11 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
 
     // 3 bis. Miroir : fichiers supprimés du poste retirés de la sauvegarde (même installation de Windows seulement)
     if mirror && !shared.cancelled() {
-        let kept_dirs: Vec<PathBuf> = kept.iter().map(|k| backup_subpath(&req.dest, &k.name)).collect();
         let purged = run.measure("Miroir", |_| {
             shared.set_current("Retrait des fichiers supprimés du poste…");
             let mut total = copy::Purged::default();
             for (t, r) in tasks.iter().zip(&results) {
-                // Une autre copie écrit dans ce dossier : elle perdrait ses fichiers
-                let nested = tasks.iter().map(|o| &o.dst).chain(&kept_dirs).any(|o| o != &t.dst && crate::util::is_within(o, &t.dst));
-                if r.source_missing || nested || shared.cancelled() {
+                if r.source_missing || nested(&t.dst) || shared.cancelled() {
                     continue;
                 }
                 let p = copy::purge(&t.src, &t.dst, &t.filter, &shared.cancel);
@@ -921,6 +958,8 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
         for e in purged.errors.iter().take(20) {
             run.warn(format!("Miroir : {e}"));
         }
+    } else if mixed {
+        run.info("Ce dossier contient aussi des fichiers d'un autre utilisateur ou d'un autre poste : aucun fichier n'en est retiré".into());
     } else if !fresh && previous_id.is_empty() {
         run.info("Sauvegarde d'une version précédente de WinBackup : les fichiers supprimés du poste seront retirés à la prochaine sauvegarde".into());
     }
@@ -934,7 +973,7 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
             let s = parent.join(f);
             if s.is_file() {
                 if let Err(e) = std::fs::copy(&s, cfg.join(format!("{}_{}", p.name, f))) {
-                    log(Level::Warn, format!("{f} de {} non sauvegardé : {e}", p.display));
+                    run.warn(format!("{f} de {} non sauvegardé : {e}", p.display));
                 }
             }
         }
@@ -942,12 +981,10 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
 
     // 5. Exports
     let o = &req.options;
-    run.measure("Export", |_| export_settings(&req.dest, o, log));
+    run.measure("Export", |run| export_settings(&req.dest, o, run));
 
     // 6. Description de la sauvegarde (avant la vérification, réécrite s'il y a des écarts)
-    let mut info = BackupInfo::new();
-    info.folders = mappings.into_iter().chain(kept).collect();
-    info.apps = apps;
+    info.date = BackupInfo::new().date;
     // Interrompue, avec des fichiers non copiés ou des écarts à la vérification : signalée comme incomplète
     info.incomplete = shared.cancelled() || results.iter().any(|r| !r.ok());
     let write_info = |run: &mut Run, i: &BackupInfo| match meta::write(&req.dest, i) {
@@ -980,7 +1017,8 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
 
 /// Paramètres « hors fichiers » enregistrés avec la sauvegarde : bureau, lecteurs réseau, imprimantes, Wi-Fi,
 /// épinglés, liste des programmes.
-fn export_settings(dest: &Path, o: &Options, log: LogFn) {
+fn export_settings(dest: &Path, o: &Options, run: &mut Run) {
+    let log = run.log;
     let say = |m: String| log(Level::Info, m);
     if o.wallpaper || o.icons || o.resolution {
         extras::backup_desktop_settings(dest, o.wallpaper, o.icons, o.resolution, &say);
@@ -989,18 +1027,18 @@ fn export_settings(dest: &Path, o: &Options, log: LogFn) {
         let d = extras::read_network_drives();
         match extras::save_network_drives(dest, &d) {
             Ok(()) => log(Level::Info, format!("{} lecteur(s) réseau enregistré(s) (sans identifiants)", d.len())),
-            Err(e) => log(Level::Warn, format!("Lecteurs réseau non enregistrés : {e}")),
+            Err(e) => run.warn(format!("Lecteurs réseau non enregistrés : {e}")),
         }
     }
     if o.printers {
         match printers::export_printers(dest) {
             Ok(n) => log(Level::Info, format!("{n} imprimante(s) exportée(s)")),
-            Err(e) => log(Level::Warn, format!("Export des imprimantes impossible : {e}")),
+            Err(e) => run.warn(format!("Export des imprimantes impossible : {e}")),
         }
         match printers::backup(dest, &say) {
             Ok(0) => {}
             Ok(n) => log(Level::Info, format!("{n} imprimante(s) réseau prête(s) à être réinstallée(s)")),
-            Err(e) => log(Level::Warn, format!("Imprimantes réseau non sauvegardées : {e}")),
+            Err(e) => run.warn(format!("Imprimantes réseau non sauvegardées : {e}")),
         }
     }
     if o.wifi {
@@ -1012,7 +1050,7 @@ fn export_settings(dest: &Path, o: &Options, log: LogFn) {
     if o.programs {
         match extras::export_programs(dest) {
             Ok(n) => log(Level::Info, format!("{n} programme(s) exporté(s)")),
-            Err(e) => log(Level::Warn, format!("Export des programmes impossible : {e}")),
+            Err(e) => run.warn(format!("Export des programmes impossible : {e}")),
         }
     }
 }
@@ -1097,13 +1135,14 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
             continue;
         }
         // Un fichier modifié sur ce poste depuis la sauvegarde est conservé
-        tasks.push(Task { keep_newer: true, ..Task::new(m.name.clone(), src, dst, filter_for(m)) });
+        let filter = Arc::new(Filter::clone(&filter_for(m)).with_hidden());
+        tasks.push(Task { keep_newer: true, ..Task::new(m.name.clone(), src, dst, filter) });
     }
     let mut foreign_key: Vec<&Profile> = Vec::new();
     for p in &restore_profiles {
         // Chromium : « Local State » est fusionné à part (clé de chiffrement du poste conservée)
         let saved = profiles_root.join(p.name);
-        let mut filter = Filter::profile();
+        let mut filter = Filter::profile().with_hidden();
         if profiles::is_chromium(p.name) {
             filter = filter.without_file("Local State");
             // Favoris chiffrés par un autre poste : illisibles ici, et prioritaires sur la version en clair
@@ -1138,6 +1177,12 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
         copy_with_estimate(&tasks, &opts, shared, &|_| {})
     });
 
+    // Annulée : rien de plus n'est modifié sur ce poste (profils, bureau, Wi-Fi, imprimantes…)
+    if shared.cancelled() {
+        run.info("Restauration annulée : profils et paramètres du poste non modifiés au-delà des fichiers déjà copiés".into());
+        return run.finish(root, &results, &[], true);
+    }
+
     for p in &foreign_key {
         match profiles::adopt_clear_bookmarks(&profiles_root.join(p.name), &p.path) {
             Ok(0) => {}
@@ -1159,7 +1204,7 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
 
     // profiles.ini de Firefox / Thunderbird adapté à ce poste
     for p in restore_profiles.iter().filter(|p| p.is_mozilla()) {
-        restore_profiles_ini(p, &profiles_root, log);
+        restore_profiles_ini(p, &profiles_root, &mut run);
     }
 
     // Paramètres : bureau, lecteurs réseau
@@ -1173,22 +1218,22 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
                 run.notes.push((Level::Warn, format!("Épinglé(s) de la sauvegarde refusé(s) : {}", refused.join(", "))));
             }
         }
-        if o.wallpaper || o.icons || o.resolution {
+        if (o.wallpaper || o.icons || o.resolution) && !shared.cancelled() {
             extras::restore_desktop_settings(root, o.wallpaper, o.icons, o.resolution, &say);
         }
-        if o.wifi {
+        if o.wifi && !shared.cancelled() {
             let failed = extras::restore_wifi(root, &say);
             if !failed.is_empty() {
                 run.notes.push((Level::Warn, format!("{} réseau(x) Wi-Fi non restauré(s)", failed.len())));
             }
         }
-        if o.printers {
+        if o.printers && !shared.cancelled() {
             let failed = printers::restore(root, &say);
             if !failed.is_empty() {
                 run.notes.push((Level::Warn, format!("Imprimante(s) à réinstaller manuellement : {}", failed.join(", "))));
             }
         }
-        if o.network_drives {
+        if o.network_drives && !shared.cancelled() {
             let failed = extras::restore_network_drives(root, &say);
             if !failed.is_empty() {
                 run.notes.push((Level::Warn, format!("{} lecteur(s) réseau à remapper manuellement", failed.len())));
@@ -1206,7 +1251,7 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
 
 /// `profiles.ini` de Firefox / Thunderbird : celui de la sauvegarde adapté à ce poste, sinon reconstruit à partir
 /// des dossiers de profil. Rien n'est supprimé : l'ancien `profiles.ini` et `installs.ini` sont mis de côté.
-fn restore_profiles_ini(p: &Profile, profiles_root: &Path, log: LogFn) {
+fn restore_profiles_ini(p: &Profile, profiles_root: &Path, run: &mut Run) {
     let Some(parent) = p.path.parent() else { return };
     let saved = profiles_root.join("Config").join(format!("{}_profiles.ini", p.name));
     let content = match std::fs::read_to_string(&saved) {
@@ -1216,7 +1261,7 @@ fn restore_profiles_ini(p: &Profile, profiles_root: &Path, log: LogFn) {
                 .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
                 .unwrap_or_default();
             let Some(built) = profiles::build_profiles_ini(&folders) else { return };
-            log(Level::Warn, format!("profiles.ini absent pour {}, reconstruit à partir des dossiers", p.display));
+            run.warn(format!("profiles.ini absent pour {}, reconstruit à partir des dossiers", p.display));
             built
         }
     };
@@ -1227,11 +1272,11 @@ fn restore_profiles_ini(p: &Profile, profiles_root: &Path, log: LogFn) {
         Ok(()) => {
             let _ = std::fs::remove_file(parent.join("profiles.ini.lock")); // verrou, recréé par l'application
             if let Err(e) = crate::util::keep_aside(&parent.join("installs.ini")) {
-                log(Level::Warn, format!("installs.ini de {} non mis de côté : {e}", p.display));
+                run.warn(format!("installs.ini de {} non mis de côté : {e}", p.display));
             }
-            log(Level::Info, format!("profiles.ini restauré et adapté pour {} (ancien fichier mis de côté)", p.display));
+            run.info(format!("profiles.ini restauré et adapté pour {} (ancien fichier mis de côté)", p.display));
         }
-        Err(e) => log(Level::Warn, format!("profiles.ini non restauré pour {} : {e}", p.display)),
+        Err(e) => run.warn(format!("profiles.ini non restauré pour {} : {e}", p.display)),
     }
 }
 
@@ -1616,5 +1661,214 @@ mod tests {
         assert!(rename_backup(&a, "PO/STE", "p5").is_err() && rename_backup(&a, "POSTE9", "").is_err());
         assert!(rename_backup(&base, "POSTE9", "p9").unwrap_err().contains("Pas une sauvegarde"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Bugs trouvés en relisant le moteur de copie et l'orchestration : chacun est rejoué sur de faux dossiers.
+#[cfg(test)]
+mod regressions {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("winbackup_reg_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn put(p: &Path, content: &str) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(long_path(p), content).unwrap();
+    }
+
+    fn text(p: &Path) -> Option<String> {
+        fs::read_to_string(long_path(p)).ok()
+    }
+
+    fn set_attr(p: &Path, attrs: u32) {
+        let w = crate::util::wide(p.as_os_str());
+        assert!(unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(w.as_ptr(), attrs) } != 0);
+    }
+
+    fn save(dest: &Path, folders: Vec<SystemFolder>, custom: &[&Path]) -> Outcome {
+        let custom = custom.iter().map(|p| p.to_path_buf()).collect();
+        let req = BackupRequest { dest: dest.into(), folders, custom, profiles: vec![], options: Options::none(), other_install_ok: false };
+        let settings = Settings { max_retry_attempts: 0, ..Settings::default() };
+        backup(&req, &settings, &Arc::new(Shared::default()), &|_: Level, _: String| {})
+    }
+
+    fn load(src: &Path, known: Vec<Profile>, cancelled: bool) -> Outcome {
+        let shared = Arc::new(Shared::default());
+        shared.cancel.store(cancelled, Relaxed);
+        let req = RestoreRequest { source: src.into(), options: Options::none(), restore_profiles: true };
+        restore_with(&req, &Settings::default(), &shared, &|_: Level, _: String| {}, known)
+    }
+
+    fn documents(p: &Path) -> Vec<SystemFolder> {
+        vec![SystemFolder { name: "Documents".into(), display: "Documents".into(), path: p.into(), selected: true, is_public: false }]
+    }
+
+    fn info(dest: &Path) -> BackupInfo {
+        meta::read(dest).unwrap().unwrap()
+    }
+
+    #[test]
+    fn unreadable_folder_is_reported() {
+        let b = tmp("illisible");
+        let (ok, denied, d) = (b.join("Autre"), b.join("Compta"), b.join("sauv"));
+        put(&ok.join("x.txt"), "x");
+        put(&denied.join("important.txt"), "x");
+        let icacls = |a: &[&str]| assert!(crate::util::command("icacls").arg(&denied).args(a).output().unwrap().status.success());
+        icacls(&["/deny", &format!("{}:(RD)", user_name())]);
+        let readable = fs::read_dir(&denied).is_ok();
+        let out = save(&d, vec![], &[&ok, &denied]);
+        icacls(&["/remove:d", &user_name()]);
+        // Compte qui passe outre les droits : rien à vérifier
+        if !readable {
+            assert!(!out.complete() && out.failed_sources == 1, "{}", out.summary);
+            assert!(info(&d).incomplete);
+        }
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn online_only_folder_is_reported() {
+        let b = tmp("en_ligne");
+        let (s, d) = (b.join("Docs"), b.join("sauv"));
+        put(&s.join("nuage.txt"), "x");
+        set_attr(&s.join("nuage.txt"), 0x1000); // hors ligne
+        assert_eq!(save(&d, vec![], &[&s]).warnings, 1);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn restored_file_never_appears_truncated() {
+        let b = tmp("tronque");
+        let (s, d) = (b.join("src"), b.join("sauv"));
+        put(&s.join("a.txt"), "contenu");
+        save(&d, vec![], &[&s]);
+        fs::remove_dir_all(&s).unwrap();
+        // Reste d'une restauration coupée : repris et retiré, preuve que la copie passe par le fichier temporaire
+        put(&s.join("a.txt.winbackup.tmp"), "cont");
+        assert!(load(&d, vec![], false).complete());
+        assert_eq!(text(&s.join("a.txt")).as_deref(), Some("contenu"));
+        assert!(!s.join("a.txt.winbackup.tmp").exists());
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn backup_is_marked_incomplete_while_copying() {
+        let b = tmp("coupee");
+        let (s, d) = (b.join("src"), b.join("sauv"));
+        put(&s.join("a.txt"), "x");
+        let seen = std::sync::Mutex::new(None);
+        let req =
+            BackupRequest { dest: d.clone(), folders: vec![], custom: vec![s.clone()], profiles: vec![], options: Options::none(), other_install_ok: false };
+        for _ in 0..2 {
+            // « Plan de copie » : annoncé juste avant la copie ; une coupure à partir de là laisse cet état
+            let out = backup(&req, &Settings::default(), &Arc::new(Shared::default()), &|_: Level, m: String| {
+                if m.starts_with("Plan de copie") {
+                    *seen.lock().unwrap() = meta::read(&d).and_then(Result::ok);
+                }
+            });
+            let during = seen.lock().unwrap().take().expect("backup.json écrit avant la copie");
+            assert!(during.incomplete && during.folders.len() == 1);
+            assert!(out.complete() && !info(&d).incomplete);
+        }
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn mirror_never_removes_someone_elses_files() {
+        let b = tmp("partage");
+        let (alice, bob, d) = (b.join("alice"), b.join("bob"), b.join("sauv"));
+        put(&alice.join("alice.txt"), "A");
+        put(&bob.join("bob.txt"), "B");
+        save(&d, documents(&alice), &[]);
+        meta::write(&d, &BackupInfo { user: "quelqu'un d'autre".into(), ..info(&d) }).unwrap();
+        for _ in 0..3 {
+            save(&d, documents(&bob), &[]);
+            assert!(info(&d).mixed && d.join("Documents/alice.txt").exists());
+        }
+        // Fichiers étrangers à WinBackup : même règle
+        let d = b.join("etranger");
+        put(&d.join("Documents/perso.txt"), "P");
+        for _ in 0..2 {
+            save(&d, documents(&bob), &[]);
+            assert!(d.join("Documents/perso.txt").exists());
+        }
+        // Sa propre sauvegarde : le miroir fonctionne toujours, y compris pour un dossier entièrement vidé
+        let d = b.join("seul");
+        save(&d, documents(&bob), &[]);
+        assert!(!info(&d).mixed);
+        fs::remove_file(bob.join("bob.txt")).unwrap();
+        save(&d, documents(&bob), &[]);
+        assert!(!d.join("Documents/bob.txt").exists());
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn cancelled_restore_leaves_the_browser_alone() {
+        let b = tmp("annulee");
+        let (d, dst) = (b.join("sauv"), b.join("User Data"));
+        put(&d.join("Profiles/Chrome/Local State"), r#"{"profile":"ANCIEN"}"#);
+        put(&dst.join("Local State"), r#"{"profile":"NOUVEAU"}"#);
+        meta::write(&d, &BackupInfo::new()).unwrap();
+        let chrome = || vec![Profile { name: "Chrome", display: "Chrome", process: "", path: dst.clone(), selected: true }];
+        assert!(load(&d, chrome(), true).cancelled);
+        assert!(text(&dst.join("Local State")).unwrap().contains("NOUVEAU"));
+        load(&d, chrome(), false);
+        assert!(text(&dst.join("Local State")).unwrap().contains("ANCIEN"));
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn files_hidden_by_the_nas_are_restored() {
+        use std::os::windows::fs::MetadataExt;
+        let b = tmp("caches");
+        let (s, d) = (b.join("src"), b.join("sauv"));
+        put(&s.join(".env"), "x");
+        save(&d, vec![], &[&s]);
+        set_attr(&d.join("src/.env"), 0x2); // comme le présente Samba
+        fs::remove_dir_all(&s).unwrap();
+        assert!(load(&d, vec![], false).complete());
+        assert_eq!(fs::metadata(s.join(".env")).expect(".env restauré").file_attributes() & 0x6, 0, "visible comme avant");
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn profiles_ini_failure_is_in_the_report() {
+        let b = tmp("ini");
+        let (d, dst) = (b.join("sauv"), b.join("Firefox/Profiles"));
+        put(&d.join("Profiles/Firefox/abc.default/prefs.js"), "x");
+        meta::write(&d, &BackupInfo::new()).unwrap();
+        put(&b.join("Firefox/profiles.ini/bloque.txt"), "un dossier porte ce nom : écriture impossible");
+        let out = load(&d, vec![Profile { name: "Firefox", display: "Firefox", process: "", path: dst, selected: true }], false);
+        assert!(text(&out.report.unwrap()).unwrap().contains("profiles.ini non restauré"));
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn file_and_folder_can_swap_and_long_names_are_updated() {
+        let b = tmp("types");
+        let (s, d) = (b.join("s"), b.join("d"));
+        let long = format!("{}.txt", "n".repeat(244));
+        put(&s.join("projet/a.txt"), "a");
+        put(&s.join("notes"), "n");
+        put(&s.join(&long), "v1");
+        assert!(save(&d, vec![], &[&s]).complete());
+        fs::remove_dir_all(s.join("projet")).unwrap();
+        fs::remove_file(s.join("notes")).unwrap();
+        put(&s.join("projet"), "fichier");
+        put(&s.join("notes/b.txt"), "b");
+        put(&s.join(&long), "version 2");
+        let out = save(&d, vec![], &[&s]);
+        assert!(out.complete(), "{}", out.summary);
+        assert_eq!(text(&d.join("s/projet")).as_deref(), Some("fichier"));
+        assert_eq!(text(&d.join("s/notes/b.txt")).as_deref(), Some("b"));
+        assert_eq!(text(&d.join("s").join(&long)).as_deref(), Some("version 2"));
+        let _ = fs::remove_dir_all(&b);
     }
 }
