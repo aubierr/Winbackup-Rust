@@ -53,7 +53,8 @@ checked by default, except Wi-Fi and network drives.
 
 - **4.4** — **Detailed log** to investigate copy problems: every file, exclusion and error (with its Windows error
   code). In 4.4.1: one line per copied file, a separate summary for the verification, − and + buttons in Settings.
-  In 4.4.2: updated libraries.
+  In 4.4.2: updated libraries. In 4.4.3: an unreadable folder is reported instead of being skipped, safe resume after
+  an interruption, another user's files are never removed, confirmation before closing during an operation.
 - **4.3** — **Backup without a graphical interface** (`--sauvegarder`) when the window does not open.
 - **4.2** — Confirmation before writing into a folder that is already filled; **Check for updates** button.
 - **4.1** — Signed exe; a backup started by mistake on the new computer is blocked; **Renommer…** (Rename) button for

@@ -51,7 +51,9 @@ Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'aux imprimante
 
 - **4.4** — **Journal détaillé** pour comprendre un problème de copie : chaque fichier, exclusion et erreur (avec son
   code Windows). En 4.4.1 : une ligne par fichier copié, bilan propre à la vérification, boutons − et + dans les
-  Réglages. En 4.4.2 : bibliothèques mises à jour.
+  Réglages. En 4.4.2 : bibliothèques mises à jour. En 4.4.3 : dossier illisible signalé au lieu d'être ignoré, reprise
+  sûre après une coupure, fichiers d'un autre utilisateur jamais retirés, confirmation avant de fermer pendant une
+  opération.
 - **4.3** — **Sauvegarde sans interface** (`--sauvegarder`) quand la fenêtre ne s'ouvre pas.
 - **4.2** — Confirmation avant d'écrire dans un dossier déjà rempli ; bouton **Rechercher une mise à jour**.
 - **4.1** — Exe signé ; sauvegarde lancée par erreur sur le nouveau poste bloquée ; bouton **Renommer…** pour un poste
