@@ -207,29 +207,45 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-/// Liste lisible de toutes les imprimantes du poste (`printers.txt`), pour information : la réinstallation utilise `printers.json`.
-pub fn export_printers(root: &Path) -> std::io::Result<usize> {
+/// Une imprimante telle qu'affichée dans `printers.txt`.
+struct PrinterLine {
+    name: String,
+    driver: String,
+    port: String,
+    share: String,
+}
+
+/// Contenu de `printers.txt`.
+fn printers_text(machine: &str, date: &str, printers: &[PrinterLine]) -> String {
     use std::fmt::Write as _;
-    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
     let mut out = String::new();
-    let _ = writeln!(out, "=== IMPRIMANTES ===\n# Poste : {}\n# Date  : {}\n", crate::util::machine_name(), crate::util::now_stamp());
-    let (buf, n) = enum_buffer(|b, cb, need, ret| unsafe { EnumPrintersW(flags, std::ptr::null(), 2, b, cb, need, ret) });
-    let infos: &[PRINTER_INFO_2W] = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, n) } };
-    for i in infos {
-        let _ = writeln!(out, "Nom     : {}", pwstr(i.pPrinterName));
-        let _ = writeln!(out, "Pilote  : {}", pwstr(i.pDriverName));
-        let _ = writeln!(out, "Port    : {}", pwstr(i.pPortName));
-        let share = pwstr(i.pShareName);
-        if !share.is_empty() {
-            let _ = writeln!(out, "Partage : {share}");
+    let _ = writeln!(out, "=== IMPRIMANTES ===\n# Poste : {machine}\n# Date  : {date}\n");
+    for p in printers {
+        let _ = writeln!(out, "Nom     : {}", p.name);
+        let _ = writeln!(out, "Pilote  : {}", p.driver);
+        let _ = writeln!(out, "Port    : {}", p.port);
+        if !p.share.is_empty() {
+            let _ = writeln!(out, "Partage : {}", p.share);
         }
         let _ = writeln!(out, "{}", "-".repeat(60));
     }
     out.push_str("=== FIN DE LA LISTE ===\n");
+    out
+}
+
+/// Liste lisible de toutes les imprimantes du poste (`printers.txt`), pour information : la réinstallation utilise `printers.json`.
+pub fn export_printers(root: &Path) -> std::io::Result<usize> {
+    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    let (buf, n) = enum_buffer(|b, cb, need, ret| unsafe { EnumPrintersW(flags, std::ptr::null(), 2, b, cb, need, ret) });
+    let infos: &[PRINTER_INFO_2W] = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, n) } };
+    let printers: Vec<PrinterLine> = infos
+        .iter()
+        .map(|i| PrinterLine { name: pwstr(i.pPrinterName), driver: pwstr(i.pDriverName), port: pwstr(i.pPortName), share: pwstr(i.pShareName) })
+        .collect();
     let dir = root.join(PRINTERS_DIR);
     std::fs::create_dir_all(&dir)?;
-    crate::util::write_atomic(&dir.join("printers.txt"), out)?;
-    Ok(infos.len())
+    crate::util::write_atomic(&dir.join("printers.txt"), printers_text(&crate::util::machine_name(), &crate::util::now_stamp(), &printers))?;
+    Ok(printers.len())
 }
 
 /// Sauvegarde : liste (`printers.json`) + paquets de pilotes des imprimantes IP.
@@ -505,5 +521,32 @@ mod tests {
     fn listing_does_not_crash() {
         let _ = list();
         let _ = installed_drivers();
+    }
+
+    #[test]
+    fn readable_list_content() {
+        let p = |name: &str, port: &str, share: &str| PrinterLine { name: name.into(), driver: "HP Universal".into(), port: port.into(), share: share.into() };
+        let line = "-".repeat(60);
+        assert_eq!(
+            printers_text("PC-1", "2026-12-26", &[p("HP de l’accueil", "IP_10.0.0.5", ""), p("Compta", "USB001", "Compta$")]),
+            format!(
+                "=== IMPRIMANTES ===\n# Poste : PC-1\n# Date  : 2026-12-26\n\n\
+                 Nom     : HP de l’accueil\nPilote  : HP Universal\nPort    : IP_10.0.0.5\n{line}\n\
+                 Nom     : Compta\nPilote  : HP Universal\nPort    : USB001\nPartage : Compta$\n{line}\n\
+                 === FIN DE LA LISTE ===\n"
+            )
+        );
+        assert_eq!(printers_text("PC-1", "d", &[]), "=== IMPRIMANTES ===\n# Poste : PC-1\n# Date  : d\n\n=== FIN DE LA LISTE ===\n");
+    }
+
+    /// Lecture seule des imprimantes du poste (il peut n'en avoir aucune) : autant de blocs que d'imprimantes annoncées.
+    #[test]
+    fn readable_list_is_written() {
+        let root = std::env::temp_dir().join(format!("winbackup_printers_{}", std::process::id()));
+        let n = export_printers(&root).unwrap();
+        let text = std::fs::read_to_string(root.join(PRINTERS_DIR).join("printers.txt")).unwrap();
+        assert_eq!(text.lines().filter(|l| l.starts_with("Nom     : ")).count(), n);
+        assert!(text.ends_with("=== FIN DE LA LISTE ===\n"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
