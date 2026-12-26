@@ -51,6 +51,10 @@ pub struct BackupInfo {
     pub machine_id: String,
     /// Interrompue, avec des fichiers non copiés ou des écarts à la vérification
     pub incomplete: bool,
+    /// Le dossier contenait déjà les fichiers de quelqu'un d'autre (autre utilisateur, autre installation, fichiers
+    /// étrangers) : définitif, le miroir n'y retire plus rien, il effacerait ces fichiers
+    #[serde(default)]
+    pub mixed: bool,
     pub folders: Vec<Folder>,
     /// Versions des applications dont le profil est sauvegardé (nom → version)
     pub apps: BTreeMap<String, String>,
@@ -65,6 +69,7 @@ impl BackupInfo {
             user: crate::util::user_name(),
             machine_id: crate::util::machine_id(),
             incomplete: false,
+            mixed: false,
             folders: Vec::new(),
             apps: BTreeMap::new(),
         }

@@ -135,7 +135,8 @@ enum Existing {
     /// Sauvegarde d'un autre poste ou d'un autre utilisateur
     OtherOwner,
     /// Sa propre sauvegarde : mise à jour ; `mirror` : les fichiers supprimés du poste en seront retirés
-    Own { mirror: bool },
+    /// (`mixed` : jamais, d'autres fichiers que les siens s'y trouvent)
+    Own { mirror: bool, mixed: bool },
     /// Des fichiers qui ne sont pas une sauvegarde WinBackup (ou une sauvegarde illisible)
     Foreign,
 }
@@ -586,7 +587,7 @@ impl App {
                     Existing::OtherOwner
                 } else {
                     // Même règle que la sauvegarde : miroir pour la même installation et le même utilisateur
-                    Existing::Own { mirror: !b.machine_id.is_empty() && b.machine_id == my_id }
+                    Existing::Own { mirror: !b.machine_id.is_empty() && b.machine_id == my_id && !b.mixed, mixed: b.mixed }
                 };
                 let date = b.date.replace('T', " ");
                 Some(Overwrite { who: format!("{} / {}", b.machine, b.user), date: date.get(..16).unwrap_or(&date).to_string(), kind })
@@ -1342,11 +1343,15 @@ impl App {
                     "Il contient la sauvegarde de {who} du {date}. Vos fichiers ({me}) y seront ajoutés et remplaceront \
                      les siens : les deux sauvegardes seront mélangées. Pour les garder séparées, choisissez un autre dossier."
                 ),
-                Existing::Own { mirror: true } => format!(
+                Existing::Own { mirror: true, .. } => format!(
                     "Votre sauvegarde du {date} sera mise à jour : les fichiers modifiés depuis seront recopiés, et les \
                      fichiers supprimés de ce poste depuis seront retirés de la sauvegarde."
                 ),
-                Existing::Own { mirror: false } => format!(
+                Existing::Own { mixed: true, .. } => format!(
+                    "Votre sauvegarde du {date} sera mise à jour : les fichiers modifiés depuis seront recopiés. Ce dossier \
+                     contient aussi des fichiers qui ne sont pas les vôtres : rien n'en sera retiré."
+                ),
+                Existing::Own { mirror: false, .. } => format!(
                     "Votre sauvegarde du {date} sera mise à jour : les fichiers modifiés depuis seront recopiés. Elle a été \
                      faite par une version précédente de WinBackup : rien n'en sera retiré cette fois."
                 ),
