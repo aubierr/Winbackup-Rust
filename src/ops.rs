@@ -727,17 +727,25 @@ fn with_detail_log(kind: Kind, root: &Path, settings: &Settings, log: LogFn, bod
 // ───────────────────────── Sauvegarde ─────────────────────────
 
 pub fn backup(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn) -> Outcome {
+    backup_with(req, settings, shared, log, &crate::util::free_space)
+}
+
+/// Mesure de l'espace libre d'un dossier.
+type FreeSpaceFn<'a> = &'a dyn Fn(&Path) -> Option<u64>;
+
+/// Sauvegarde avec une mesure de l'espace libre fournie (permet de simuler un disque presque plein).
+fn backup_with(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn, free_space: FreeSpaceFn) -> Outcome {
     with_detail_log(Kind::Backup, &req.dest, settings, log, |log| {
         crate::trace!("Destination : {}", req.dest.display());
         crate::trace!("Dossiers demandés : {:?}", req.folders.iter().map(|f| f.display.as_str()).collect::<Vec<_>>());
         crate::trace!("Dossiers ajoutés : {:?}", req.custom);
         crate::trace!("Profils demandés : {:?}", req.profiles.iter().map(|p| p.display).collect::<Vec<_>>());
         crate::trace!("Options : {:?} ; autre installation acceptée : {}", req.options, req.other_install_ok);
-        backup_inner(req, settings, shared, log)
+        backup_inner(req, settings, shared, log, free_space)
     })
 }
 
-fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn) -> Outcome {
+fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, log: LogFn, free_space: FreeSpaceFn) -> Outcome {
     let mut run = Run::new(Kind::Backup, log);
     shared.reset();
 
@@ -789,7 +797,7 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
     }
 
     // Mesuré avant la copie : pendant, l'espace déjà consommé ferait croire à une destination trop petite
-    let free_at_start = crate::util::free_space(&req.dest);
+    let free_at_start = free_space(&req.dest);
 
     // 1. Fermer les applications dont les profils sont copiés
     if req.options.close_apps && !req.profiles.is_empty() {
@@ -1869,6 +1877,45 @@ mod regressions {
         assert_eq!(text(&d.join("s/projet")).as_deref(), Some("fichier"));
         assert_eq!(text(&d.join("s/notes/b.txt")).as_deref(), Some("b"));
         assert_eq!(text(&d.join("s").join(&long)).as_deref(), Some("version 2"));
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    /// Faux disque de `capacity` octets : l'espace libre baisse à mesure que la destination se remplit.
+    fn save_on_disk(dest: &Path, source: &Path, capacity: u64) -> (Outcome, u64) {
+        let req = BackupRequest {
+            dest: dest.into(),
+            folders: vec![],
+            custom: vec![source.into()],
+            profiles: vec![],
+            options: Options::none(),
+            other_install_ok: false,
+        };
+        let used_when_measured = std::cell::Cell::new(0);
+        let free = |d: &Path| {
+            let used = fs::read_dir(d.join("src")).map_or(0, |r| r.flatten().map(|e| e.metadata().unwrap().len()).sum());
+            used_when_measured.set(used_when_measured.get().max(used));
+            Some(capacity.saturating_sub(used))
+        };
+        let out = backup_with(&req, &Settings::default(), &Arc::new(Shared::default()), &|_: Level, _: String| {}, &free);
+        (out, used_when_measured.get())
+    }
+
+    #[test]
+    fn free_space_is_measured_before_the_copy() {
+        let b = tmp("espace");
+        let s = b.join("src");
+        for i in 0..50 {
+            put(&s.join(format!("{i}.txt")), &"x".repeat(1000));
+        }
+        // 50 000 octets sur un disque de 60 000 : la place suffit, même si elle ne suffirait plus une fois la copie entamée
+        let (out, used) = save_on_disk(&b.join("large"), &s, 60_000);
+        assert!(out.complete(), "{}", out.summary);
+        assert_eq!(used, 0, "mesuré pendant ou après la copie");
+        assert!(!text(&out.report.unwrap()).unwrap().contains("Espace insuffisant"));
+        // La vraie alerte reste donnée
+        let (out, _) = save_on_disk(&b.join("petit"), &s, 40_000);
+        assert!(!out.complete());
+        assert!(text(&out.report.unwrap()).unwrap().contains("Espace insuffisant"));
         let _ = fs::remove_dir_all(&b);
     }
 }
