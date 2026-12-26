@@ -1001,7 +1001,7 @@ fn export_settings(dest: &Path, o: &Options, log: LogFn) {
         }
     }
     if o.printers {
-        match extras::export_printers(dest) {
+        match printers::export_printers(dest) {
             Ok(n) => log(Level::Info, format!("{n} imprimante(s) exportée(s)")),
             Err(e) => log(Level::Warn, format!("Export des imprimantes impossible : {e}")),
         }

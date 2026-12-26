@@ -54,14 +54,14 @@ enum Kind {
 }
 
 /// Chaîne d'une structure du spouleur (pointeur dans le tampon d'énumération).
-pub(crate) fn pwstr(p: *mut u16) -> String {
+fn pwstr(p: *mut u16) -> String {
     unsafe { crate::util::from_wide_ptr(p) }.to_string_lossy().into_owned()
 }
 
 /// Appel en deux temps des API d'énumération du spouleur (taille puis données).
 /// Tampon de `u64` : aligné pour les structures renvoyées (pointeurs). Si la liste grandit entre les deux appels
 /// (imprimante ajoutée), on recommence avec la nouvelle taille au lieu de renvoyer une liste vide.
-pub(crate) fn enum_buffer(call: impl Fn(*mut u8, u32, &mut u32, &mut u32) -> i32) -> (Vec<u64>, usize) {
+fn enum_buffer(call: impl Fn(*mut u8, u32, &mut u32, &mut u32) -> i32) -> (Vec<u64>, usize) {
     let (mut needed, mut returned) = (0u32, 0u32);
     call(std::ptr::null_mut(), 0, &mut needed, &mut returned);
     for _ in 0..4 {
@@ -205,6 +205,31 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<u64> {
         }
     }
     Ok(total)
+}
+
+/// Liste lisible de toutes les imprimantes du poste (`printers.txt`), pour information : la réinstallation utilise `printers.json`.
+pub fn export_printers(root: &Path) -> std::io::Result<usize> {
+    use std::fmt::Write as _;
+    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    let mut out = String::new();
+    let _ = writeln!(out, "=== IMPRIMANTES ===\n# Poste : {}\n# Date  : {}\n", crate::util::machine_name(), crate::util::now_stamp());
+    let (buf, n) = enum_buffer(|b, cb, need, ret| unsafe { EnumPrintersW(flags, std::ptr::null(), 2, b, cb, need, ret) });
+    let infos: &[PRINTER_INFO_2W] = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, n) } };
+    for i in infos {
+        let _ = writeln!(out, "Nom     : {}", pwstr(i.pPrinterName));
+        let _ = writeln!(out, "Pilote  : {}", pwstr(i.pDriverName));
+        let _ = writeln!(out, "Port    : {}", pwstr(i.pPortName));
+        let share = pwstr(i.pShareName);
+        if !share.is_empty() {
+            let _ = writeln!(out, "Partage : {share}");
+        }
+        let _ = writeln!(out, "{}", "-".repeat(60));
+    }
+    out.push_str("=== FIN DE LA LISTE ===\n");
+    let dir = root.join(PRINTERS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    crate::util::write_atomic(&dir.join("printers.txt"), out)?;
+    Ok(infos.len())
 }
 
 /// Sauvegarde : liste (`printers.json`) + paquets de pilotes des imprimantes IP.
