@@ -5,6 +5,14 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Gravité d'une ligne du journal affiché et du rapport.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
 /// Délai par défaut d'une commande externe (netsh, reg, pnputil…) : au-delà, elle est arrêtée.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
 

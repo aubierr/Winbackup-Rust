@@ -4,6 +4,9 @@ use crate::paths::{app_data, local_app_data};
 use crate::util::read_json;
 use std::path::PathBuf;
 
+/// Dossier des profils dans la sauvegarde
+pub const PROFILES_DIR: &str = "Profiles";
+
 #[derive(Clone, Debug)]
 pub struct Profile {
     /// Nom du dossier dans `Profiles\` de la sauvegarde
