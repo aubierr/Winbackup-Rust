@@ -52,6 +52,10 @@ stored in clear text.
 
 ## What's new in 4.x
 
+- **4.5** — **Reliability**: an existing backup no longer loses files when a folder has moved or a copy fails; when
+  restoring, a different file is kept alongside; the report lists everything that was not copied or verified. Opera GX,
+  Beta browser channels, several OneDrive accounts, `--sans-question` option. Backing up many small files is slower, in
+  exchange for these guarantees.
 - **4.4** — **Detailed log** to investigate copy problems: every file, exclusion and error (with its Windows error
   code). In 4.4.1: one line per copied file, a separate summary for the verification, − and + buttons in Settings.
   In 4.4.2: updated libraries. In 4.4.3: an unreadable folder is reported instead of being skipped, safe resume after
