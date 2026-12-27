@@ -1,7 +1,7 @@
 //! Fenêtres modales : confirmations, fermeture pendant une opération, analyse, renommage, « À propos ».
 
 use super::widgets::{group_digits, open_web, paste_hint};
-use super::{App, Closing, Existing, Overwrite, RenameForm, SelfUpdate, Tab};
+use super::{App, Closing, Existing, Msg, Overwrite, RenameForm, SelfUpdate, Tab};
 use crate::ops::{self, SourceStat};
 use crate::profiles;
 use crate::style;
@@ -29,6 +29,7 @@ impl App {
                     (style::icon::WARNING, style::ERR, "Sauvegarde existante", "Ce dossier contient la sauvegarde d'un autre poste ou utilisateur")
                 }
                 Existing::Own { .. } => (style::icon::BACKUP, style::ACCENT, "Mettre à jour la sauvegarde", "Ce dossier contient déjà votre sauvegarde"),
+                Existing::Unreadable => (style::icon::WARNING, style::ERR, "Sauvegarde abîmée ?", "La description de la sauvegarde existante est illisible"),
                 Existing::Foreign => (style::icon::WARNING, style::WARN, "Dossier déjà rempli", "Ce dossier contient déjà des fichiers"),
             };
             let head = style::DialogHead { icon, tone, title, subtitle };
@@ -54,6 +55,10 @@ impl App {
                     "Votre sauvegarde du {date} sera mise à jour : les fichiers modifiés depuis seront recopiés. Elle a été \
                      faite par une version précédente de WinBackup : rien n'en sera retiré cette fois."
                 ),
+                Existing::Unreadable => format!(
+                    "Il contient déjà une sauvegarde, mais {who}. Continuer en écrirait une nouvelle : les dossiers de l'ancienne ne \
+                     seraient plus proposés à la restauration (l'ancien fichier serait gardé à côté). Choisissez de préférence un autre dossier."
+                ),
                 Existing::Foreign => "Il contient des fichiers qui ne sont pas une sauvegarde WinBackup. La sauvegarde y sera \
                      ajoutée : rien n'est supprimé, mais un fichier ou dossier de même nom (Documents, Desktop…) serait \
                      complété ou remplacé. Choisissez de préférence un dossier vide."
@@ -62,6 +67,7 @@ impl App {
             let confirm = match kind {
                 Existing::OtherInstall | Existing::OtherOwner => format!("Je confirme sauvegarder ce poste dans le dossier de {who}"),
                 Existing::Own { .. } => "Je confirme mettre à jour cette sauvegarde".to_string(),
+                Existing::Unreadable => "Je confirme remplacer la description de cette sauvegarde".to_string(),
                 Existing::Foreign => "Je confirme sauvegarder dans ce dossier déjà rempli".to_string(),
             };
             let notice_icon = if matches!(kind, Existing::Own { .. }) { style::icon::INFO } else { style::icon::WARNING };
@@ -100,9 +106,10 @@ impl App {
                 self.push_log(Level::Info, format!("Sauvegarde annulée ({dest} déjà rempli)"));
             } else if go {
                 pb.overwrite = None;
-                pb.req.other_install_ok = other_install;
+                pb.req.other_install_ok = other_install || kind == Existing::Unreadable;
                 let (level, msg) = match kind {
                     Existing::Own { .. } => (Level::Info, format!("Mise à jour de la sauvegarde confirmée : {dest}")),
+                    Existing::Unreadable => (Level::Warn, format!("Description illisible remplacée, confirmé : {dest}")),
                     Existing::Foreign => (Level::Warn, format!("Sauvegarde dans un dossier déjà rempli confirmée : {dest}")),
                     _ => (Level::Warn, format!("Sauvegarde dans le dossier de {who} confirmée : {dest}")),
                 };
@@ -474,20 +481,46 @@ impl App {
             self.show_analysis = false;
         }
         if backup {
-            self.start_backup();
+            self.start_backup(ctx);
         }
     }
 
-    pub(super) fn open_rename(&mut self) {
+    pub(super) fn open_rename(&mut self, ctx: &egui::Context) {
+        // Lecture et renommage en arrière-plan : un NAS éteint ne doit pas figer la fenêtre
         let dir = PathBuf::from(self.source.trim());
-        match crate::meta::read(&dir) {
-            Some(Ok(b)) => {
-                let machine = if b.machine.is_empty() { crate::util::file_name(&dir) } else { b.machine };
-                let old = format!("{machine} / {}", b.user);
-                self.rename = Some(RenameForm { dir, old, machine, user: b.user, error: String::new() });
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let form = match crate::meta::read(&dir) {
+                Some(Ok(b)) => {
+                    let machine = if b.machine.is_empty() { crate::util::file_name(&dir) } else { b.machine };
+                    let old = format!("{machine} / {}", b.user);
+                    Ok(Box::new(RenameForm { dir, old, machine, user: b.user, error: String::new(), busy: false }))
+                }
+                Some(Err(e)) => Err(e),
+                None => Err(format!("Pas une sauvegarde WinBackup : {}", dir.display())),
+            };
+            let _ = tx.send(Msg::RenameOpened(form));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Fin du renommage : la fenêtre se ferme, ou affiche l'erreur.
+    pub(super) fn renamed(&mut self, ctx: &egui::Context, result: Result<PathBuf, String>) {
+        let Some(form) = &mut self.rename else { return };
+        form.busy = false;
+        match result {
+            Ok(new_dir) => {
+                let msg = format!("Sauvegarde renommée : {} → {} / {} ({})", form.old, form.machine.trim(), form.user.trim(), new_dir.display());
+                self.rename = None;
+                self.push_log(Level::Info, msg);
+                self.source = new_dir.display().to_string();
+                self.source_changed(false);
+                // Contrôle refait même si le dossier n'a pas bougé (seul backup.json a changé)
+                self.source_checked.clear();
+                // Liste des sauvegardes trouvées à jour (nouveau nom, nouveau dossier)
+                self.search_backups(ctx);
             }
-            Some(Err(e)) => self.push_log(Level::Error, e),
-            None => self.push_log(Level::Error, format!("Pas une sauvegarde WinBackup : {}", dir.display())),
+            Err(e) => form.error = e,
         }
     }
 
@@ -523,6 +556,13 @@ impl App {
             }
             ui.add_space(4.0);
             ui.label(RichText::new(form.dir.display().to_string()).size(12.0).monospace().color(pal.weak));
+            if form.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Renommage en cours…");
+                });
+                ui.disable();
+            }
             style::dialog_buttons(ui, dark, |ui| {
                 let go = style::primary_button(ui, style::icon::CHECK, "Renommer").clicked();
                 let stop = style::plain_button(ui, "Annuler").clicked();
@@ -530,24 +570,19 @@ impl App {
             })
         });
         let (go, stop) = modal.inner;
-        if stop || modal.should_close() {
+        if form.busy {
+            // Renommage en cours : la fenêtre attend son résultat
+        } else if stop || modal.should_close() {
             self.rename = None;
         } else if go {
-            let Some(form) = &mut self.rename else { return };
-            match ops::rename_backup(&form.dir, &form.machine, &form.user) {
-                Ok(new_dir) => {
-                    let msg = format!("Sauvegarde renommée : {} → {} / {} ({})", form.old, form.machine.trim(), form.user.trim(), new_dir.display());
-                    self.rename = None;
-                    self.push_log(Level::Info, msg);
-                    self.source = new_dir.display().to_string();
-                    self.source_changed(false);
-                    // Contrôle refait même si le dossier n'a pas bougé (seul backup.json a changé)
-                    self.source_checked.clear();
-                    // Liste des sauvegardes trouvées à jour (nouveau nom, nouveau dossier)
-                    self.search_backups(ctx);
-                }
-                Err(e) => form.error = e,
-            }
+            form.busy = true;
+            form.error.clear();
+            let (dir, machine, user) = (form.dir.clone(), form.machine.clone(), form.user.clone());
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::Renamed(ops::rename_backup(&dir, &machine, &user)));
+                ctx.request_repaint();
+            });
         }
     }
 

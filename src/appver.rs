@@ -87,7 +87,7 @@ fn entry_matches(app: &str, name: &str) -> bool {
         "Opera" => n.starts_with("opera stable"),
         "Firefox" => n.starts_with("mozilla firefox"),
         "Thunderbird" => n.starts_with("mozilla thunderbird"),
-        _ => false,
+        _ => profiles::extra_entry(app).is_some_and(|e| n.starts_with(e)),
     }
 }
 
@@ -116,6 +116,10 @@ fn installed_from(app: &str, entries: &[(String, String)]) -> Option<Installed> 
         _ => None,
     };
     let entry = entries.iter().filter(|(n, _)| entry_matches(app, n)).max_by(|a, b| compare(&a.1, &b.1));
+    if entry.is_none() && app == "Firefox" {
+        let version = profiles::last_firefox_version(&profiles::store_firefox()?)?;
+        return Some(Installed { version, tracked: true, esr: false });
+    }
     let esr = entry.is_some_and(|e| e.0.contains(" ESR"));
     let version = exe.or_else(|| entry.map(|e| e.1.clone()))?;
     Some(Installed { version, tracked: crate::official::is_tracked(app), esr })
@@ -169,6 +173,11 @@ pub fn before_restore(apps: &[&Profile], saved: &BTreeMap<String, String>, log: 
     let found = installed_all(&apps.iter().map(|p| p.name).collect::<Vec<_>>());
     for (p, found) in apps.into_iter().zip(found) {
         let now = found.map(|i| i.version);
+        // Version non reconnue, mais navigateur déjà utilisé sur ce poste : il y est installé
+        if now.is_none() && profiles::is_extra(p.name) && p.available() {
+            log(Level::Info, format!("{} : version non identifiée sur ce poste", p.display));
+            continue;
+        }
         let (warn, msg) = verdict(p.display, saved.get(p.name).map(String::as_str), now.as_deref());
         if warn {
             warnings.push(msg);
@@ -226,7 +235,7 @@ pub fn update_mark(s: &AppState) -> (Mark, String) {
             Ordering::Equal => (Mark::Good, format!("À jour ({l})")),
             Ordering::Greater => (Mark::Good, format!("{} : plus récente que la dernière version publiée ({l})", i.version)),
         },
-        None if !i.tracked => (Mark::Unknown, "Mise à jour gérée par l'application (Office)".into()),
+        None if !i.tracked => (Mark::Unknown, "Mise à jour gérée par l'application".into()),
         None => (Mark::Unknown, "Dernière version inconnue (hors ligne ?)".into()),
     }
 }

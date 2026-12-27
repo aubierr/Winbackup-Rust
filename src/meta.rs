@@ -35,6 +35,10 @@ pub struct Folder {
     pub source_path: String,
     pub restore_path: String,
     pub kind: FolderKind,
+    /// L'emplacement de ce dossier a changé d'une sauvegarde à l'autre (redirection vers OneDrive…) : définitif, le miroir
+    /// n'y retire plus rien, il effacerait les fichiers restés à l'ancien emplacement
+    #[serde(default)]
+    pub keep_removed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -49,6 +53,10 @@ pub struct BackupInfo {
     /// le même nom, cet identifiant les distingue. Vide : sauvegarde d'une version précédente de WinBackup.
     #[serde(default)]
     pub machine_id: String,
+    /// Matériel du poste : distingue deux postes clonés depuis la même image, dont le `MachineGuid` est identique.
+    /// Vide : sauvegarde d'une version précédente de WinBackup.
+    #[serde(default)]
+    pub hardware_id: String,
     /// Interrompue, avec des fichiers non copiés ou des écarts à la vérification
     pub incomplete: bool,
     /// Le dossier contenait déjà les fichiers de quelqu'un d'autre (autre utilisateur, autre installation, fichiers
@@ -68,18 +76,40 @@ impl BackupInfo {
             machine: crate::util::machine_name(),
             user: crate::util::user_name(),
             machine_id: crate::util::machine_id(),
+            hardware_id: crate::util::hardware_id(),
             incomplete: false,
             mixed: false,
             folders: Vec::new(),
             apps: BTreeMap::new(),
         }
     }
+
+    /// Faite par une autre installation de Windows que celle-ci : l'ancien poste, souvent du même nom.
+    pub fn other_install(&self) -> bool {
+        let differs = |saved: &str, here: String| !saved.is_empty() && !here.is_empty() && saved != here;
+        differs(&self.machine_id, crate::util::machine_id()) || differs(&self.hardware_id, crate::util::hardware_id())
+    }
+
+    /// Faite par ce poste, d'après l'identifiant le plus sûr que contient la sauvegarde.
+    pub fn same_machine(&self) -> bool {
+        let same_name = self.machine.eq_ignore_ascii_case(&crate::util::machine_name());
+        match (self.machine_id.is_empty(), self.hardware_id.is_empty()) {
+            (true, _) => same_name,
+            // Sans identifiant du matériel, deux postes clonés ne se distinguent que par leur nom
+            (false, true) => same_name && !self.other_install(),
+            (false, false) => !self.other_install(),
+        }
+    }
 }
 
-/// `None` : pas de `backup.json` (ce n'est pas une sauvegarde WinBackup). `Some(Err)` : fichier illisible ou d'un
-/// format plus récent.
+/// `None` : pas de `backup.json` (ce n'est pas une sauvegarde WinBackup). `Some(Err)` : fichier présent mais illisible
+/// (abîmé, verrouillé, accès refusé), ou d'un format plus récent.
 pub fn read(dir: &Path) -> Option<Result<BackupInfo, String>> {
-    let text = std::fs::read_to_string(dir.join(BACKUP_FILE)).ok()?;
+    let text = match std::fs::read_to_string(dir.join(BACKUP_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || !dir.is_dir() => return None,
+        Err(e) => return Some(Err(format!("{BACKUP_FILE} illisible ({e})"))),
+    };
     let info: BackupInfo = match crate::util::parse_json(&text) {
         Ok(i) => i,
         Err(e) => return Some(Err(format!("{BACKUP_FILE} illisible ({e})"))),
@@ -117,6 +147,7 @@ mod tests {
             source_path: r"C:\U\Documents".into(),
             restore_path: r"C:\U\Documents".into(),
             kind: FolderKind::System,
+            keep_removed: false,
         });
         info.apps.insert("Chrome".into(), "131.0.1".into());
         write(&d, &info).unwrap();

@@ -2,7 +2,7 @@
 //! paramètres du bureau (fond d'écran, résolution, positions des icônes).
 
 use crate::desktop::{self, ComInit, DesktopView, Grid, Wallpaper, FWF_AUTOARRANGE, FWF_SNAPTOGRID};
-use crate::util::{from_wide_nul, now_stamp, read_json, wide};
+use crate::util::{from_wide_nul, now_stamp, read_json, wide, Level, SayFn};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::OsStr;
@@ -71,17 +71,17 @@ fn valid_drive(d: &NetworkDrive) -> Option<char> {
     ok.then_some(letter)
 }
 
-pub fn restore_network_drives(root: &Path, log: &dyn Fn(String)) -> Vec<NetworkDrive> {
+pub fn restore_network_drives(root: &Path, log: SayFn) -> Vec<NetworkDrive> {
     let mut failed = Vec::new();
     let used = used_letters();
     for d in load_network_drives(root) {
         let Some(letter) = valid_drive(&d) else {
-            log(format!("Lecteur réseau invalide dans la sauvegarde, ignoré : {} → {}", d.letter, d.remote_path));
+            log(Level::Info, format!("Lecteur réseau invalide dans la sauvegarde, ignoré : {} → {}", d.letter, d.remote_path));
             failed.push(d);
             continue;
         };
         if used.contains(&letter) {
-            log(format!("Lecteur {letter}: déjà utilisé sur ce poste, {} non remappé", d.remote_path));
+            log(Level::Info, format!("Lecteur {letter}: déjà utilisé sur ce poste, {} non remappé", d.remote_path));
             failed.push(d);
             continue;
         }
@@ -90,22 +90,25 @@ pub fn restore_network_drives(root: &Path, log: &dyn Fn(String)) -> Vec<NetworkD
         let ok = match crate::util::run_hidden_timeout("net", &args, std::time::Duration::from_secs(30)) {
             Ok((ok, _)) => ok,
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                log(format!("Lecteur {letter}: le serveur {} ne répond pas", d.remote_path));
+                log(Level::Info, format!("Lecteur {letter}: le serveur {} ne répond pas", d.remote_path));
                 false
             }
             Err(_) => false,
         };
         if ok {
-            log(format!("Lecteur réseau {letter}: remappé vers {}", d.remote_path));
+            log(Level::Info, format!("Lecteur réseau {letter}: remappé vers {}", d.remote_path));
         } else {
             failed.push(d);
         }
     }
     if !failed.is_empty() {
-        log(format!(
-            "Lecteurs réseau à remapper manuellement : {}",
-            failed.iter().map(|d| format!("{}: → {}", d.letter, d.remote_path)).collect::<Vec<_>>().join(", ")
-        ));
+        log(
+            Level::Info,
+            format!(
+                "Lecteurs réseau à remapper manuellement : {}",
+                failed.iter().map(|d| format!("{}: → {}", d.letter, d.remote_path)).collect::<Vec<_>>().join(", ")
+            ),
+        );
     }
     failed
 }
@@ -178,10 +181,10 @@ fn screen_size() -> (i32, i32, bool) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), GetSystemMetrics(SM_CMONITORS) > 1) }
 }
 
-pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolution: bool, log: &dyn Fn(String)) {
+pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolution: bool, log: SayFn) {
     let dir = root.join(DESKTOP_SETTINGS_DIR);
     if std::fs::create_dir_all(&dir).is_err() {
-        log("Impossible de créer le dossier des paramètres du bureau".into());
+        log(Level::Warn, "Impossible de créer le dossier des paramètres du bureau".into());
         return;
     }
     let _com = ComInit::new();
@@ -192,8 +195,10 @@ pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolu
     if resolution {
         // Écran principal
         let v = json!({ "Width": w, "Height": h, "IsMultiMonitor": multi });
-        let _ = crate::util::write_atomic(&dir.join("screen_resolution.json"), serde_json::to_string_pretty(&v).unwrap());
-        log(format!("Résolution sauvegardée : {w}x{h}"));
+        match crate::util::write_atomic(&dir.join("screen_resolution.json"), serde_json::to_string_pretty(&v).unwrap()) {
+            Ok(()) => log(Level::Info, format!("Résolution sauvegardée : {w}x{h}")),
+            Err(e) => log(Level::Warn, format!("Résolution non sauvegardée : {e}")),
+        }
     }
     if icons {
         match icon_positions() {
@@ -219,16 +224,19 @@ pub fn backup_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolu
                 if let Some(f) = view.as_ref().and_then(|d| d.flags()) {
                     v["ArrangeFlags"] = json!(f & (FWF_AUTOARRANGE | FWF_SNAPTOGRID));
                 }
-                let _ = crate::util::write_atomic(&dir.join("icon_positions.json"), serde_json::to_string_pretty(&v).unwrap());
+                if let Err(e) = crate::util::write_atomic(&dir.join("icon_positions.json"), serde_json::to_string_pretty(&v).unwrap()) {
+                    log(Level::Warn, format!("Positions des icônes non sauvegardées : {e}"));
+                    return;
+                }
                 let size = size.map_or("taille non disponible".into(), |(_, s)| format!("taille {}", icon_size_name(s)));
-                log(format!("Positions de {} icônes sauvegardées ({size})", list.len()));
+                log(Level::Info, format!("Positions de {} icônes sauvegardées ({size})", list.len()));
             }
-            _ => log("Positions des icônes non disponibles".into()),
+            _ => log(Level::Warn, "Positions des icônes non disponibles".into()),
         }
     }
 }
 
-pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolution: bool, log: &dyn Fn(String)) {
+pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resolution: bool, log: SayFn) {
     let dir = if root.join(DESKTOP_SETTINGS_DIR).is_dir() { root.join(DESKTOP_SETTINGS_DIR) } else { root.to_path_buf() };
     let _com = ComInit::new();
     if wallpaper {
@@ -239,8 +247,8 @@ pub fn restore_desktop_settings(root: &Path, wallpaper: bool, icons: bool, resol
             let (w, h) = (v["Width"].as_i64().unwrap_or(0) as i32, v["Height"].as_i64().unwrap_or(0) as i32);
             if w > 0 && h > 0 {
                 match set_resolution(w, h) {
-                    true => log(format!("Résolution restaurée : {w}x{h}")),
-                    false => log(format!("Résolution {w}x{h} non appliquée (non prise en charge par cet écran)")),
+                    true => log(Level::Info, format!("Résolution restaurée : {w}x{h}")),
+                    false => log(Level::Warn, format!("Résolution {w}x{h} non appliquée (non prise en charge par cet écran)")),
                 }
             }
         }
@@ -274,7 +282,7 @@ fn wallpaper_ext(p: &Path) -> String {
     image_head(p).map(str::to_string).or_else(|| p.extension().map(|e| e.to_string_lossy().to_lowercase())).unwrap_or_else(|| "jpg".into())
 }
 
-fn backup_wallpaper(dir: &Path, log: &dyn Fn(String)) {
+fn backup_wallpaper(dir: &Path, log: SayFn) {
     let current = current_wallpaper();
     let src = current.as_ref().map(|p| {
         // Image d'origine supprimée ou inaccessible : copie conservée par Windows
@@ -302,28 +310,30 @@ fn backup_wallpaper(dir: &Path, log: &dyn Fn(String)) {
                             let _ = std::fs::remove_file(old);
                         }
                     }
-                    log(format!("Fond d'écran sauvegardé : {}", p.display()));
+                    log(Level::Info, format!("Fond d'écran sauvegardé : {}", p.display()));
                 }
                 Err(e) => {
-                    log(format!("Fond d'écran non copié : {e}"));
+                    log(Level::Warn, format!("Fond d'écran non copié : {e}"));
                     return;
                 }
             }
         }
         Some(p) => {
-            log(format!("Fond d'écran introuvable, non sauvegardé : {}", p.display()));
+            log(Level::Warn, format!("Fond d'écran introuvable, non sauvegardé : {}", p.display()));
             return;
         }
         None => {
             kind = "color";
-            log("Fond d'écran : couleur unie (pas d'image)".into());
+            log(Level::Info, "Fond d'écran : couleur unie (pas d'image)".into());
         }
     }
     let v = json!({ "Kind": kind, "Position": wp.as_ref().and_then(|w| w.position()), "Color": wp.as_ref().and_then(|w| w.color()) });
-    let _ = crate::util::write_atomic(&dir.join(BACKGROUND_FILE), serde_json::to_string_pretty(&v).unwrap());
+    if let Err(e) = crate::util::write_atomic(&dir.join(BACKGROUND_FILE), serde_json::to_string_pretty(&v).unwrap()) {
+        log(Level::Warn, format!("Réglages du fond d'écran non sauvegardés : {e}"));
+    }
 }
 
-fn restore_wallpaper(dir: &Path, log: &dyn Fn(String)) {
+fn restore_wallpaper(dir: &Path, log: SayFn) {
     let info: Value = read_json(&dir.join(BACKGROUND_FILE)).unwrap_or(Value::Null);
     let wp = Wallpaper::open();
     let color = info["Color"].as_u64().map(|c| c as u32);
@@ -333,12 +343,16 @@ fn restore_wallpaper(dir: &Path, log: &dyn Fn(String)) {
         if let (Some(w), Some(c)) = (&wp, color) {
             w.set_color(c);
         }
-        log(if ok { "Fond d'écran restauré : couleur unie" } else { "Fond d'écran (couleur unie) refusé par Windows" }.into());
+        if ok {
+            log(Level::Info, "Fond d'écran restauré : couleur unie".into());
+        } else {
+            log(Level::Warn, "Fond d'écran (couleur unie) refusé par Windows".into());
+        }
         return;
     }
     // La plus récente, au cas où plusieurs types cohabitent (anciennes sauvegardes)
     let Some(src) = wallpaper_files(dir).into_iter().max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok()) else {
-        log("Aucun fond d'écran dans la sauvegarde".into());
+        log(Level::Info, "Aucun fond d'écran dans la sauvegarde".into());
         return;
     };
     // Copie locale : le fond ne doit pas pointer vers le NAS
@@ -347,7 +361,7 @@ fn restore_wallpaper(dir: &Path, log: &dyn Fn(String)) {
     let dest = local.join(format!("wallpaper.{}", wallpaper_ext(&src)));
     let _ = std::fs::remove_file(&dest);
     if let Err(e) = std::fs::copy(&src, &dest) {
-        log(format!("Fond d'écran non restauré : {e}"));
+        log(Level::Warn, format!("Fond d'écran non restauré : {e}"));
         return;
     }
     stop_dynamic_background();
@@ -366,10 +380,10 @@ fn restore_wallpaper(dir: &Path, log: &dyn Fn(String)) {
         spi_set_wallpaper(&dest);
     }
     if applied() {
-        log(format!("Fond d'écran restauré : {}", dest.display()));
+        log(Level::Info, format!("Fond d'écran restauré : {}", dest.display()));
     } else {
         let why = if wallpaper_policy() { " (imposé par une stratégie de groupe)" } else { "" };
-        log(format!("Fond d'écran refusé par Windows{why} ; image disponible ici : {}", dest.display()));
+        log(Level::Warn, format!("Fond d'écran refusé par Windows{why} ; image disponible ici : {}", dest.display()));
     }
 }
 
@@ -581,7 +595,7 @@ fn wait_icons_settled(list: &[(String, i32, i32)]) -> Option<Vec<(String, i32, i
     }
 }
 
-fn restore_icons(v: &Value, log: &dyn Fn(String)) {
+fn restore_icons(v: &Value, log: SayFn) {
     let (w, h, _) = screen_size();
     let int = |x: &Value| x.as_i64().unwrap_or(0) as i32;
     let items = v["IconsWithPositions"].as_array().cloned().unwrap_or_default();
@@ -593,7 +607,7 @@ fn restore_icons(v: &Value, log: &dyn Fn(String)) {
         let mode = v["ViewMode"].as_i64().unwrap_or(1) as i32;
         let ok = view.as_ref().is_some_and(|d| d.size() == Some((mode, size as i32)) || d.set_size(mode, size as i32));
         let name = icon_size_name(size as i32);
-        log(if ok { format!("Taille des icônes restaurée : {name}") } else { format!("Taille des icônes ({name}) non restaurée") });
+        log(Level::Info, if ok { format!("Taille des icônes restaurée : {name}") } else { format!("Taille des icônes ({name}) non restaurée") });
     }
     let arrange = v["ArrangeFlags"].as_u64().map(|f| f as u32).or_else(|| view.as_ref().and_then(|d| d.flags()));
     // L'organisation automatique déplacerait les icônes au fur et à mesure
@@ -637,13 +651,13 @@ fn restore_icons(v: &Value, log: &dyn Fn(String)) {
                     send(lv, LVM_SETITEMPOSITION, idx, lparam);
                 }
             }
-            log(format!("{n} position(s) d'icône restaurée(s) sur {}", list.len()));
+            log(Level::Info, format!("{n} position(s) d'icône restaurée(s) sur {}", list.len()));
             let moved = pos.iter().flatten().count() - n;
             if moved > 0 {
-                log(format!("{moved} icône(s) absente(s) de la sauvegarde placée(s) à la fin"));
+                log(Level::Info, format!("{moved} icône(s) absente(s) de la sauvegarde placée(s) à la fin"));
             }
         }
-        _ => log("Positions des icônes non restaurées (bureau inaccessible)".into()),
+        _ => log(Level::Warn, "Positions des icônes non restaurées (bureau inaccessible)".into()),
     }
     if let (Some(d), Some(f)) = (&view, arrange) {
         d.set_arrange(f);
@@ -683,15 +697,16 @@ pub fn backup_has_wifi(root: &Path) -> bool {
 }
 
 /// Exporte les profils Wi-Fi (`netsh wlan export`). Les mots de passe ne sont lisibles qu'en administrateur.
-pub fn backup_wifi(root: &Path, log: &dyn Fn(String)) {
+pub fn backup_wifi(root: &Path, log: SayFn) {
     let tmp = crate::util::temp_dir("wifi");
     let folder = tmp.display().to_string();
     let res = crate::util::run_hidden("netsh", &["wlan", "export", "profile", &format!("folder={folder}"), "key=clear"]);
     let files = xml_files(&tmp);
     if files.is_empty() {
         match res {
-            Ok((_, out)) if out.to_lowercase().contains("wlansvc") => log("Wi-Fi : aucun réseau sans fil sur ce poste".into()),
-            _ => log("Wi-Fi : aucun profil à sauvegarder".into()),
+            Ok((_, out)) if out.to_lowercase().contains("wlansvc") => log(Level::Info, "Wi-Fi : aucun réseau sans fil sur ce poste".into()),
+            Err(e) => log(Level::Warn, format!("Wi-Fi non sauvegardé : {e}")),
+            Ok(_) => log(Level::Info, "Wi-Fi : aucun profil à sauvegarder".into()),
         }
         let _ = std::fs::remove_dir_all(&tmp);
         return;
@@ -710,16 +725,22 @@ pub fn backup_wifi(root: &Path, log: &dyn Fn(String)) {
     }
     // Les fichiers temporaires contiennent les mots de passe : on ne les laisse pas traîner
     let _ = std::fs::remove_dir_all(&tmp);
-    log(format!("{saved} profil(s) Wi-Fi sauvegardé(s)"));
+    log(Level::Info, format!("{saved} profil(s) Wi-Fi sauvegardé(s)"));
+    if saved < files.len() {
+        log(Level::Warn, format!("Wi-Fi : {} profil(s) non copié(s) dans la sauvegarde", files.len() - saved));
+    }
     if protected > 0 {
-        log(format!(
-            "Wi-Fi : mot de passe de {protected} réseau(x) non exportable sans droits administrateur (relancer WinBackup en administrateur pour l'inclure)"
-        ));
+        log(
+            Level::Warn,
+            format!(
+                "Wi-Fi : mot de passe de {protected} réseau(x) non exportable sans droits administrateur (relancer WinBackup en administrateur pour l'inclure)"
+            ),
+        );
     }
 }
 
 /// Réimporte les profils Wi-Fi pour l'utilisateur courant. Retourne les réseaux non importés.
-pub fn restore_wifi(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
+pub fn restore_wifi(root: &Path, log: SayFn) -> Vec<String> {
     let files = xml_files(&root.join(WIFI_DIR));
     if files.is_empty() {
         return vec![];
@@ -739,10 +760,10 @@ pub fn restore_wifi(root: &Path, log: &dyn Fn(String)) -> Vec<String> {
     }
     let _ = std::fs::remove_dir_all(&tmp);
     if ok > 0 {
-        log(format!("{ok} profil(s) Wi-Fi restauré(s)"));
+        log(Level::Info, format!("{ok} profil(s) Wi-Fi restauré(s)"));
     }
     if !failed.is_empty() {
-        log(format!("Wi-Fi non restauré(s) (pas de carte Wi-Fi ?) : {}", failed.join(", ")));
+        log(Level::Info, format!("Wi-Fi non restauré(s) (pas de carte Wi-Fi ?) : {}", failed.join(", ")));
     }
     failed
 }
@@ -800,7 +821,7 @@ fn is_start_file(n: &str) -> bool {
     n.starts_with("start") && n.ends_with(".bin")
 }
 
-pub fn backup_taskbar(root: &Path, log: &dyn Fn(String)) {
+pub fn backup_taskbar(root: &Path, log: SayFn) {
     let dir = root.join(TASKBAR_DIR);
     let n = copy_files(&pinned_dir(), &dir.join("TaskBar"), |n| n.ends_with(".lnk"));
     // reg export écrit en local puis on copie (évite les soucis d'écriture directe sur le NAS)
@@ -810,11 +831,17 @@ pub fn backup_taskbar(root: &Path, log: &dyn Fn(String)) {
         && std::fs::copy(&reg, dir.join("Taskband.reg")).is_ok();
     let _ = std::fs::remove_dir_all(&tmp);
     let start = copy_files(&start_menu_dir(), &dir.join("Start"), is_start_file);
-    log(format!(
-        "Barre des tâches : {n} raccourci(s) épinglé(s){}{}",
-        if reg_ok { "" } else { " (ordre non sauvegardé)" },
-        if start > 0 { ", menu Démarrer sauvegardé" } else { "" }
-    ));
+    if !reg_ok {
+        log(Level::Warn, "Barre des tâches : ordre des épinglés non sauvegardé".into());
+    }
+    log(
+        Level::Info,
+        format!(
+            "Barre des tâches : {n} raccourci(s) épinglé(s){}{}",
+            if reg_ok { "" } else { " (ordre non sauvegardé)" },
+            if start > 0 { ", menu Démarrer sauvegardé" } else { "" }
+        ),
+    );
 }
 
 /// Programmes qui exécutent ce qu'on leur passe en argument (scripts, commandes) : épinglés seulement sans argument.
@@ -869,7 +896,7 @@ fn pinned_is_safe(target: &str, args: &str, restored: &[PathBuf]) -> Result<(), 
 }
 
 /// Copie les raccourcis épinglés de la sauvegarde qui passent le contrôle. Retourne (copiés, refusés).
-fn restore_pinned(src: &Path, dst: &Path, restored: &[PathBuf], log: &dyn Fn(String)) -> (usize, Vec<String>) {
+fn restore_pinned(src: &Path, dst: &Path, restored: &[PathBuf], log: SayFn) -> (usize, Vec<String>) {
     let Ok(rd) = std::fs::read_dir(src) else { return (0, vec![]) };
     let _ = std::fs::create_dir_all(dst);
     let (mut n, mut refused) = (0, Vec::new());
@@ -886,7 +913,7 @@ fn restore_pinned(src: &Path, dst: &Path, restored: &[PathBuf], log: &dyn Fn(Str
             Ok(()) if std::fs::copy(&local, dst.join(&name)).is_ok() => n += 1,
             Ok(()) => {}
             Err(why) => {
-                log(format!("Épinglé « {name} » non restauré : {why}"));
+                log(Level::Info, format!("Épinglé « {name} » non restauré : {why}"));
                 refused.push(name);
             }
         }
@@ -896,14 +923,32 @@ fn restore_pinned(src: &Path, dst: &Path, restored: &[PathBuf], log: &dyn Fn(Str
     (n, refused)
 }
 
+/// Épinglés, ordre et menu Démarrer de ce poste, copiés de côté avant d'être remplacés
+/// (`%LOCALAPPDATA%\WinBackup\Epingles_avant_restauration`). Une copie déjà faite n'est pas écrasée : elle seule contient
+/// l'état d'origine.
+fn keep_current_taskbar(log: SayFn) {
+    let dir = crate::paths::local_app_data().join("WinBackup").join("Epingles_avant_restauration");
+    if dir.exists() {
+        return;
+    }
+    let n = copy_files(&pinned_dir(), &dir.join("TaskBar"), |n| n.ends_with(".lnk")) + copy_files(&start_menu_dir(), &dir.join("Start"), is_start_file);
+    let _ = std::fs::create_dir_all(&dir);
+    let reg = dir.join("Taskband.reg").display().to_string();
+    let reg_ok = matches!(crate::util::run_hidden("reg", &["export", TASKBAND_KEY, &reg, "/y"]), Ok((true, _)));
+    if n > 0 || reg_ok {
+        log(Level::Info, format!("Barre des tâches et menu Démarrer de ce poste gardés dans {}", dir.display()));
+    }
+}
+
 /// Remet les épinglés puis redémarre l'explorateur pour qu'il les prenne en compte. `restored` : dossiers écrits par
 /// la restauration. Retourne les raccourcis refusés.
-pub fn restore_taskbar(root: &Path, restored: &[PathBuf], log: &dyn Fn(String)) -> Vec<String> {
+pub fn restore_taskbar(root: &Path, restored: &[PathBuf], log: SayFn) -> Vec<String> {
     let dir = root.join(TASKBAR_DIR);
     if !dir.is_dir() {
         return vec![];
     }
     let _com = ComInit::new();
+    keep_current_taskbar(log);
     let (n, refused) = restore_pinned(&dir.join("TaskBar"), &pinned_dir(), restored, log);
     let reg = dir.join("Taskband.reg");
     let mut reg_ok = false;
@@ -913,7 +958,7 @@ pub fn restore_taskbar(root: &Path, restored: &[PathBuf], log: &dyn Fn(String)) 
         // Contrôlé sur la copie locale, celle qui est importée
         let copied = std::fs::copy(&reg, &local).is_ok();
         if copied && !std::fs::read(&local).is_ok_and(|b| taskband_reg_is_safe(&b)) {
-            log("Barre des tâches : Taskband.reg de la sauvegarde modifie d'autres clés du registre, non importé".into());
+            log(Level::Warn, "Barre des tâches : Taskband.reg de la sauvegarde modifie d'autres clés du registre, non importé".into());
         } else {
             reg_ok = copied && matches!(crate::util::run_hidden("reg", &["import", &local.display().to_string()]), Ok((true, _)));
         }
@@ -922,7 +967,7 @@ pub fn restore_taskbar(root: &Path, restored: &[PathBuf], log: &dyn Fn(String)) 
     // Menu Démarrer : seulement si ce poste a la même version (dossier présent)
     let start = if start_menu_dir().is_dir() { copy_files(&dir.join("Start"), &start_menu_dir(), is_start_file) } else { 0 };
     if n == 0 && !reg_ok && start == 0 {
-        log("Barre des tâches : rien à restaurer".into());
+        log(Level::Info, "Barre des tâches : rien à restaurer".into());
         return refused;
     }
     // Relancé par Windows lui-même, avec les droits de l'utilisateur
@@ -940,11 +985,14 @@ pub fn restore_taskbar(root: &Path, restored: &[PathBuf], log: &dyn Fn(String)) 
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    log(format!(
-        "Barre des tâches : {n} raccourci(s) épinglé(s) restauré(s){}{}",
-        if restart { ", explorateur redémarré" } else { " (prise en compte à la prochaine ouverture de session)" },
-        if start > 0 { ", menu Démarrer restauré" } else { "" }
-    ));
+    log(
+        Level::Info,
+        format!(
+            "Barre des tâches : {n} raccourci(s) épinglé(s) restauré(s){}{}",
+            if restart { ", explorateur redémarré" } else { " (prise en compte à la prochaine ouverture de session)" },
+            if start > 0 { ", menu Démarrer restauré" } else { "" }
+        ),
+    );
     refused
 }
 

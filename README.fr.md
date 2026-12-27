@@ -21,7 +21,7 @@
 
 <p align="center">
   <a href="https://github.com/aubierr/Winbackup-Rust/releases/latest"><strong>⬇ Télécharger WinBackup</strong></a>
-  · un seul fichier <code>.exe</code> d'environ 5 Mo, rien à installer
+  · un seul fichier <code>.exe</code> d'environ 6 Mo, rien à installer
 </p>
 
 ---
@@ -38,8 +38,9 @@
    cliquer sur **Restaurer**.
 3. **Lire le rapport** : il liste ce qui reste à faire à la main.
 
-La sauvegarde va dans `C:\Sauv_WinBackup\<poste>`, ou sur le partage réseau réglé dans **Réglages**. Tout est coché par
-défaut, sauf le Wi-Fi et les lecteurs réseau.
+La sauvegarde va dans `C:\Sauv_WinBackup\<poste>`, ou sur le partage réseau réglé dans **Réglages**. Tout ce qui
+est présent sur le poste est coché par défaut, sauf Edge ; une confirmation est demandée avant d'enregistrer les mots de
+passe Wi-Fi, qui sont en clair.
 
 Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'aux imprimantes IP.
 
@@ -66,13 +67,13 @@ Le détail est dans les [notes de version](https://github.com/aubierr/Winbackup-
 | Élément | Sur le nouveau poste |
 |---|---|
 | **Dossiers** (Bureau, Documents, Images…, dossiers publics et ajoutés) | Remis à leur place, même redirigés vers OneDrive ou si le nom d'utilisateur a changé |
-| **Chrome, Edge, Brave, Vivaldi, Opera** | Favoris, historique, extensions, onglets, réglages |
+| **Chrome, Edge, Brave, Vivaldi, Opera** (et Opera GX, versions Beta, Dev, Canary) | Favoris, historique, extensions, onglets, réglages |
 | **Firefox, Thunderbird** | Profils complets, mots de passe compris |
 | **Outlook** | Signatures et réglages (les `.pst` sont dans Documents) |
 | **Bureau** | Fond d'écran, position des icônes, résolution |
 | **Épinglés** | Barre des tâches et menu Démarrer de Windows 11 |
 | **Imprimantes** | Partagées reconnectées, IP recréées avec leur pilote, imprimante par défaut |
-| **Wi-Fi, lecteurs réseau** *(à cocher)* | Réseaux et mots de passe, lettres de lecteurs |
+| **Wi-Fi, lecteurs réseau** | Réseaux et mots de passe, lettres de lecteurs |
 | **Programmes** | Liste pour mémoire : rien n'est installé ; les versions sont comparées, avec un lien de mise à jour |
 
 **Non repris** : mots de passe et cookies de Chrome, Edge, Brave, Vivaldi et Opera (chiffrés avec le compte Windows de
@@ -81,9 +82,13 @@ synchronisation.
 
 ## Garanties
 
-- **Rien n'est supprimé à la restauration** : un fichier modifié sur le nouveau poste est conservé, les fichiers de
-  configuration remplacés sont gardés à côté (`.avant_winbackup`).
-- **Chaque copie est vérifiée** ; une copie interrompue ne laisse jamais de fichier à moitié écrit.
+- **Rien n'est supprimé à la restauration** : dans les dossiers, un fichier plus récent sur le nouveau poste est
+  conservé, un fichier différent plus ancien est gardé à côté (`.avant_winbackup`), comme les fichiers de configuration
+  remplacés. Les profils de navigateurs, eux, remplacent ceux du nouveau poste (ses favoris sont gardés à côté).
+- **Chaque copie est vérifiée** : présence, taille et date de chaque fichier. Le contenu n'est relu que si l'option est
+  activée dans **Réglages**. Une copie interrompue ne laisse jamais de fichier à moitié écrit sous son vrai nom.
+- **Rien n'est passé sous silence** : le rapport compte les fichiers exclus (système, `.tmp`, `.cache`) et nomme les
+  liens et jonctions non suivis. Les fichiers cachés par l'utilisateur sont sauvegardés.
 - **Sauvegarde incrémentale** : seuls les fichiers modifiés sont recopiés, un remplacement étalé sur plusieurs jours
   reste dans un seul dossier.
 - **Erreurs de manipulation bloquées** : sauvegarde lancée sur le nouveau poste, sauvegarde dans le dossier d'un autre
@@ -100,6 +105,7 @@ sauvegardes de confiance.
 |---|---|
 | `--onglet restauration` / `--onglet reglages` | Ouvre directement cet onglet (pratique en raccourci sur le nouveau poste) |
 | `--sauvegarder [destination]` | Sauvegarde dans une console, sans interface graphique, avec les choix par défaut |
+| `--sans-question` | Avec `--sauvegarder` : aucune question (tâche planifiée). Une destination à confirmer est refusée, le Wi-Fi n'est pas inclus |
 | `--journal-detaille` | Écrit `winbackup_detail_….log` à côté de l'exe (et du rapport) ; combinable avec `--sauvegarder` |
 
 Les réglages sont dans `winbackup.json`, **à côté de l'exe** : ils voyagent avec la clé USB.

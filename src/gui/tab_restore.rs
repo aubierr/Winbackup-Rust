@@ -72,7 +72,7 @@ impl App {
                     if !warn
                         && ui.small_button("Renommer…").on_hover_text("Le poste ou l'utilisateur a changé de nom (ex. POSTE3/p3 devient POSTE5/p5)").clicked()
                     {
-                        self.open_rename();
+                        self.open_rename(ctx);
                     }
                 });
             }

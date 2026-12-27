@@ -17,6 +17,8 @@ pub struct Settings {
     pub verify_after_copy: bool,
     /// Vérification approfondie : relit le contenu des fichiers (plus lent, surtout sur le réseau)
     pub verify_content: bool,
+    /// Force l'écriture de chaque fichier sur le disque (protège d'une coupure ou d'une clé retirée juste après la fin)
+    pub flush_to_disk: bool,
     /// Partage réseau préféré (`\\nas\partage`) ; vide = aucun, sauvegarde sur le disque local
     pub default_network_path: String,
     pub default_local_path: String,
@@ -35,6 +37,7 @@ impl Default for Settings {
             retry_delay_seconds: 1,
             verify_after_copy: true,
             verify_content: false,
+            flush_to_disk: false,
             // Aucun NAS supposé : sur un autre réseau, une adresse fixe pourrait désigner un appareil inconnu
             default_network_path: String::new(),
             default_local_path: format!(r"C:\{BACKUP_FOLDER}"),
@@ -57,7 +60,7 @@ impl Settings {
     fn load_from(path: &std::path::Path) -> (Self, Option<String>) {
         let Ok(text) = std::fs::read_to_string(path) else { return (Settings::default(), None) };
         match crate::util::parse_json(&text) {
-            Ok(s) => (s, None),
+            Ok(s) => (Settings::bounded(s), None),
             Err(e) => {
                 let bad = path.with_extension("json.invalide");
                 let kept = std::fs::copy(path, &bad).is_ok();
@@ -69,6 +72,16 @@ impl Settings {
                 (Settings::default(), Some(msg))
             }
         }
+    }
+
+    /// Valeurs saisies à la main dans le fichier ramenées à des limites raisonnables (au-delà de 16 threads, la copie de
+    /// petits fichiers ralentit ; des milliers feraient échouer l'opération).
+    fn bounded(mut self) -> Self {
+        self.copy_threads = self.copy_threads.min(64);
+        self.parallel_sources = self.parallel_sources.min(16);
+        self.max_retry_attempts = self.max_retry_attempts.min(10);
+        self.retry_delay_seconds = self.retry_delay_seconds.min(60);
+        self
     }
 
     /// Erreur renvoyée (exe dans un dossier protégé, clé USB en lecture seule…) plutôt qu'ignorée.
@@ -148,6 +161,9 @@ mod tests {
         assert_eq!((s.copy_threads, s.verify_after_copy, warn), (8, true, None), "champs absents = valeurs par défaut");
         std::fs::write(&p, "{ \"RetryDelaySeconds\": 7 }").unwrap();
         assert_eq!(Settings::load_from(&p).0.retry_delay_seconds, 7);
+        std::fs::write(&p, "{ \"CopyThreads\": 1000000, \"ParallelSources\": 5000, \"MaxRetryAttempts\": 99999, \"RetryDelaySeconds\": 86400 }").unwrap();
+        let s = Settings::load_from(&p).0;
+        assert_eq!((s.copy_threads, s.parallel_sources, s.max_retry_attempts, s.retry_delay_seconds), (64, 16, 10, 60));
         let json = serde_json::to_string(&Settings::default()).unwrap();
         assert!(json.contains("\"RetryDelaySeconds\"") && !json.contains("RetryBase"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -7,7 +7,7 @@
 use crate::config::{default_backup_root, Settings};
 use crate::copy::Shared;
 use crate::ops::{self, BackupRequest, Options};
-use crate::util::{format_size, machine_id, machine_name, user_name, Level};
+use crate::util::{format_size, machine_name, user_name, Level};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -15,6 +15,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const BACKUP_FLAG: &str = "--sauvegarder";
+/// Aucune question ni pause (tâche planifiée, script) : toute situation à confirmer fait refuser la sauvegarde (code 3), et
+/// les mots de passe Wi-Fi, enregistrés en clair, ne sont pas inclus.
+pub const QUIET_FLAG: &str = "--sans-question";
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn quiet_requested(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|a| a.eq_ignore_ascii_case(QUIET_FLAG))
+}
 
 /// `Some(destination)` si `--sauvegarder` est demandé (destination vide = celle par défaut).
 pub fn backup_requested(args: impl Iterator<Item = String>) -> Option<Option<PathBuf>> {
@@ -43,6 +51,10 @@ fn say(text: &str) {
 
 /// Question oui / non ; une console fermée vaut « non ».
 fn ask(question: &str) -> bool {
+    if QUIET.load(Relaxed) {
+        say(&format!("{question} non ({QUIET_FLAG})"));
+        return false;
+    }
     loop {
         print!("{question} (o/n) : ");
         let _ = std::io::stdout().flush();
@@ -74,8 +86,14 @@ unsafe extern "system" fn on_ctrl(_kind: u32) -> windows_sys::Win32::Foundation:
 
 /// Fenêtre console propre à WinBackup (l'exe est une application fenêtrée : il n'en a pas au départ).
 fn open_console() {
-    use windows_sys::Win32::System::Console::{AllocConsole, SetConsoleCtrlHandler, SetConsoleTitleW};
+    use windows_sys::Win32::System::Console::{AllocConsole, AttachConsole, SetConsoleCtrlHandler, SetConsoleTitleW, ATTACH_PARENT_PROCESS};
     unsafe {
+        if QUIET.load(Relaxed) {
+            // Console de l'appelant, s'il en a une ; pas de fenêtre ouverte par une tâche planifiée
+            AttachConsole(ATTACH_PARENT_PROCESS);
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+            return;
+        }
         AllocConsole();
         let title = crate::util::wide(std::ffi::OsStr::new(&format!("WinBackup {} — sauvegarde", env!("CARGO_PKG_VERSION"))));
         SetConsoleTitleW(title.as_ptr());
@@ -83,11 +101,14 @@ fn open_console() {
     }
 }
 
-/// Sauvegarde en mode console ; renvoie le code de sortie (0 = complète).
-pub fn run_backup(dest: Option<PathBuf>) -> i32 {
+/// Sauvegarde en mode console ; renvoie le code de sortie (0 = complète). `quiet` : voir `QUIET_FLAG`.
+pub fn run_backup(dest: Option<PathBuf>, quiet: bool) -> i32 {
+    QUIET.store(quiet, Relaxed);
     open_console();
     let code = backup(dest);
-    pause();
+    if !quiet {
+        pause();
+    }
     code
 }
 
@@ -136,8 +157,7 @@ fn backup(dest: Option<PathBuf>) -> i32 {
     let has_files = std::fs::read_dir(&dest).is_ok_and(|mut d| d.next().is_some());
     match crate::meta::read(&dest) {
         Some(Ok(b)) => {
-            let my_id = machine_id();
-            let other_install = !b.machine_id.is_empty() && !my_id.is_empty() && b.machine_id != my_id;
+            let other_install = b.other_install();
             let other_name = !b.machine.eq_ignore_ascii_case(&machine_name()) || !b.user.eq_ignore_ascii_case(&user_name());
             let date = b.date.replace('T', " ");
             let date = date.get(..16).unwrap_or(&date);
@@ -162,7 +182,18 @@ fn backup(dest: Option<PathBuf>) -> i32 {
                 say(&format!("Votre sauvegarde du {date} sera mise à jour (seuls les fichiers modifiés sont recopiés)."));
             }
         }
-        Some(Err(_)) | None if has_files => {
+        Some(Err(e)) => {
+            say(&format!(
+                "[!] Ce dossier contient déjà une sauvegarde, mais {e}. Continuer en écrirait une nouvelle : les dossiers\n    \
+                 de l'ancienne ne seraient plus proposés à la restauration (l'ancien fichier serait gardé à côté)."
+            ));
+            if !ask("Sauvegarder quand même dans ce dossier ?") {
+                say("Sauvegarde annulée.");
+                return 3;
+            }
+            other_install_ok = true;
+        }
+        None if has_files => {
             say("[!] Ce dossier contient déjà des fichiers qui ne sont pas une sauvegarde WinBackup : un fichier ou dossier de\n    \
                  même nom (Documents, Desktop…) serait complété ou remplacé.");
             if !ask("Sauvegarder quand même dans ce dossier ?") {
@@ -180,7 +211,8 @@ fn backup(dest: Option<PathBuf>) -> i32 {
         for (_, name, url) in &passwords {
             say(&format!("    {name:10} {url}"));
         }
-        if !ask("Continuer la sauvegarde ?") {
+        // Rien n'est perdu à continuer : simple rappel en mode sans question
+        if !QUIET.load(Relaxed) && !ask("Continuer la sauvegarde ?") {
             say("Sauvegarde annulée : exportez d'abord les mots de passe des navigateurs.");
             return 3;
         }
@@ -253,5 +285,7 @@ mod tests {
         assert_eq!(r(&["--sauvegarder"]), Some(None));
         assert_eq!(r(&["--Sauvegarder", r"E:\Sauv"]), Some(Some(PathBuf::from(r"E:\Sauv"))));
         assert_eq!(r(&["--sauvegarder", "--onglet", "sauvegarde"]), Some(None));
+        assert_eq!(r(&["--sauvegarder", "--sans-question"]), Some(None));
+        assert!(quiet_requested(["--sauvegarder", "--Sans-Question"].iter().map(|s| s.to_string())) && !quiet_requested(std::iter::empty()));
     }
 }
