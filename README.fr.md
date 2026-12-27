@@ -50,6 +50,10 @@ Windows 10 ou 11 64 bits. Les droits administrateur ne servent qu'aux imprimante
 
 ## Nouveautés de la 4.x
 
+- **4.5** — **Fiabilité** : une sauvegarde existante ne perd plus de fichiers si un dossier a changé d'emplacement ou si
+  une copie échoue ; à la restauration, un fichier différent est gardé à côté ; le rapport signale tout ce qui n'a pas
+  été copié ou vérifié. Opera GX, versions Beta des navigateurs, plusieurs comptes OneDrive, option `--sans-question`.
+  La sauvegarde de nombreux petits fichiers est plus lente, en échange de ces garanties.
 - **4.4** — **Journal détaillé** pour comprendre un problème de copie : chaque fichier, exclusion et erreur (avec son
   code Windows). En 4.4.1 : une ligne par fichier copié, bilan propre à la vérification, boutons − et + dans les
   Réglages. En 4.4.2 : bibliothèques mises à jour. En 4.4.3 : dossier illisible signalé au lieu d'être ignoré, reprise
