@@ -1028,6 +1028,9 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
             run.warn(format!("Favoris de {} : certains n'existent que chiffrés pour ce poste ; les exporter en HTML (gestionnaire de favoris) ou synchroniser le compte avant de changer de poste", p.display));
         }
         let ini = p.path.parent().filter(|_| p.is_mozilla()).and_then(|d| std::fs::read_to_string(d.join("profiles.ini")).ok()).unwrap_or_default();
+        if p.name == "Firefox" && profiles::store_firefox().is_some_and(|s| s != p.path) {
+            run.warn("Firefox du Microsoft Store : aussi présent sur ce poste, son profil n'est pas sauvegardé (seul celui de Firefox classique l'est)".into());
+        }
         for path in profiles::profiles_elsewhere(&ini) {
             run.warn(format!("{} : profil rangé ailleurs, non sauvegardé ; ajouter ce dossier à la sauvegarde : {path}", p.display));
         }
@@ -1050,6 +1053,7 @@ fn backup_inner(req: &BackupRequest, settings: &Settings, shared: &Arc<Shared>, 
     let moved = |i: usize| mappings.get(i).is_some_and(|m| m.keep_removed);
     for (i, t) in tasks.iter_mut().enumerate() {
         t.replace_type = mirror && !nested(&t.dst) && !moved(i);
+        t.flush = settings.flush_to_disk;
     }
     // Pas de sauvegarde reconnue, mais des fichiers déjà là où l'on va écrire : ce ne sont pas ceux de ce poste
     if no_previous && targets.iter().any(|d| std::fs::read_dir(long_path(d)).is_ok_and(|mut r| r.next().is_some())) {
@@ -1342,7 +1346,7 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
         }
         // Un fichier modifié sur ce poste depuis la sauvegarde est conservé
         let filter = Arc::new(Filter::clone(&filter_for(m)).with_hidden());
-        tasks.push(Task { keep_newer: true, keep_aside: true, ..Task::new(m.name.clone(), src, dst, filter) });
+        tasks.push(Task { keep_newer: true, keep_aside: true, flush: settings.flush_to_disk, ..Task::new(m.name.clone(), src, dst, filter) });
     }
     let mut foreign_key: Vec<&Profile> = Vec::new();
     for p in &restore_profiles {
@@ -1372,7 +1376,7 @@ fn restore_inner(req: &RestoreRequest, settings: &Settings, shared: &Arc<Shared>
         // Outlook : archives et signatures de ce poste gardées à côté. Navigateurs : des milliers de fichiers internes,
         // remplacés sans copie
         let keep_aside = matches!(p.name, "Outlook" | "OutlookSignatures");
-        let task = Task { keep_aside, ..Task::new(format!("Profil {}", p.display), saved, p.path.clone(), Arc::new(filter)) };
+        let task = Task { keep_aside, flush: settings.flush_to_disk, ..Task::new(format!("Profil {}", p.display), saved, p.path.clone(), Arc::new(filter)) };
         // Journaux SQLite de ce poste qui ne correspondront plus aux bases restaurées : mis de côté (sinon rejoués
         // sur la base restaurée, ils la corrompraient)
         for j in copy::stale_journals(&task.src, &task.dst, &task.filter) {

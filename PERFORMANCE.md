@@ -24,6 +24,8 @@ Même machine, mêmes données, `C:` vers `D:`. « Après » : une mesure par li
 - **Fichier temporaire pour chaque copie (WB-020)** : un arrêt brutal ne laisse plus de fichier incomplet sous son vrai nom. C'est le renommage final qui coûte, donc surtout avec beaucoup de petits fichiers.
 - **Lecture de la taille et de la date réelles (WB-002)** : chaque fichier jugé « à jour » est ouvert une fois à la copie et une fois à la vérification. En SMB, ce coût n'est pas mesuré et peut être nettement plus élevé.
 
+**Option « Forcer l'écriture sur le disque »** (désactivée par défaut) : sur un autre jeu de 100 000 petits fichiers, première sauvegarde en 8 min 14 s (1 mesure) contre 29,2 à 48,2 s sans elle (4 mesures). Le coût n'apparaît que sur la durée : un essai sur 5 000 fichiers ne montrait qu'un doublement. Ce jeu, placé dans un autre dossier, est plus lent que celui du tableau : ne pas comparer les deux. La version précédente du code y donne le même temps (29,8 et 30,0 s, mesures alternées).
+
 Alternatives essayées pour le renommage, hors WinBackup, 20 000 petits fichiers, 16 threads, un seul passage :
 
 | Méthode | Vers `D:` | Vers `C:` |

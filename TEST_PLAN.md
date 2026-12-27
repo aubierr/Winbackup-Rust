@@ -55,7 +55,7 @@ Lancés depuis une application empaquetée, pointer `TEMP` et `TMP` hors d'AppDa
 | 1 | Restauration depuis une sauvegarde interrompue | WB-020 |
 | 1 | Comparaison par empreinte de la source et du résultat sur une arborescence aléatoire | Intégrité |
 | 1 | Échec simulé d'un export présent au rapport | CL-01 |
-| 2 | Dossier sensible à la casse avec `A.txt` et `a.txt` | RQ-06 |
+| 2 | Vrai dossier sensible à la casse avec `A.txt` et `a.txt` (exige WSL) | RQ-06 |
 | 2 | Deux comptes OneDrive simulés | CL-02 |
 | 3 | `backup.json` aléatoirement altéré : aucun plantage | WB-006 |
 | 3 | Mesure de couverture (`cargo llvm-cov`) et `cargo audit` en CI | Qualité |
@@ -94,7 +94,8 @@ Sur une machine de test, avec des profils créés pour l'occasion. Pour chacune 
 | Application | À contrôler après restauration |
 |---|---|
 | Chrome, Edge, Brave, Opera, Vivaldi | Favoris, historique, extensions, démarrage sans erreur de profil |
-| Firefox (classique et Microsoft Store) | Favoris, mots de passe, profil par défaut |
+| Opera GX, Chrome, Edge et Brave Beta ou Canary | Dossier trouvé, version reconnue, profil restauré |
+| Firefox (classique et Microsoft Store, et de l'un vers l'autre) | Favoris, mots de passe, profil par défaut |
 | Thunderbird | Comptes, messages locaux, profil personnalisé |
 | Outlook classique | Signatures, PST ouvrable |
 | Nouvel Outlook | Absence de prise en charge annoncée |

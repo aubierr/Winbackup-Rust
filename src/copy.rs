@@ -9,8 +9,8 @@
 
 use crate::storage::Plan;
 use crate::util::{file_name, long_path, overlaps, wide};
-use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::collections::{hash_map::Entry, HashMap, VecDeque};
+use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -294,6 +294,43 @@ pub enum Dirs {
     Replace,
 }
 
+/// Nom en majuscules, caractère par caractère comme Windows (« ß » reste « ß »).
+fn fold_case(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// Nom déjà vu dans le dossier (`seen`) et identique à `name` pour Windows. `A.txt` et `a.txt` peuvent être côte à côte
+/// (dossier de WSL, NAS Linux), mais la destination n'a qu'une place pour les deux : le second écraserait le premier.
+fn twin(seen: &mut HashMap<String, OsString>, name: &OsStr) -> Option<String> {
+    match seen.entry(fold_case(&name.to_string_lossy())) {
+        Entry::Occupied(e) => same_name(e.get(), name).then(|| e.get().to_string_lossy().into_owned()),
+        Entry::Vacant(e) => {
+            e.insert(name.to_os_string());
+            None
+        }
+    }
+}
+
+fn case_clash(path: &Path, first: &str) -> String {
+    format!("{} non copié : « {first} », dans le même dossier, ne diffère que par les majuscules ; en renommer un", path.display())
+}
+
+/// Même nom pour Windows ? Sa propre table fait foi : dans le doute, un fichier est copié plutôt qu'écarté.
+fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_wide().collect(), b.encode_wide().collect());
+    let r = unsafe { windows_sys::Win32::Globalization::CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) };
+    r == windows_sys::Win32::Globalization::CSTR_EQUAL
+}
+
 fn create_dir(d: &Path, dirs: Dirs) -> std::io::Result<()> {
     let lp = long_path(d);
     let res = std::fs::create_dir_all(&lp);
@@ -375,6 +412,8 @@ pub fn walk(
         if tr {
             crate::trace!("PARCOURS {}", sdir.display());
         }
+        // Noms déjà vus dans ce dossier, sans distinction de casse
+        let mut seen: HashMap<String, OsString> = HashMap::new();
         for entry in rd {
             // Une entrée illisible n'est pas ignorée en silence : elle manquerait à la sauvegarde sans trace
             let entry = match entry {
@@ -407,6 +446,10 @@ pub fn walk(
                     if tr {
                         crate::trace!("COPIÉ À PART (dossier sauvegardé séparément) {}", sub_s.display());
                     }
+                    continue;
+                }
+                if let Some(first) = twin(&mut seen, &name) {
+                    on_err(case_clash(&sdir.join(&name), &first));
                     continue;
                 }
                 let sub_d = ddir.as_ref().map(|d| d.join(&name));
@@ -443,6 +486,10 @@ pub fn walk(
                         crate::trace!("IGNORÉ (en ligne uniquement) {} [{}]", sdir.join(&name).display(), crate::trace::attrs(attrs));
                     }
                     out.online_only += 1;
+                    continue;
+                }
+                if let Some(first) = twin(&mut seen, &name) {
+                    on_err(case_clash(&sdir.join(&name), &first));
                     continue;
                 }
                 out.encrypted += u64::from(attrs & FILE_ATTRIBUTE_ENCRYPTED != 0);
@@ -685,8 +732,7 @@ fn remove_forced(p: &Path) {
 /// entre-temps, `CopyFileExW` refuse de l'écraser et la copie passe par le fichier temporaire.
 /// Renvoie, si le journal détaillé est actif, la façon dont le fichier a été copié : elle complète la ligne
 /// « COPIÉ » au lieu d'occuper une ligne à elle seule. Un échec, lui, est journalisé ici avec ses détails.
-/// `aside` : la version remplacée est gardée à côté (`nom.avant_winbackup`).
-fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, aside: bool, shared: &Shared) -> std::io::Result<String> {
+fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, end: Finish, shared: &Shared) -> std::io::Result<String> {
     // Reste d'une copie interrompue : écrasé par `CopyFileExW`, ou débloqué plus bas s'il est en lecture seule
     let target = if replacing { temp_name(dst) } else { dst.to_path_buf() };
     let s = wide(long_path(src).as_os_str());
@@ -704,7 +750,7 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, aside: bool, sh
                 shared.done_bytes.fetch_add((size as i64 - ctx.last) as u64, Relaxed);
             }
             if replacing {
-                if let Err(e) = replace_file(&target, dst, aside) {
+                if let Err(e) = replace_file(&target, dst, end) {
                     crate::trace!("  remplacement de la destination par le fichier temporaire échoué : {}", crate::trace::err(&e));
                     remove_forced(&target);
                     shared.done_bytes.fetch_sub(size, Relaxed);
@@ -737,12 +783,12 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, aside: bool, sh
         // 80 = la destination existe finalement : remplacée sans risque, via le fichier temporaire
         if !replacing && err.raw_os_error() == Some(80) {
             crate::trace!("  destination apparue entre-temps : nouvelle copie via fichier temporaire");
-            return copy_file(src, dst, size, true, aside, shared);
+            return copy_file(src, dst, size, true, end, shared);
         }
         // 32/33 = fichier ouvert par une autre application : lecture en partage complet
         if matches!(err.raw_os_error(), Some(32) | Some(33)) {
             crate::trace!("  fichier verrouillé : lecture en partage complet");
-            return copy_shared(src, dst, aside, shared).map(|()| "lecture en partage complet".to_string()).map_err(|e2| {
+            return copy_shared(src, dst, end, shared).map(|()| "lecture en partage complet".to_string()).map_err(|e2| {
                 crate::trace!("  lecture en partage complet échouée : {}", crate::trace::err(&e2));
                 err
             });
@@ -761,10 +807,10 @@ fn copy_file(src: &Path, dst: &Path, size: u64, replacing: bool, aside: bool, sh
 /// Copie de secours pour un fichier ouvert par une autre application (cookies d'un navigateur ouvert…) :
 /// lecture avec partage lecture/écriture/suppression, ce que `CopyFileExW` n'autorise pas.
 /// Écrite dans un fichier temporaire puis renommée : une copie interrompue n'abîme pas la version précédente.
-fn copy_shared(src: &Path, dst: &Path, aside: bool, shared: &Shared) -> std::io::Result<()> {
+fn copy_shared(src: &Path, dst: &Path, end: Finish, shared: &Shared) -> std::io::Result<()> {
     let tmp = temp_name(dst);
     let mut written = 0u64;
-    let res = copy_shared_to(src, &tmp, shared, &mut written).and_then(|()| replace_file(&tmp, dst, aside));
+    let res = copy_shared_to(src, &tmp, shared, &mut written).and_then(|()| replace_file(&tmp, dst, end));
     if res.is_err() {
         shared.done_bytes.fetch_sub(written, Relaxed);
         let _ = std::fs::remove_file(long_path(&tmp));
@@ -802,10 +848,37 @@ fn copy_shared_to(src: &Path, tmp: &Path, shared: &Shared, written: &mut u64) ->
     Ok(())
 }
 
+/// Fin d'une copie, quand le fichier temporaire prend son nom définitif.
+#[derive(Clone, Copy, Default)]
+struct Finish {
+    /// La version remplacée est gardée à côté (`nom.avant_winbackup`)
+    aside: bool,
+    /// Voir `Task::flush`
+    flush: bool,
+}
+
+fn flush_file(p: &Path) -> std::io::Result<()> {
+    let sync = || std::fs::OpenOptions::new().write(true).open(long_path(p))?.sync_all();
+    match std::fs::metadata(long_path(p)) {
+        // Lecture seule : l'attribut, retiré le temps de l'ouverture, est remis
+        Ok(m) if m.permissions().readonly() => {
+            let w = wide(long_path(p).as_os_str());
+            unsafe { SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+            let r = sync();
+            unsafe { SetFileAttributesW(w.as_ptr(), m.file_attributes()) };
+            r
+        }
+        _ => sync(),
+    }
+}
+
 /// Remplace `dst` par `tmp` (destination en lecture seule : l'attribut est retiré). `aside` : l'ancienne version est
 /// renommée au lieu d'être écrasée, et remise en place si le remplacement échoue.
-fn replace_file(tmp: &Path, dst: &Path, aside: bool) -> std::io::Result<()> {
-    if aside {
+fn replace_file(tmp: &Path, dst: &Path, end: Finish) -> std::io::Result<()> {
+    if end.flush {
+        flush_file(tmp)?;
+    }
+    if end.aside {
         let kept = crate::util::keep_aside(&long_path(dst))?;
         return std::fs::rename(long_path(tmp), long_path(dst)).inspect_err(|_| {
             if let Some(k) = kept {
@@ -1006,6 +1079,8 @@ pub struct Task {
     pub replace_type: bool,
     /// Restauration : un fichier différent de ce poste est gardé à côté (`.avant_winbackup`) avant d'être remplacé
     pub keep_aside: bool,
+    /// Chaque fichier est écrit sur le disque, pas seulement en mémoire, avant de recevoir son nom définitif
+    pub flush: bool,
     /// Sauvegarde : la source est utilisée pendant la copie. La taille et la date lues dans le répertoire peuvent être en
     /// retard (fichier encore ouvert, écrit par un autre lien physique) : relues sur le fichier avant de le juger à jour
     pub live_source: bool,
@@ -1052,6 +1127,7 @@ struct TaskState {
     keep_newer: bool,
     replace_type: bool,
     keep_aside: bool,
+    flush: bool,
     live_source: bool,
     tolerance: u64,
     dst_root: PathBuf,
@@ -1129,6 +1205,7 @@ pub fn run(tasks: &[Task], mode: Mode, opts: &RunOptions, shared: &Arc<Shared>) 
                 keep_newer: t.keep_newer,
                 replace_type: t.replace_type,
                 keep_aside: t.keep_aside,
+                flush: t.flush,
                 live_source: t.live_source,
                 tolerance: time_tolerance(&t.src, &t.dst),
                 dst_root: t.dst.clone(),
@@ -1432,7 +1509,7 @@ fn process_job(mut job: Job, mode: Mode, opts: &RunOptions, shared: &Arc<Shared>
                 // Toujours par fichier temporaire. `CopyFileExW` donne dès le début sa taille finale au fichier : coupée en
                 // pleine copie, elle laisserait un fichier au contenu incomplet que rien ne distingue d'un bon
                 for attempt in 0..=opts.retries {
-                    match copy_file(&job.src, &job.dst, job.size, true, aside, shared) {
+                    match copy_file(&job.src, &job.dst, job.size, true, Finish { aside, flush: st.flush }, shared) {
                         Ok(h) => {
                             how = h;
                             last_err = None;
@@ -1806,16 +1883,16 @@ mod tests {
         fs::write(&d, "ancienne version").unwrap();
         let shared = Shared::default();
         shared.cancel.store(true, Relaxed);
-        assert!(copy_file(&s, &d, 16, true, false, &shared).is_err());
+        assert!(copy_file(&s, &d, 16, true, Finish::default(), &shared).is_err());
         assert_eq!(fs::read_to_string(&d).unwrap(), "ancienne version", "annulée : l'ancienne version reste en place");
         assert!(!temp_name(&d).exists());
         shared.cancel.store(false, Relaxed);
-        copy_file(&s, &d, 16, true, false, &shared).unwrap();
+        copy_file(&s, &d, 16, true, Finish::default(), &shared).unwrap();
         assert_eq!(fs::read_to_string(&d).unwrap(), "nouvelle version");
         assert!(!temp_name(&d).exists());
         // Destination apparue après le relevé (crue absente) : jamais écrasée en place, remplacée via le temporaire
         fs::write(&s, "troisième version").unwrap();
-        copy_file(&s, &d, 17, false, false, &shared).unwrap();
+        copy_file(&s, &d, 17, false, Finish::default(), &shared).unwrap();
         assert_eq!(fs::read_to_string(&d).unwrap(), "troisième version");
         assert!(!temp_name(&d).exists());
         let _ = fs::remove_dir_all(&base);
@@ -1860,11 +1937,41 @@ mod tests {
         let mut holder = fs::OpenOptions::new().write(true).open(&s).unwrap(); // ouvert en écriture, partage par défaut
         holder.write_all(b"").unwrap();
         let shared = Shared::default();
-        copy_file(&s, &d, 3000, false, false, &shared).expect("copie de secours");
+        copy_file(&s, &d, 3000, false, Finish::default(), &shared).expect("copie de secours");
         assert_eq!(fs::read(&d).unwrap().len(), 3000);
         assert_eq!(shared.done_bytes.load(Relaxed), 3000, "octets comptés une seule fois");
         assert!(!base.join("out.winbackup.tmp").exists());
         drop(holder);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn names_that_only_differ_by_case() {
+        let same = |a: &str, b: &str| fold_case(a) == fold_case(b) && same_name(OsStr::new(a), OsStr::new(b));
+        assert!(same("Été.TXT", "été.txt") && same("ÇA", "ça"));
+        let mut seen = HashMap::new();
+        assert_eq!(["A.txt", "b.txt", "a.TXT"].map(|n| twin(&mut seen, OsStr::new(n))), [None, None, Some("A.txt".into())]);
+        assert!(!same("strasse", "straße") && !same("a.txt", "b.txt") && !same("K", "\u{212a}"));
+    }
+
+    #[test]
+    fn flushed_copy_keeps_content_date_and_read_only() {
+        let base = tmp("flush");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        make_src(&src);
+        let mut ro = fs::metadata(src.join("x.txt")).unwrap().permissions();
+        ro.set_readonly(true);
+        fs::set_permissions(src.join("x.txt"), ro).unwrap();
+        let task = [Task { flush: true, ..Task::new("t", src.clone(), dst.clone(), Arc::new(Filter::standard())) }];
+        let shared = Arc::new(Shared::default());
+        assert!(run(&task, Mode::Copy, &opts(), &shared)[0].ok());
+        let checked = RunOptions { verify_content: true, ..opts() };
+        assert!(run(&task, Mode::Verify, &checked, &shared)[0].ok());
+        assert!(fs::metadata(dst.join("x.txt")).unwrap().permissions().readonly());
+        for d in [&src, &dst] {
+            let w = wide(d.join("x.txt").as_os_str());
+            unsafe { SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

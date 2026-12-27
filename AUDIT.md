@@ -30,17 +30,23 @@ Les 19 problèmes confirmés sont corrigés. Leurs 21 tests, qui échouaient, r�
 | WB-018 | Verrou dans la destination : la seconde sauvegarde est refusée clairement |
 | WB-020 | Toute copie passe par un fichier temporaire. **Coût mesuré** : voir PERFORMANCE.md |
 
-**Constats de lecture** : CL-01 à CL-04 et CL-06 à CL-14 traités. CL-06 l'est par un repli automatique dans le profil de l'utilisateur, sans choix de l'emplacement. CL-03 l'est par la documentation et le texte du rapport : la relecture du contenu reste une option. CL-05 l'est pour le lancement d'une sauvegarde et l'affichage des dossiers ; la fenêtre « Renommer » lit encore le disque dans le fil de l'interface.
+**Constats de lecture** : CL-01 à CL-04 et CL-06 à CL-14 traités. CL-06 l'est par un repli automatique dans le profil de l'utilisateur, sans choix de l'emplacement. CL-03 l'est par la documentation et le texte du rapport : la relecture du contenu reste une option. CL-05 l'est pour le lancement d'une sauvegarde, l'affichage des dossiers et la fenêtre « Renommer ».
 
 **Risques non reproduits** : protections ajoutées pour RQ-01 (identifiant du matériel dans `backup.json`), RQ-02 (avertissement si le compte n'est pas celui de la session), RQ-03 (arrêt dès que la destination est perdue), RQ-05 (message FAT32), RQ-07 et RQ-08 (avertissements). **Aucune n'a pu être essayée en conditions réelles**, pour les mêmes raisons qu'à la section 5.
+
+**Ajoutés ensuite**
+
+| Sujet | Ce qui a changé |
+|---|---|
+| RQ-04, écriture forcée sur le disque | Option « Forcer l'écriture sur le disque », désactivée par défaut : environ 16 fois plus lente sur 100 000 petits fichiers (PERFORMANCE.md) |
+| RQ-06, noms ne différant que par la casse | Le second n'écrase plus le premier : il est signalé comme non copié. La comparaison des noms est testée ; un vrai dossier sensible à la casse n'a pas pu être créé ici |
+| Opera GX, Chrome et Edge Beta/Dev/Canary, Brave Beta/Nightly | Proposés quand ils sont présents. Chemins non essayés sur de vraies installations |
+| Firefox du Microsoft Store | Utilisé quand Firefox classique est absent, et restaurable dans l'un ou l'autre ; avertissement si les deux existent. Non essayé sur une vraie installation |
 
 **Laissés tels quels, volontairement**
 
 | Sujet | Raison |
 |---|---|
-| RQ-04, écriture forcée sur le disque | Risque non reproduit et coût probablement élevé sur les petits fichiers : à mesurer d'abord |
-| RQ-06, noms ne différant que par la casse | Rare, non reproduit |
-| Opera GX, canaux Beta/Dev/Canary, Firefox du Microsoft Store | Ajouts de fonction, impossibles à essayer ici |
 | Droits NTFS, clichés VSS | Limites assumées (LD-03, LD-04) |
 
 Les notes de la section 1 n'ont pas été réévaluées : ce serait à faire après les essais sur machine virtuelle de TEST_PLAN.md.

@@ -1,7 +1,7 @@
 //! Fenêtres modales : confirmations, fermeture pendant une opération, analyse, renommage, « À propos ».
 
 use super::widgets::{group_digits, open_web, paste_hint};
-use super::{App, Closing, Existing, Overwrite, RenameForm, SelfUpdate, Tab};
+use super::{App, Closing, Existing, Msg, Overwrite, RenameForm, SelfUpdate, Tab};
 use crate::ops::{self, SourceStat};
 use crate::profiles;
 use crate::style;
@@ -485,16 +485,42 @@ impl App {
         }
     }
 
-    pub(super) fn open_rename(&mut self) {
+    pub(super) fn open_rename(&mut self, ctx: &egui::Context) {
+        // Lecture et renommage en arrière-plan : un NAS éteint ne doit pas figer la fenêtre
         let dir = PathBuf::from(self.source.trim());
-        match crate::meta::read(&dir) {
-            Some(Ok(b)) => {
-                let machine = if b.machine.is_empty() { crate::util::file_name(&dir) } else { b.machine };
-                let old = format!("{machine} / {}", b.user);
-                self.rename = Some(RenameForm { dir, old, machine, user: b.user, error: String::new() });
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let form = match crate::meta::read(&dir) {
+                Some(Ok(b)) => {
+                    let machine = if b.machine.is_empty() { crate::util::file_name(&dir) } else { b.machine };
+                    let old = format!("{machine} / {}", b.user);
+                    Ok(Box::new(RenameForm { dir, old, machine, user: b.user, error: String::new(), busy: false }))
+                }
+                Some(Err(e)) => Err(e),
+                None => Err(format!("Pas une sauvegarde WinBackup : {}", dir.display())),
+            };
+            let _ = tx.send(Msg::RenameOpened(form));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Fin du renommage : la fenêtre se ferme, ou affiche l'erreur.
+    pub(super) fn renamed(&mut self, ctx: &egui::Context, result: Result<PathBuf, String>) {
+        let Some(form) = &mut self.rename else { return };
+        form.busy = false;
+        match result {
+            Ok(new_dir) => {
+                let msg = format!("Sauvegarde renommée : {} → {} / {} ({})", form.old, form.machine.trim(), form.user.trim(), new_dir.display());
+                self.rename = None;
+                self.push_log(Level::Info, msg);
+                self.source = new_dir.display().to_string();
+                self.source_changed(false);
+                // Contrôle refait même si le dossier n'a pas bougé (seul backup.json a changé)
+                self.source_checked.clear();
+                // Liste des sauvegardes trouvées à jour (nouveau nom, nouveau dossier)
+                self.search_backups(ctx);
             }
-            Some(Err(e)) => self.push_log(Level::Error, e),
-            None => self.push_log(Level::Error, format!("Pas une sauvegarde WinBackup : {}", dir.display())),
+            Err(e) => form.error = e,
         }
     }
 
@@ -530,6 +556,13 @@ impl App {
             }
             ui.add_space(4.0);
             ui.label(RichText::new(form.dir.display().to_string()).size(12.0).monospace().color(pal.weak));
+            if form.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Renommage en cours…");
+                });
+                ui.disable();
+            }
             style::dialog_buttons(ui, dark, |ui| {
                 let go = style::primary_button(ui, style::icon::CHECK, "Renommer").clicked();
                 let stop = style::plain_button(ui, "Annuler").clicked();
@@ -537,24 +570,19 @@ impl App {
             })
         });
         let (go, stop) = modal.inner;
-        if stop || modal.should_close() {
+        if form.busy {
+            // Renommage en cours : la fenêtre attend son résultat
+        } else if stop || modal.should_close() {
             self.rename = None;
         } else if go {
-            let Some(form) = &mut self.rename else { return };
-            match ops::rename_backup(&form.dir, &form.machine, &form.user) {
-                Ok(new_dir) => {
-                    let msg = format!("Sauvegarde renommée : {} → {} / {} ({})", form.old, form.machine.trim(), form.user.trim(), new_dir.display());
-                    self.rename = None;
-                    self.push_log(Level::Info, msg);
-                    self.source = new_dir.display().to_string();
-                    self.source_changed(false);
-                    // Contrôle refait même si le dossier n'a pas bougé (seul backup.json a changé)
-                    self.source_checked.clear();
-                    // Liste des sauvegardes trouvées à jour (nouveau nom, nouveau dossier)
-                    self.search_backups(ctx);
-                }
-                Err(e) => form.error = e,
-            }
+            form.busy = true;
+            form.error.clear();
+            let (dir, machine, user) = (form.dir.clone(), form.machine.clone(), form.user.clone());
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::Renamed(ops::rename_backup(&dir, &machine, &user)));
+                ctx.request_repaint();
+            });
         }
     }
 

@@ -615,13 +615,13 @@ fn bench_engine() {
 }
 
 /// Cycle complet (sauvegarde, relance sans modification, restauration à l'identique), avec ou sans journal détaillé.
-/// `WB_SRC=… WB_DST=… [WB_LOG=1] [WB_CONTENT=1] cargo test --release audit::bench_cycle -- --ignored --nocapture`
+/// `WB_SRC=… WB_DST=… [WB_LOG=1] [WB_CONTENT=1] [WB_FLUSH=1] cargo test --release audit::bench_cycle -- --ignored --nocapture`
 #[test]
 #[ignore = "mesure, pas un test"]
 fn bench_cycle() {
     let (Some(src), Some(dst)) = (std::env::var_os("WB_SRC"), std::env::var_os("WB_DST")) else { return };
     let on = |k: &str| std::env::var_os(k).is_some();
-    let cfg = Settings { detailed_log: on("WB_LOG"), verify_content: on("WB_CONTENT"), ..Settings::default() };
+    let cfg = Settings { detailed_log: on("WB_LOG"), verify_content: on("WB_CONTENT"), flush_to_disk: on("WB_FLUSH"), ..Settings::default() };
     let (src, dst) = (PathBuf::from(src), PathBuf::from(dst));
     let show = |what: &str, o: &Outcome, start: std::time::Instant| {
         let r = report(o);

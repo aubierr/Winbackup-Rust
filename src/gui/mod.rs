@@ -37,6 +37,10 @@ enum Msg {
     AppState(&'static str, AppState),
     /// Destination contrôlée : confirmations à demander avant la sauvegarde
     DestChecked(Box<PendingBackup>),
+    /// Sauvegarde à renommer, lue
+    RenameOpened(Result<Box<RenameForm>, String>),
+    /// Renommage terminé : nouveau dossier
+    Renamed(Result<PathBuf, String>),
     /// Dossiers et profils présents sur ce poste
     Present(std::collections::HashSet<PathBuf>),
     AppsChecked,
@@ -111,6 +115,8 @@ struct RenameForm {
     machine: String,
     user: String,
     error: String,
+    /// Renommage en cours, en arrière-plan
+    busy: bool,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -351,6 +357,8 @@ impl App {
             // Profils présents sur ce poste : cochés par défaut, sauf Edge (installé partout, souvent inutilisé)
             profiles: profiles::all_profiles()
                 .into_iter()
+                // Versions Beta, Opera GX… : montrées seulement là où elles existent
+                .filter(|p| p.available() || !profiles::is_extra(p.name))
                 .map(|mut p| {
                     p.selected = p.available() && p.name != "Edge";
                     p

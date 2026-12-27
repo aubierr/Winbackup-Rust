@@ -31,17 +31,90 @@ pub fn all_profiles() -> Vec<Profile> {
     let la = local_app_data();
     let ra = app_data();
     let p = |name, display, process, path: PathBuf| Profile { name, display, process, path, selected: false };
-    vec![
+    // Firefox du Microsoft Store : ses données sont rangées ailleurs, mais c'est le même profil. Une sauvegarde de l'un
+    // se restaure donc dans l'autre
+    let firefox = Some(ra.join(r"Mozilla\Firefox\Profiles")).filter(|p| p.is_dir()).or_else(store_firefox);
+    let extras = EXTRAS.iter().map(|e| p(e.name, e.display, e.process, if e.roaming { &ra } else { &la }.join(e.path)));
+    let mut v = vec![
         p("Chrome", "Chrome", "chrome", la.join(r"Google\Chrome\User Data")),
         p("Edge", "Edge", "msedge", la.join(r"Microsoft\Edge\User Data")),
-        p("Firefox", "Firefox", "firefox", ra.join(r"Mozilla\Firefox\Profiles")),
+        p("Firefox", "Firefox", "firefox", firefox.unwrap_or_else(|| ra.join(r"Mozilla\Firefox\Profiles"))),
         p("Opera", "Opera", "opera", ra.join(r"Opera Software\Opera Stable")),
         p("Brave", "Brave", "brave", la.join(r"BraveSoftware\Brave-Browser\User Data")),
         p("Vivaldi", "Vivaldi", "vivaldi", la.join(r"Vivaldi\User Data")),
         p("Thunderbird", "Thunderbird", "thunderbird", ra.join(r"Thunderbird\Profiles")),
         p("Outlook", "Outlook", "outlook", la.join(r"Microsoft\Outlook")),
         p("OutlookSignatures", "Signatures Outlook", "", ra.join(r"Microsoft\Signatures")),
-    ]
+    ];
+    v.extend(extras);
+    v
+}
+
+/// Navigateur Chromium moins courant : proposé seulement s'il est présent sur le poste.
+struct Extra {
+    name: &'static str,
+    display: &'static str,
+    process: &'static str,
+    /// Sous `AppData\Roaming` (sinon `Local`)
+    roaming: bool,
+    path: &'static str,
+    /// Début de son nom dans la liste des programmes installés
+    entry: &'static str,
+    passwords: &'static str,
+}
+
+const fn extra(name: &'static str, display: &'static str, process: &'static str, path: &'static str, entry: &'static str, passwords: &'static str) -> Extra {
+    Extra { name, display, process, roaming: false, path, entry, passwords }
+}
+
+const CHROME_PASSWORDS: &str = "chrome://password-manager/passwords";
+const EDGE_PASSWORDS: &str = "edge://wallet/passwords";
+const BRAVE_PASSWORDS: &str = "brave://password-manager/passwords";
+
+const EXTRAS: [Extra; 9] = [
+    Extra { roaming: true, ..extra("OperaGX", "Opera GX", "opera", r"Opera Software\Opera GX Stable", "opera gx", "opera://password-manager/passwords") },
+    extra("ChromeBeta", "Chrome Beta", "chrome", r"Google\Chrome Beta\User Data", "google chrome beta", CHROME_PASSWORDS),
+    extra("ChromeDev", "Chrome Dev", "chrome", r"Google\Chrome Dev\User Data", "google chrome dev", CHROME_PASSWORDS),
+    extra("ChromeCanary", "Chrome Canary", "chrome", r"Google\Chrome SxS\User Data", "google chrome canary", CHROME_PASSWORDS),
+    extra("EdgeBeta", "Edge Beta", "msedge", r"Microsoft\Edge Beta\User Data", "microsoft edge beta", EDGE_PASSWORDS),
+    extra("EdgeDev", "Edge Dev", "msedge", r"Microsoft\Edge Dev\User Data", "microsoft edge dev", EDGE_PASSWORDS),
+    extra("EdgeCanary", "Edge Canary", "msedge", r"Microsoft\Edge SxS\User Data", "microsoft edge canary", EDGE_PASSWORDS),
+    extra("BraveBeta", "Brave Beta", "brave", r"BraveSoftware\Brave-Browser-Beta\User Data", "brave beta", BRAVE_PASSWORDS),
+    extra("BraveNightly", "Brave Nightly", "brave", r"BraveSoftware\Brave-Browser-Nightly\User Data", "brave nightly", BRAVE_PASSWORDS),
+];
+
+fn find_extra(name: &str) -> Option<&'static Extra> {
+    EXTRAS.iter().find(|e| e.name == name)
+}
+
+pub fn is_extra(name: &str) -> bool {
+    find_extra(name).is_some()
+}
+
+/// Début du nom, en minuscules, d'un navigateur moins courant dans la liste des programmes installés.
+pub fn extra_entry(name: &str) -> Option<&'static str> {
+    find_extra(name).map(|e| e.entry)
+}
+
+/// Dossier des profils de Firefox installé depuis le Microsoft Store, s'il a déjà été lancé.
+pub fn store_firefox() -> Option<PathBuf> {
+    std::fs::read_dir(local_app_data().join("Packages"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("mozilla.firefox_"))
+        .map(|e| e.path().join(r"LocalCache\Roaming\Mozilla\Firefox\Profiles"))
+        .find(|p| p.is_dir())
+}
+
+/// Version de Firefox qui a ouvert un de ces profils en dernier (`compatibility.ini`) : celle du Microsoft Store n'est pas
+/// dans la liste des programmes installés.
+pub fn last_firefox_version(profiles: &std::path::Path) -> Option<String> {
+    std::fs::read_dir(profiles)
+        .ok()?
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("compatibility.ini")).ok())
+        .filter_map(|t| t.lines().find_map(|l| l.strip_prefix("LastVersion=").map(|v| v.split('_').next().unwrap_or(v).trim().to_string())))
+        .max_by(|a, b| crate::appver::compare(a, b))
 }
 
 /// Processus en cours : (nom d'exécutable en minuscules sans `.exe`, identifiant, session Windows).
@@ -137,12 +210,12 @@ pub fn password_pages(selected: &[Profile]) -> Vec<(&'static str, &'static str, 
         .iter()
         .filter_map(|p| {
             let url = match p.name {
-                "Chrome" => "chrome://password-manager/passwords",
-                "Edge" => "edge://wallet/passwords",
+                "Chrome" => CHROME_PASSWORDS,
+                "Edge" => EDGE_PASSWORDS,
                 "Opera" => "opera://password-manager/passwords",
-                "Brave" => "brave://password-manager/passwords",
+                "Brave" => BRAVE_PASSWORDS,
                 "Vivaldi" => "vivaldi://password-manager/settings",
-                _ => return None,
+                other => find_extra(other)?.passwords,
             };
             Some((p.name, p.display, url))
         })
@@ -179,6 +252,13 @@ pub fn download_page(app: &str, esr: bool) -> Option<&'static str> {
         "Brave" => "https://brave.com/download/",
         "Vivaldi" => "https://vivaldi.com/download/",
         "Thunderbird" => "https://www.thunderbird.net/",
+        "OperaGX" => "https://www.opera.com/gx",
+        "ChromeBeta" => "https://www.google.com/chrome/beta/",
+        "ChromeDev" => "https://www.google.com/chrome/dev/",
+        "ChromeCanary" => "https://www.google.com/chrome/canary/",
+        "EdgeBeta" | "EdgeDev" | "EdgeCanary" => "https://www.microsoft.com/edge/download/insider",
+        "BraveBeta" => "https://brave.com/download-beta/",
+        "BraveNightly" => "https://brave.com/download-nightly/",
         _ => return None,
     })
 }
@@ -226,7 +306,7 @@ pub fn open_page(app: &str, page: Page) -> bool {
 
 /// Navigateurs Chromium : leur `Local State` contient une clé de chiffrement propre au poste.
 pub fn is_chromium(name: &str) -> bool {
-    matches!(name, "Chrome" | "Edge" | "Brave" | "Vivaldi" | "Opera")
+    matches!(name, "Chrome" | "Edge" | "Brave" | "Vivaldi" | "Opera") || is_extra(name)
 }
 
 /// Restaure `Local State` (liste des profils, préférences globales) sans la clé de chiffrement de l'ancien poste :
@@ -624,6 +704,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(here.join("Default/Bookmarks.avant_winbackup")).unwrap(), "nouveau poste");
         std::fs::copy(saved.join("Default/Bookmarks"), here.join("Default/Bookmarks")).unwrap();
         assert_eq!(keep_bookmarks(&saved, &here).unwrap(), 0, "déjà identiques");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn less_common_browsers() {
+        let all = all_profiles();
+        let names: std::collections::HashSet<_> = all.iter().map(|p| p.name.to_lowercase()).collect();
+        let paths: std::collections::HashSet<_> = all.iter().map(|p| &p.path).collect();
+        assert!(names.len() == all.len() && paths.len() == all.len(), "un dossier par application");
+        assert!(is_chromium("OperaGX") && is_chromium("EdgeCanary") && !is_extra("Chrome"));
+        let gx = all.iter().find(|p| p.name == "OperaGX").unwrap();
+        assert!(gx.path.ends_with(r"Opera Software\Opera GX Stable") && gx.path.starts_with(app_data()));
+        assert_eq!(password_pages(std::slice::from_ref(gx)).len(), 1);
+    }
+
+    #[test]
+    fn firefox_version_from_its_profile() {
+        let b = std::env::temp_dir().join(format!("wb_ffver_{}", std::process::id()));
+        for (d, v) in [("a.default", "99.0_2022/x"), ("b.default-release", "140.0.1_2025/x")] {
+            std::fs::create_dir_all(b.join(d)).unwrap();
+            std::fs::write(b.join(d).join("compatibility.ini"), format!("[Compatibility]\r\nLastVersion={v}\r\n")).unwrap();
+        }
+        assert_eq!(last_firefox_version(&b).as_deref(), Some("140.0.1"));
         let _ = std::fs::remove_dir_all(&b);
     }
 }

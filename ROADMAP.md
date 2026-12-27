@@ -1,6 +1,6 @@
 # Feuille de route proposée
 
-**Lots 1 à 4 : faits le 26 décembre 2026**, non publiés (détail dans AUDIT.md, section 0). Seul reste du lot 4 : la fenêtre « Renommer » lit encore le disque dans le fil de l'interface (CL-05).
+**Lots 1 à 4 : faits le 26 décembre 2026**, non publiés (détail dans AUDIT.md, section 0).
 
 **Reste à faire** : essais du lot 5 sur machine virtuelle et matériel réel, avant toute publication ; puis lots 6 et 7. Les tableaux ci-dessous gardent la trace du plan d'origine.
 

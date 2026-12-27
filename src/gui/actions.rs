@@ -252,6 +252,9 @@ impl App {
                         self.pending_backup = Some(*p);
                     }
                 }
+                Msg::RenameOpened(Ok(form)) => self.rename = Some(*form),
+                Msg::RenameOpened(Err(e)) => self.push_log(Level::Error, e),
+                Msg::Renamed(r) => self.renamed(ctx, r),
                 Msg::Present(p) => {
                     self.present = p;
                     self.present_checked = Some(Instant::now());

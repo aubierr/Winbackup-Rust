@@ -68,7 +68,7 @@ Details are in the [release notes](https://github.com/aubierr/Winbackup-Rust/rel
 | Item | On the new computer |
 |---|---|
 | **Folders** (Desktop, Documents, Pictures…, public and added folders) | Put back in place, even when redirected to OneDrive or when the user name changed |
-| **Chrome, Edge, Brave, Vivaldi, Opera** | Bookmarks, history, extensions, tabs, settings |
+| **Chrome, Edge, Brave, Vivaldi, Opera** (and Opera GX, Beta, Dev, Canary channels) | Bookmarks, history, extensions, tabs, settings |
 | **Firefox, Thunderbird** | Full profiles, passwords included |
 | **Outlook** | Signatures and settings (`.pst` files are in Documents) |
 | **Desktop** | Wallpaper, icon positions, resolution |

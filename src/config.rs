@@ -17,6 +17,8 @@ pub struct Settings {
     pub verify_after_copy: bool,
     /// Vérification approfondie : relit le contenu des fichiers (plus lent, surtout sur le réseau)
     pub verify_content: bool,
+    /// Force l'écriture de chaque fichier sur le disque (protège d'une coupure ou d'une clé retirée juste après la fin)
+    pub flush_to_disk: bool,
     /// Partage réseau préféré (`\\nas\partage`) ; vide = aucun, sauvegarde sur le disque local
     pub default_network_path: String,
     pub default_local_path: String,
@@ -35,6 +37,7 @@ impl Default for Settings {
             retry_delay_seconds: 1,
             verify_after_copy: true,
             verify_content: false,
+            flush_to_disk: false,
             // Aucun NAS supposé : sur un autre réseau, une adresse fixe pourrait désigner un appareil inconnu
             default_network_path: String::new(),
             default_local_path: format!(r"C:\{BACKUP_FOLDER}"),

@@ -67,7 +67,7 @@ Le détail est dans les [notes de version](https://github.com/aubierr/Winbackup-
 | Élément | Sur le nouveau poste |
 |---|---|
 | **Dossiers** (Bureau, Documents, Images…, dossiers publics et ajoutés) | Remis à leur place, même redirigés vers OneDrive ou si le nom d'utilisateur a changé |
-| **Chrome, Edge, Brave, Vivaldi, Opera** | Favoris, historique, extensions, onglets, réglages |
+| **Chrome, Edge, Brave, Vivaldi, Opera** (et Opera GX, versions Beta, Dev, Canary) | Favoris, historique, extensions, onglets, réglages |
 | **Firefox, Thunderbird** | Profils complets, mots de passe compris |
 | **Outlook** | Signatures et réglages (les `.pst` sont dans Documents) |
 | **Bureau** | Fond d'écran, position des icônes, résolution |
