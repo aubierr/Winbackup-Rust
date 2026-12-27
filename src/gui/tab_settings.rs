@@ -34,8 +34,9 @@ impl App {
             style::switch(ui, dark, &mut self.settings.verify_after_copy, "Vérifier après copie par défaut", "", true);
             style::switch(ui, dark, &mut self.settings.verify_content, "Vérification approfondie (relit le contenu)", "", true)
                 .on_hover_text("Détecte une copie abîmée (NAS instable, disque fatigué) ; relit tout : nettement plus long");
-            style::switch(ui, dark, &mut self.settings.flush_to_disk, "Forcer l'écriture sur le disque", "", true)
-                .on_hover_text("Protège d'une coupure de courant ou d'une clé retirée juste après la fin ; plusieurs minutes de plus avec beaucoup de petits fichiers");
+            style::switch(ui, dark, &mut self.settings.flush_to_disk, "Forcer l'écriture sur le disque", "", true).on_hover_text(
+                "Protège d'une coupure de courant ou d'une clé retirée juste après la fin ; plusieurs minutes de plus avec beaucoup de petits fichiers",
+            );
         });
         ui.add_space(10.0);
         style::card(ui, dark, Some(style::icon::SYSTEM), "Diagnostic", |ui| {
